@@ -1731,3 +1731,32 @@ fn layouts_share_the_tables_of_a_position() {
     let later = Layout::from_tables(vec![order]).unwrap();
     assert_eq!(later.tables()[0].len(), 5000);
 }
+
+/// A store's footprint names every part a cell takes bytes in, the key
+/// filter among them, and sorts the value blocks by how they are packed.
+#[test]
+fn the_footprint_counts_every_part_of_a_store() {
+    let caps = [1024usize, 1024];
+    let cell = |i: usize| [(i % 1024) as ElementId, (i / 1024) as ElementId];
+    let mut l = CellStore::loader(2, &caps);
+    // Block 0: one value (0 bits); 1: amounts of 1 to 100 (7 bits);
+    // 2: square roots (plain f64s).
+    for i in 0..128 {
+        l.push_number(&cell(i), 42.0);
+    }
+    for i in 128..256 {
+        l.push_number(&cell(i), (i % 100 + 1) as f64);
+    }
+    for i in 256..384 {
+        l.push_number(&cell(i), (i as f64).sqrt());
+    }
+    let mut store = l.finish();
+    store.set_number(&cell(5000), 3.0);
+    let f = store.footprint();
+    assert_eq!(f.value_widths, [1, 1, 0, 0, 0, 1], "{f:?}");
+    assert_eq!(f.value_raw, 128 * 8);
+    assert_eq!(f.value_blocks, 3 * 24);
+    assert_eq!(f.key_widths.iter().sum::<usize>(), 3);
+    assert!(f.key_filter > 0 && f.bloom > 0 && f.zones > 0 && f.keys > 0 && f.buffer > 0, "{f:?}");
+    assert_eq!(f.total(), store.numeric_bytes());
+}

@@ -54,6 +54,63 @@ pub struct CellStore {
     widening: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// Where a store's numeric cells take their bytes (see
+/// [`CellStore::footprint`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Footprint {
+    /// The buffer of recent writes (a hash map).
+    pub buffer: usize,
+    /// The sorted runs' keys: block fences, widths and packed offsets (or
+    /// the ids of wide keys).
+    pub keys: usize,
+    /// The headers of the value blocks (24 bytes per 128 values).
+    pub value_blocks: usize,
+    /// Values packed as scaled integers.
+    pub value_words: usize,
+    /// Values held as plain `f64`s.
+    pub value_raw: usize,
+    /// The runs' Bloom filters.
+    pub bloom: usize,
+    /// The runs' zone maps.
+    pub zones: usize,
+    /// The store's key filter.
+    pub key_filter: usize,
+    /// Value blocks by bits per value: 0 (every value the same), 1 to 8,
+    /// 9 to 16, 17 to 32, 33 to 64, then plain `f64`s.
+    pub value_widths: [usize; 6],
+    /// Key blocks by bits per offset: 0, 1 to 8, 9 to 16, 17 to 32, 33 to
+    /// 64, 65 to 128.
+    pub key_widths: [usize; 6],
+}
+
+impl Footprint {
+    /// The bucket of plain `f64` blocks in [`Self::value_widths`].
+    pub const RAW: usize = 5;
+
+    fn bucket(width: u32) -> usize {
+        match width {
+            0 => 0,
+            1..=8 => 1,
+            9..=16 => 2,
+            17..=32 => 3,
+            33..=64 => 4,
+            _ => 5,
+        }
+    }
+
+    /// Every part together (what [`CellStore::numeric_bytes`] says).
+    pub fn total(&self) -> usize {
+        self.buffer
+            + self.keys
+            + self.value_blocks
+            + self.value_words
+            + self.value_raw
+            + self.bloom
+            + self.zones
+            + self.key_filter
+    }
+}
+
 /// Follows a run's keys forward for a scan of an older run: asked, in
 /// ascending order, whether the run holds a key. It keeps one block of the
 /// run unpacked, steps through it key by key, and finds the next block by
@@ -545,12 +602,44 @@ impl CellStore {
         self.runs.iter().map(|r| r.len()).collect()
     }
 
-    /// Approximate heap bytes of the numeric cells.
+    /// Approximate heap bytes of the numeric cells, the key filter included.
     pub fn numeric_bytes(&self) -> usize {
-        let buffered = self.buffer.len();
+        self.buffer_bytes() + self.runs.iter().map(|r| r.bytes()).sum::<usize>() + self.filter.bytes()
+    }
+
+    /// Approximate heap bytes of the buffer of recent writes.
+    fn buffer_bytes(&self) -> usize {
         let per = if self.is_narrow() { 16 + 8 } else { 8 + 4 * self.arity + 8 };
         // Hash maps: about 7/8 full, one control byte per slot.
-        buffered * (per + 1) * 8 / 7 + self.runs.iter().map(|r| r.bytes()).sum::<usize>()
+        self.buffer.len() * (per + 1) * 8 / 7
+    }
+
+    /// Where the numeric cells take their bytes, part by part (one pass
+    /// over the blocks' headers: for measurements, not for every read).
+    pub fn footprint(&self) -> Footprint {
+        let mut f = Footprint { buffer: self.buffer_bytes(), key_filter: self.filter.bytes(), ..Default::default() };
+        for run in &self.runs {
+            match &run.keys {
+                RunKeys::Narrow(k) => {
+                    f.keys += k.bytes();
+                    for &w in k.widths.iter() {
+                        f.key_widths[Footprint::bucket(u32::from(w))] += 1;
+                    }
+                }
+                RunKeys::Wide(_, flat) => f.keys += flat.len() * 4,
+            }
+            let v = &run.values;
+            f.value_blocks += v.blocks.len() * std::mem::size_of::<ValueBlock>();
+            f.value_words += v.words.len() * 8;
+            f.value_raw += v.raw.len() * 8;
+            for b in v.blocks.iter() {
+                let i = if b.width == RAW { Footprint::RAW } else { Footprint::bucket(u32::from(b.width)) };
+                f.value_widths[i] += 1;
+            }
+            f.bloom += run.bloom.len() * 8;
+            f.zones += run.zones.len() * 8;
+        }
+        f
     }
 
     #[inline]

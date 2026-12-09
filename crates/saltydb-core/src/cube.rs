@@ -982,6 +982,12 @@ impl Cube {
         (s.store.numeric_bytes(), s.store.run_lengths())
     }
 
+    /// Where the numeric cells take their bytes, part by part
+    /// (measurements).
+    pub fn footprint(&self) -> crate::store::Footprint {
+        self.store.read().store.footprint()
+    }
+
     /// Whether the cells are keyed in hierarchy order (see
     /// [`Cube::relayout_if_due`]).
     pub fn keyed_in_hierarchy_order(&self) -> bool {

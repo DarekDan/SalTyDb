@@ -337,6 +337,20 @@ fn large_cube() {
         stored as f64 / load.as_secs_f64(),
         bytes as f64 / stored as f64
     );
+    let f = cube.footprint();
+    let per = |b: usize| b as f64 / stored as f64;
+    println!(
+        "footprint: keys {:.2}, values {:.2} (raw {:.2}), value blocks {:.2}, bloom {:.2}, zones {:.2}, key filter {:.2} bytes/cell",
+        per(f.keys),
+        per(f.value_words + f.value_raw),
+        per(f.value_raw),
+        per(f.value_blocks),
+        per(f.bloom),
+        per(f.zones),
+        per(f.key_filter)
+    );
+    println!("value blocks by width (0, 1-8, 9-16, 17-32, 33-64, raw): {:?}", f.value_widths);
+    println!("key blocks by width (0, 1-8, 9-16, 17-32, 33-64, 65-128): {:?}", f.key_widths);
     // Point reads.
     let probes: Vec<Vec<u32>> = (0..1_000_000).map(|_| (0..4).map(|_| ids[rnd(leaves)]).collect()).collect();
     let t = std::time::Instant::now();

@@ -885,6 +885,11 @@ pub struct KeyFilterParts {
 }
 
 impl KeyFilter {
+    /// Heap bytes held: the bits and the keys kept for a rebuild.
+    pub(super) fn bytes(&self) -> usize {
+        self.bits.capacity() * 8 + self.pending.capacity() * 8
+    }
+
     pub(super) fn new(bits: Vec<u64>, inserted: usize) -> KeyFilter {
         KeyFilter { bits, inserted, generation: 1, ..Default::default() }
     }

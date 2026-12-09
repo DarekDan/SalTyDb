@@ -34,6 +34,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Changed
 
+- Storage: the bytes a cube's cells take, as `Cube::storage` gives them, count the store's key filter (1.4 bytes a cell on the 10M-cell measure, which said 6.4 bytes a cell and takes 7.8); `Cube::footprint` gives them part by part (keys, values packed and plain, block headers, Bloom filters, zone maps, key filter) with the value and key blocks counted by bit width.
 - TLS: rustls 0.23.48, still with the ring provider, which that release deprecated for its want of post-quantum key exchange: it stays, as the provider of fewest dependencies, until a pure-Rust one with ML-KEM is ready. Every TLS connection of the server takes its cryptography from one place (`tls::crypto_provider`).
 - Libraries: argon2 0.6 (password hashes: random bytes for keys, secrets and ids now come from ring's system generator), rcgen 0.14 (node certificates of a cluster), windows-sys 0.101.
 
