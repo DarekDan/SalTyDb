@@ -307,8 +307,9 @@ fn procedure_batching_rules() {
     );
     assert_eq!(cell(&db, "a1", "v"), CellValue::Number(2.0));
     let model = db.model();
-    let a = model.dimension("A").unwrap().hierarchy("A").unwrap();
-    assert!(a.find("m1").is_some() && a.find("d2").is_some() && a.find("d1").is_none());
+    let d = model.dimension("A").unwrap();
+    let a = d.hierarchy("A").unwrap();
+    assert!(d.find_in(a, "m1").is_some() && d.find_in(a, "d2").is_some() && d.find_in(a, "d1").is_none());
 }
 
 /// ODBC: a missing data source aborts the run.

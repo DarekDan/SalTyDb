@@ -63,7 +63,9 @@ impl<'a> Evaluator<'a> {
         // that the user sees. A cell at a hidden default member would show
         // what its element's security keeps back.)
         let shown = |e: &ElementId| !self.secured || self.visible(Mem::el(h, *e));
-        if let Some(e) = hier.default_member_name().and_then(|n| hier.find(n)).filter(shown) {
+        if let Some(e) =
+            hier.default_member_name().and_then(|n| self.hiers[h as usize].dim.find_in(hier, n)).filter(shown)
+        {
             return Some(Mem::el(h, e));
         }
         self.h(h).roots().find(shown).or_else(|| self.h(h).members().find(shown)).map(|e| Mem::el(h, e))

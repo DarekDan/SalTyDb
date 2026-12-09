@@ -777,7 +777,7 @@ fn kept_totals_follow_what_they_depend_on() {
             let mut cells: Vec<[&str; 2]> = Vec::new();
             let mut sums: Vec<f64> = Vec::new();
             for total in ["AllKilns", "FirstKilns"] {
-                let Some(t) = hierarchy.find(total) else { continue };
+                let Some(t) = kilns.find_in(hierarchy, total) else { continue };
                 let leaves = kilns.leaf_weights(t);
                 sums.push(leaves.iter().map(|(e, w)| w * num(&db, "Pottery", &[kilns.element_name(e), measure])).sum());
                 cells.push([total, measure]);

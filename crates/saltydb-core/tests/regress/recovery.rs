@@ -587,7 +587,9 @@ fn a_write_that_outlived_its_model_change_is_left_out() {
     cut_last_record(&dir);
     {
         let again = Database::open(config(&dir)).unwrap();
-        assert!(again.model().dimension("A").unwrap().default_hierarchy().unwrap().find("lost").is_none());
+        let m = again.model();
+        let d = m.dimension("A").unwrap();
+        assert!(d.find_in(d.default_hierarchy().unwrap(), "lost").is_none());
         assert_eq!((num(&again, "C", &["a", "v"]), num(&again, "C", &["b", "v"])), (1.0, 7.0));
         // The next element takes the place, and its change the number, of
         // the ones that were lost.

@@ -711,7 +711,7 @@ impl Node {
                 let hh = hier(d, h);
                 let e = hh
                     .default_member_name()
-                    .and_then(|n| hh.find(n))
+                    .and_then(|n| d.find_in(hh, n))
                     .filter(|e| readable(d, *e))
                     .or_else(|| hh.roots().find(|e| readable(d, *e)))
                     .or_else(|| hh.members().find(|e| readable(d, *e)));

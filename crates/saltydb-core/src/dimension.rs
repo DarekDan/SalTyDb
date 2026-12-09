@@ -450,6 +450,10 @@ pub struct Hierarchy {
     name: String,
     /// Members in hierarchy order; the position is the element `Index`.
     members: Members,
+    /// The consolidations of the hierarchy by name. Its leaves are the
+    /// dimension's, found by name there and here by membership: each
+    /// hierarchy held every leaf it has again, about 30 bytes a leaf a
+    /// hierarchy (memory audit 12), the `Leaves` hierarchy every leaf.
     by_name: PartMap<NameKey, ElementId>,
     /// (Each parent's list is shared with the copies of the hierarchy
     /// until it is changed.)
@@ -939,10 +943,6 @@ impl Hierarchy {
         self.places().get(id as usize).copied().filter(|at| *at != u32::MAX).map(|at| at as usize)
     }
 
-    pub fn find(&self, name: &str) -> Option<ElementId> {
-        crate::name::with_key(name, |k| self.by_name.get(k)).copied()
-    }
-
     pub fn children(&self, id: ElementId) -> &[(ElementId, f64)] {
         self.children.get(&id).map(|kids| kids.as_slice()).unwrap_or(&[])
     }
@@ -1061,11 +1061,13 @@ impl Hierarchy {
     /// (By the key of its name, which the caller has or finds: the
     /// dimension and each hierarchy a leaf is in held a copy of their own,
     /// an allocation each. Memory audit 12.)
-    fn insert_member(&mut self, id: ElementId, key: NameKey) {
+    fn insert_member(&mut self, id: ElementId, key: NameKey, leaf: bool) {
         self.places_cache = std::sync::OnceLock::new();
         self.tables_cache = std::sync::OnceLock::new();
         self.members.insert(id);
-        self.by_name.insert(key, id);
+        if !leaf {
+            self.by_name.insert(key, id);
+        }
     }
 
     fn remove_member(&mut self, id: ElementId, name: &str) {
@@ -1337,6 +1339,21 @@ impl Dimension {
         })
     }
 
+    /// The element of a hierarchy with this name (not an alias): one of its
+    /// consolidations, or a leaf of the dimension the hierarchy has.
+    pub fn find_in(&self, h: &Hierarchy, name: &str) -> Option<ElementId> {
+        crate::name::with_key(name, |key| self.named_in(h, key))
+    }
+
+    #[inline]
+    fn named_in<Q>(&self, h: &Hierarchy, key: &Q) -> Option<ElementId>
+    where
+        NameKey: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        h.by_name.get(key).copied().or_else(|| self.leaves.get(key).copied().filter(|id| h.contains(*id)))
+    }
+
     /// Resolves an element (by name or alias) within a hierarchy.
     pub fn lookup(&self, hierarchy: &str, name: &str) -> Result<ElementId> {
         let h = self.hierarchy_or_err(hierarchy)?;
@@ -1347,7 +1364,7 @@ impl Dimension {
         // (Folded without allocating: every cell a process addresses by
         // names comes through here once per dimension.)
         let found = crate::name::with_key(name, |key| {
-            h.by_name.get(key).copied().or_else(|| self.aliases.get(key).copied().filter(|id| h.contains(*id)))
+            self.named_in(h, key).or_else(|| self.aliases.get(key).copied().filter(|id| h.contains(*id)))
         });
         // (An alias a rule gives: after the names and the aliases written.)
         let found = found.or_else(|| self.ruled.as_ref()?.alias(name).filter(|id| h.contains(*id)));
@@ -1615,7 +1632,7 @@ impl Dimension {
         let key = NameKey::new(name);
         let hkey = NameKey::new(hierarchy);
         let h = self.hierarchy_or_err(hierarchy)?;
-        if h.by_name.contains_key(&key) {
+        if self.named_in(h, &key).is_some() {
             return Err(Error::exists("Element", name));
         }
         if !etype.is_leaf() && is_leaves_key(&hkey) {
@@ -1649,7 +1666,7 @@ impl Dimension {
         if let Some(id) = detached {
             let entry = &self.pool[id as usize];
             if entry.alive && entry.etype == etype {
-                self.hierarchies.get_mut(&hkey).expect("checked").insert_member(id, key);
+                self.hierarchies.get_mut(&hkey).expect("checked").insert_member(id, key, etype.is_leaf());
                 self.put_in_leaves(id);
                 return Ok(id);
             }
@@ -1681,7 +1698,7 @@ impl Dimension {
             true => self.leaves.get_key(key.as_str()).cloned().unwrap_or(key),
             false => key,
         };
-        self.hierarchies.get_mut(&hkey).expect("checked").insert_member(id, key);
+        self.hierarchies.get_mut(&hkey).expect("checked").insert_member(id, key, etype.is_leaf());
         self.put_in_leaves(id);
         Ok(id)
     }
@@ -1698,7 +1715,7 @@ impl Dimension {
         if lh.contains(id) {
             return;
         }
-        lh.insert_member(id, key);
+        lh.insert_member(id, key, true);
         if !self.detached.is_empty() {
             self.detached.remove(&(NameKey::new(LEAVES_HIERARCHY), NameKey::new(&name)));
         }
@@ -1835,7 +1852,7 @@ impl Dimension {
         let mut h = Hierarchy::new(LEAVES_HIERARCHY);
         for (id, e) in self.pool.iter().enumerate() {
             if e.alive && e.etype.is_leaf() {
-                h.insert_member(id as ElementId, self.leaf_key(&e.name));
+                h.insert_member(id as ElementId, self.leaf_key(&e.name), true);
             }
         }
         self.hierarchies.insert(leaves_key, h);
@@ -1888,6 +1905,14 @@ impl Dimension {
             let entry = self.pool.at_mut(id as usize);
             entry.etype = ElementType::Consolidated;
             entry.hierarchy = Some(hkey);
+            // (No longer a leaf of the dimension: each hierarchy that has it
+            // finds it by name itself.)
+            let key = NameKey::new(&pname);
+            for h in self.hierarchies.values_mut() {
+                if h.contains(id) && !h.is_leaves() {
+                    h.by_name.insert(key.clone(), id);
+                }
+            }
             self.leaves.remove(&NameKey::new(&pname));
             if let Some(lh) = self.leaves_hierarchy_mut() {
                 lh.remove_member(id, &pname);
@@ -2233,7 +2258,7 @@ impl Dimension {
                 if self.aliases.get(&nk).is_some_and(|&other| other != id) {
                     return Err(Error::exists("Alias", new.clone()));
                 }
-                if self.hierarchies.values().any(|h| h.by_name.get(&nk).is_some_and(|&e| e != id)) {
+                if self.hierarchies.values().any(|h| self.named_in(h, &nk).is_some_and(|e| e != id)) {
                     return Err(Error::exists("Element", new.clone()));
                 }
             }
@@ -2385,11 +2410,12 @@ impl DimensionBuilder {
                         .pool
                         .get(id as usize)
                         .ok_or_else(|| Error::Stored(format!("image: bad element id {id}")))?;
-                    let key = match entry.etype.is_leaf() {
+                    let leaf = entry.etype.is_leaf();
+                    let key = match leaf {
                         true => self.dim.leaf_key(&entry.name),
                         false => NameKey::of(&entry.name),
                     };
-                    h.insert_member(id, key);
+                    h.insert_member(id, key, leaf);
                 }
             }
             DimensionPiece::Edges(edges) => {
@@ -2655,7 +2681,9 @@ mod tests {
                 let held = d.leaves.get_key(key).unwrap().as_str().as_ptr();
                 assert_eq!(d.hierarchies.len(), 3);
                 for h in d.hierarchies.values() {
-                    assert_eq!(h.by_name.get_key(key).unwrap().as_str().as_ptr(), held, "{name} in {}", h.name);
+                    // (Leaves are named by the dimension alone.)
+                    assert!(h.by_name.get_key(key).is_none(), "{name} in {}", h.name);
+                    assert_eq!(d.find_in(h, name), d.leaves.get(key).copied(), "{name} in {}", h.name);
                 }
                 let id = d.lookup("Berth", name).unwrap();
                 assert_eq!(d.element_name(id), name);
@@ -2665,6 +2693,34 @@ mod tests {
         check(&d);
         check(&DimensionBuilder::rebuilt(&d));
         assert_eq!(std::mem::size_of::<Parents>(), std::mem::size_of::<Vec<ElementId>>());
+    }
+
+    /// Leaves are named by the dimension and found in a hierarchy by
+    /// membership: one taken out of a hierarchy is no longer found there, a
+    /// name a hierarchy has already is refused, and a leaf made a
+    /// consolidation is found by name in each hierarchy that has it.
+    #[test]
+    fn leaves_are_found_in_a_hierarchy_by_membership() {
+        let mut d = Dimension::new("Berth").unwrap();
+        d.add_hierarchy("By Quay").unwrap();
+        for h in ["Berth", "By Quay"] {
+            for l in ["North", "South"] {
+                d.add_element(h, l, ElementType::Numeric).unwrap();
+            }
+        }
+        assert!(d.add_element("By Quay", "north", ElementType::Numeric).is_err(), "a name the hierarchy has");
+        d.remove_element("By Quay", "South").unwrap();
+        assert!(d.lookup("By Quay", "South").is_err());
+        assert!(d.lookup("Berth", "South").is_ok());
+        // A leaf of Berth alone under which another goes is a consolidation.
+        d.add_element("Berth", "East", ElementType::Numeric).unwrap();
+        d.add_element("Berth", "Pier", ElementType::Numeric).unwrap();
+        d.add_edge("Berth", "East", "Pier", 1.0).unwrap();
+        let east = d.lookup("Berth", "East").unwrap();
+        assert_eq!(d.element_type(east), ElementType::Consolidated);
+        assert_eq!(d.find_in(d.hierarchy("Berth").unwrap(), "EAST"), Some(east));
+        assert!(d.lookup("By Quay", "East").is_err() && d.lookup("Leaves", "East").is_err());
+        assert!(d.hierarchy("Berth").unwrap().by_name.get(&NameKey::new("pier")).is_none(), "a leaf");
     }
 
     /// The members of a hierarchy are the elements put in and not taken

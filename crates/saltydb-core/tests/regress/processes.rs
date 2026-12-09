@@ -397,7 +397,7 @@ fn a_rebuilt_dimension_keeps_what_belongs_to_its_elements() {
     let note = |e: &str| {
         let m = db.model();
         let d = m.dimension("A").unwrap();
-        d.default_hierarchy().unwrap().find(e).and_then(|id| d.attribute_value("Note", id).cloned()).is_some()
+        d.find_in(d.default_hierarchy().unwrap(), e).and_then(|id| d.attribute_value("Note", id).cloned()).is_some()
     };
     assert!(note("b"));
     // c was not put back: it is a new element when it is made again.
@@ -609,7 +609,7 @@ fn elements_inserted_before_others() {
     let d = m.dimension("A").unwrap();
     let h = d.default_hierarchy().unwrap();
     let names = |e: &str| -> Vec<String> {
-        h.children(h.find(e).unwrap()).iter().map(|(c, _)| d.element_name(*c).to_string()).collect()
+        h.children(d.find_in(h, e).unwrap()).iter().map(|(c, _)| d.element_name(*c).to_string()).collect()
     };
     assert_eq!(names("Tot"), ["a", "b", "new"]);
 }
