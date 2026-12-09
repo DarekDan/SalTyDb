@@ -81,15 +81,16 @@ weights from 1e-12 to 1e9, billions of rule-derived cells, a cube where every ce
 | First run | 245.8 s | 29.9 s | **8.2× faster** |
 | Best of two more runs | 21.1 s | 1.1 s | **19× faster** |
 
-At scale, on one laptop (4 dimensions, random cells):
+At scale, on one laptop (4 dimensions, random cells; memory counts everything the cells take,
+filters included):
 
 | | 10M cells | 100M cells | 1B cells |
 | --- | --- | --- | --- |
-| Memory | ~7 bytes/cell | 6.0 bytes/cell | 5.7 bytes/cell |
-| Load | 2.4M cells/s | 2.0M cells/s | 1.4–1.5M cells/s |
-| Slice over the whole cube, warm | 0.6 ms | 0.8 ms | 0.6 ms |
-| Checkpoint | 0.2 s | 0.8 s | 16 s |
-| Reopen | 0.1 s | 0.1 s (mapped) | 7.6 s |
+| Memory | 6.7 bytes/cell | 5.8 bytes/cell | 6.1 bytes/cell |
+| Load | 3.1M cells/s | 2.7M cells/s | 2.0M cells/s |
+| Slice over the whole cube, warm | 0.08 ms | 0.11 ms | 0.09 ms |
+| Checkpoint | 0.2 s | 0.9 s | 7.3 s |
+| Reopen | 0.02 s | 0.1 s (mapped) | 0.7 s |
 
 Why it is faster:
 

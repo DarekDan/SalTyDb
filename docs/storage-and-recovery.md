@@ -68,10 +68,13 @@ committed transaction a moment before another's.
 A cube's numeric cells are a hash map of recent writes over immutable sorted runs (see
 [the design](design/calculation-engine.md)). Full buffers are sorted into runs, and runs merged,
 without the cube's lock. Runs pack keys and values per block of 128 cells: values that are
-integers or decimals with up to four places take only the bits their range needs (amounts from 1
-to 100: 7 bits), which about halves the memory per cell. Checkpoints are framed images written from the runs (no copy of the
-cube) and read back a frame at a time; their numeric cells are packed the same way (about 4.5
-bytes per cell for 10M cells).
+integers or decimals with up to ten places take only the bits their range needs (amounts from 1
+to 100: 7 bits), which about halves the memory per cell. Each newer run has a Bloom filter; the
+oldest, which holds most cells, has none: the store's key filter answers for it (also for the
+copies of the cells readers hold, which share it). `POST Cubes('c')/saltydb.StorageAdvice`
+estimates what a cell would take with the dimensions in other orders. Checkpoints are framed images written from the runs (no copy of the
+cube) and read back a frame at a time; their numeric cells are packed the same way (about 4.7 to
+5.3 bytes per cell on disk).
 
 ## Logs and shards
 
