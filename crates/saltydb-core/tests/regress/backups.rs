@@ -368,8 +368,9 @@ fn files_holding(dir: &Path, bytes: &[u8]) -> Vec<std::path::PathBuf> {
 #[test]
 fn a_purge_leaves_no_deleted_value_in_the_data_folder() {
     let db = counters();
-    // (No short decimal form: stored as plain f64s, which a search finds.)
-    let (cleared, over) = (std::f64::consts::PI * 1e5, std::f64::consts::E * 1e5);
+    // (No decimal form of ten places or fewer: stored as plain f64s, which
+    // a search finds.)
+    let (cleared, over) = (1e5 / 3.0, 2e5 / 3.0);
     put(&db, "C", &["a", "v"], cleared);
     put(&db, "C", &["b", "v"], over);
     put(&db, "C", &["c", "v"], 5.0);
