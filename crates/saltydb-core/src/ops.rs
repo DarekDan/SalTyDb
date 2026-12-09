@@ -72,7 +72,7 @@ pub(crate) mod cell_frame {
         Wide,
         /// Numbers an `f32` holds exactly, four bytes each.
         Narrow,
-        /// Numbers that are whole multiples of `10^-scale` (scale 0 to 4),
+        /// Numbers that are whole multiples of `10^-scale` (scale 0 to 10),
         /// each the multiple as a variable-length integer: amounts from 1 to
         /// 63 or tenths up to 6.3 take a byte, where an `f32` took four and
         /// 0.1 eight. Each read back bit for bit (checked as written).
@@ -80,8 +80,8 @@ pub(crate) mod cell_frame {
     }
 
     /// The largest power of ten a scaled frame divides by.
-    const MAX_SCALE: usize = 4;
-    const POW10: [f64; MAX_SCALE + 1] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
+    const MAX_SCALE: usize = 10;
+    const POW10: [f64; MAX_SCALE + 1] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
 
     /// `n` as a whole multiple of `10^-scale` that reads back bit for bit.
     #[inline]
@@ -1008,7 +1008,7 @@ mod cell_write_tests {
         assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
     }
 
-    /// Numbers that are whole multiples of a power of ten up to 10^-4 are
+    /// Numbers that are whole multiples of a power of ten up to 10^-10 are
     /// framed as those multiples, a byte or a few each, and read back bit for
     /// bit; a frame with a number no such scale holds exactly (a third,
     /// -0.0, NaN) keeps eight or four bytes a value.
@@ -1043,6 +1043,8 @@ mod cell_write_tests {
         assert_eq!(kind(&[1.0, 2.0, 63.0]), Values::Scaled(0));
         assert_eq!(kind(&[0.1, 0.25, 1234.5678]), Values::Scaled(4));
         assert_eq!(kind(&[1.0 / 3.0, 2.0]), Values::Wide);
+        assert_eq!(kind(&[1.234567, 0.5, 0.0000000001]), Values::Scaled(10));
+        assert_eq!(kind(&[1.08765, 0.92]), Values::Scaled(5));
         assert_eq!(kind(&[-0.0, 1.0]), Values::Narrow);
         // Amounts of 1 to 63: a byte each, with two of coordinates.
         let amounts: Vec<f64> = (0..10_000).map(|i| f64::from(i % 63 + 1)).collect();

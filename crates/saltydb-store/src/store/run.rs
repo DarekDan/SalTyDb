@@ -518,7 +518,11 @@ pub(super) mod wide {
     }
 }
 
-pub(super) const POW10: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
+/// (To ten places: rates, exchange rates and shares are stored to five and
+/// more, and a block with one such went to plain `f64`s, eight bytes a
+/// value. A scale past what a value needs is never tried: the least that
+/// reads every value back bit for bit is taken.)
+pub(super) const POW10: [f64; 11] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
 
 /// The power of ten a block of a run scales its values by. The scale is a
 /// byte of the file: one past the table (a damaged file, which its checksum
@@ -553,7 +557,7 @@ const _: () = assert!(std::mem::size_of::<ValueBlock>() == 24);
 
 /// Run values in blocks of 128. Planning data is mostly integers or
 /// decimals with few places, so a block whose values are all exact
-/// multiples of `10^-k` (k <= 4) is stored as offsets from its smallest value
+/// multiples of `10^-k` (k <= 10) is stored as offsets from its smallest value
 /// at the bit width the block needs (amounts from 1 to 100: 7 bits); other
 /// blocks keep plain `f64`s. Decoding reproduces every value bit for bit
 /// (checked when packing).

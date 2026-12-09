@@ -1900,3 +1900,24 @@ fn a_relayout_packs_the_keys_tight() {
     assert_eq!(s.get_number(&[5000, 1]), 7.0);
     assert_eq!(s.get_number(&cell(59_999)), 60_000.0);
 }
+
+/// Rates to five places and more (exchange rates, shares) are packed as
+/// scaled integers to ten places, bit for bit, where a block of them was
+/// held as plain f64s.
+#[test]
+fn rates_to_ten_places_are_packed() {
+    // (As read from text: the nearest doubles to the decimals.)
+    let rates: Vec<f64> = (0..128).map(|i| f64::from(108_000 + i) / 1e5).collect();
+    let shares: Vec<f64> = (0..128).map(|i| f64::from(i * 7) / 1e10).collect();
+    for values in [rates, shares] {
+        let p = PackedValues::from_vec(values.clone());
+        assert_ne!(p.blocks[0].width, RAW, "{:?}", &values[..3]);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(p.get(i).to_bits(), v.to_bits(), "value {i}: {v}");
+        }
+        let mut out = [0f64; BLOCK];
+        p.decode_block(0, &mut out);
+        assert!(out.iter().zip(&values).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(p.bytes() < 128 * 8 / 2, "{} bytes", p.bytes());
+    }
+}
