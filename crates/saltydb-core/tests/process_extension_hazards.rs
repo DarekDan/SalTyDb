@@ -18,6 +18,20 @@ const LOCK_WAIT: u64 = 40;
 /// A test that takes this long waited for a lock that was never coming.
 const NO_WAIT: Duration = Duration::from_secs(15);
 
+/// Processes started beside a run are bounded for the whole server (one
+/// thread each): the test that fills the bound runs alone, the tests that
+/// start such processes beside each other (one of them was refused, now and
+/// then, while that test held every place).
+static ROOM: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn room_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    ROOM.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn room_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+    ROOM.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn config(dir: &std::path::Path, lock_wait: u64) -> DatabaseConfig {
     let mut c = DatabaseConfig::in_dir("H", dir);
     c.storage.sync_mode = SyncMode::Never;
@@ -155,6 +169,7 @@ const EAST: [&str; 4] = ["East", "Y1", "Budget", "Load"];
 /// it started then takes the name and ends.
 #[test]
 fn waiting_for_a_process_that_wants_the_name_the_run_holds_aborts() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(&db, "child", "Synchronized('turn');\nCellPutN(2, 'Plan', 'South', 'Y1', 'Budget', 'Load');", &[]);
@@ -179,6 +194,7 @@ CellPutN(3, 'Spare', 'East', 'Y1', 'Budget', 'Load');";
 /// after a `ProcessCommit` (a name is held to the end of the run).
 #[test]
 fn a_name_held_across_a_commit_still_refuses_the_wait() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(&db, "child", "Synchronized('turn');\nCellPutN(2, 'Plan', 'South', 'Y1', 'Budget', 'Load');", &[]);
@@ -202,6 +218,7 @@ done = JoinAsyncExecuteProcess(tokens, 30);";
 /// free, and the same run goes through.
 #[test]
 fn waiting_for_a_process_that_writes_the_cube_the_run_wrote() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(&db, "child", "CellPutN(2, 'Plan', 'South', 'Y1', 'Budget', 'Load');", &[]);
@@ -231,6 +248,7 @@ CellPutN(done * 10 + AsyncExecuteProcessResult(ArrayGetN(tokens, 1)), 'Plan', 'E
 /// is in anybody's way.
 #[test]
 fn processes_writing_other_cubes_are_waited_for_with_writes_pending() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(
@@ -254,6 +272,7 @@ CellPutN(CellGetN('Spare', 'All Stations', 'Y1', 'Budget', 'Load'), 'Plan', 'Eas
 /// read, a pause and a write under the name lose no update.
 #[test]
 fn processes_side_by_side_take_turns_under_a_name() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(
@@ -290,6 +309,7 @@ CellPutS(r, 'Spare', 'North', 'Y1', 'Actual', 'Note');";
 /// both end, and the run waiting for them is not held up.
 #[test]
 fn processes_that_deadlock_each_other_both_end() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     let child = "Synchronized(pFirst);
@@ -324,6 +344,7 @@ r = NumberToString(done) | ',' | NumberToString(AsyncExecuteProcessResult(ArrayG
 /// and every one of them ends.
 #[test]
 fn a_process_starting_itself_without_end_is_bounded() {
+    let _room = room_alone();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(
@@ -356,6 +377,7 @@ IF(JoinAsyncExecuteProcess(tokens, 10) <> 1); ProcessError; ENDIF;";
 /// another run, where the same numbers name nothing.
 #[test]
 fn tokens_and_arrays_mean_nothing_in_a_process_started_beside_the_run() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(&db, "push", "ArrayPushN(pList, 4);", &[("pList", ParamValue::Number(0.0))]);
@@ -386,6 +408,7 @@ END;
 /// ends; one that does not compile ends as an aborted one.
 #[test]
 fn every_way_a_process_ends_is_read_from_its_token() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     for (name, code) in [
@@ -427,6 +450,7 @@ r = NumberToString(done) | ':' | ArrayJoin(codes, ',');
 /// tokens.
 #[test]
 fn waits_for_nothing_and_for_what_is_no_token() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(&db, "one", "x = 1;", &[]);
@@ -464,6 +488,7 @@ CellPutN(x, 'Plan', 'East', 'Y1', 'Budget', 'Load');"
 /// on and commits by itself.
 #[test]
 fn processes_not_waited_for_go_on_when_the_run_rolls_back() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(&db, "slow", "Sleep(200);\nCellPutN(8, 'Plan', 'South', 'Y1', 'Budget', 'Load');", &[]);
@@ -481,6 +506,7 @@ ProcessRollback;";
 /// transactions.
 #[test]
 fn a_process_that_commits_as_it_goes_is_waited_for() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     store(
@@ -845,6 +871,7 @@ fn a_slice_copy_between_cubes_that_do_not_match_aborts() {
 /// while the run that started them waits: every slice lands whole.
 #[test]
 fn slices_copied_side_by_side() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let db = db(dir.path());
     fill(&db, dir.path());
@@ -1102,6 +1129,7 @@ CellPutN(n, 'Spare', 'East', 'Y3', 'Actual', 'Load');";
 /// the whole read back after a restart.
 #[test]
 fn commits_copies_and_processes_side_by_side_across_shards() {
+    let _room = room_shared();
     let dir = tempfile::tempdir().unwrap();
     let sharded = || {
         let mut c = config(dir.path(), LOCK_WAIT);
