@@ -205,7 +205,8 @@ pub(super) fn consolidate_many(
     dims: &[Arc<Dimension>],
     targets: &[&[ElementId]],
 ) -> Result<Vec<f64>> {
-    crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || consolidate_many_inner(model, cube, compiled, dims, targets))
+    let (room, piece) = compiled.stack_room();
+    crate::with_stack_of(room, piece, || consolidate_many_inner(model, cube, compiled, dims, targets))
 }
 
 pub(super) fn consolidate_many_inner(

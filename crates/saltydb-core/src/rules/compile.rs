@@ -264,7 +264,33 @@ pub struct Compiled {
     /// reader of the cube: 2 to 3 million answers a second from 2 threads
     /// to 12 alike; striped, 14 to 20 million from 8 or 12.)
     pub(super) covered: crate::striped::Striped<CoveredMemo>,
+    /// The longest row of operators in the rules (see
+    /// `Compiled::stack_room`).
+    pub(super) tallest: usize,
 }
+
+impl Compiled {
+    /// The stack an evaluation of these rules keeps free before it starts,
+    /// and the piece it is given when there is less. The expressions are
+    /// walked a call per level in many places (the kernels' index of an
+    /// expression, the checks of what it reads, the evaluators), not all
+    /// of them asking for room as they go: a row of operators at the limit,
+    /// read for a total through the kernels on a thread of a request's
+    /// stack (or less), ran off it, which ends the server. So the room
+    /// follows the rules' longest row, as their compilation's does.
+    pub(super) fn stack_room(&self) -> (usize, usize) {
+        if self.tallest <= ROW_ON_THE_STACK {
+            return (crate::PART_ROOM, crate::PART_PIECE);
+        }
+        let room = (self.tallest * EVAL_STACK_PER_OPERATOR).max(crate::PART_ROOM);
+        (room, room * 2)
+    }
+}
+
+/// The stack an evaluation keeps for each operator of the rules' longest
+/// row (see `Compiled::stack_room`): an unoptimized build's frames are
+/// several times an optimized one's.
+pub(super) const EVAL_STACK_PER_OPERATOR: usize = if cfg!(debug_assertions) { 16 * 1024 } else { 4 * 1024 };
 
 /// One stripe of `Compiled::covered`: the answers by masked cell for one
 /// structure of the cube's dimensions.
@@ -1882,10 +1908,12 @@ pub fn compile(text: &str, model: &Model, cube: &Cube) -> std::result::Result<Co
     // what it depends on, a call per level: one with a long row of
     // operators on a stack of its own, big enough for the row (the usual
     // rules, a few operators deep, on the thread's).
-    if tallest > ROW_ON_THE_STACK {
-        return crate::on_new_stack(tallest * STACK_PER_OPERATOR, || compile_statements(text, statements, model, cube));
-    }
-    compile_statements(text, statements, model, cube)
+    let compiled = if tallest > ROW_ON_THE_STACK {
+        crate::on_new_stack(tallest * STACK_PER_OPERATOR, || compile_statements(text, statements, model, cube))
+    } else {
+        compile_statements(text, statements, model, cube)
+    };
+    compiled.map(|c| Compiled { tallest, ..c })
 }
 
 /// The longest row of operators compiled on the thread's own stack.
@@ -1997,6 +2025,7 @@ pub(super) fn compile_statements(
         named_at: Default::default(),
         covered: Default::default(),
         undefvals: parser::declares_undefvals(text),
+        tallest: 0,
     })
 }
 

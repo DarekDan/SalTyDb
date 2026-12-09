@@ -2098,3 +2098,30 @@ fn rules_set_again_without_a_calculation_change_keep_their_totals() {
     );
     assert_eq!(num(&db, "Total", "Revenue"), 0.0);
 }
+
+/// A row of operators at the limit, read for a total through the kernels
+/// on a thread of a small stack: the walks of the expression a
+/// level at a time that ask for no room as they go (the kernels' index of
+/// it among them) are given room by the length of the row, as its
+/// compilation is, and the stack never runs out (which ends the server).
+#[test]
+fn rows_at_the_limit_are_read_through_the_kernels_on_a_small_stack() {
+    use saltydb_core::rules::tuning;
+    let _kernels = tuning::hold(&tuning::KERNEL_MIN_CELLS, 1);
+    // (More than the room every evaluation keeps, so the row's own is what
+    // is asked: an unoptimized build keeps a megabyte.)
+    let stack = if cfg!(debug_assertions) { 2 << 20 } else { 1 << 20 };
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(cfg(dir.path())).unwrap();
+            build(&db, 2);
+            set_rules(&db, Some(&format!("SKIPCHECK;\n['Fixed'] = N: 1{};\n", "+1".repeat(1999))));
+            assert_eq!(num(&db, "i0", "Fixed"), 2000.0);
+            assert_eq!(num(&db, "Total", "Fixed"), 4000.0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

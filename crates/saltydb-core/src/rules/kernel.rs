@@ -1494,8 +1494,8 @@ impl<'a> Kernel<'a> {
                 if !qualifier_applies(&s.qualifier, CellKind::ConsolidatedNumeric) {
                     continue;
                 }
-                match crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || self.statement(all, &s.expr, coords, depth))?
-                {
+                let (room, piece) = c.stack_room();
+                match crate::with_stack_of(room, piece, || self.statement(all, &s.expr, coords, depth))? {
                     Flow::Value(v) => {
                         given = Some(v);
                         break;
@@ -1767,7 +1767,8 @@ impl<'a> Kernel<'a> {
         let _leaf = Reset(&self.at_total, self.at_total.replace(false));
         // (The statement being evaluated, for the trace.)
         let failed = Cell::new(s.line);
-        let v = crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || {
+        let (room, piece) = self.compiled.map_or((crate::PART_ROOM, crate::PART_PIECE), Compiled::stack_room);
+        let v = crate::with_stack_of(room, piece, || {
             // The statements of the cell in turn, as the general evaluation
             // takes them: `CONTINUE` goes on to the next, and past the last
             // (or at `STET`) the cell is as stored.

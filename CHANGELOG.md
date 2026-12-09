@@ -33,6 +33,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
   20 million answers a second from 8 or 12 threads, where one lock held them to 2 to 3 million
   however many there were.
 
+### Fixed
+
+- Rules: a row of operators at the limit (about 2,000), read for a total through the kernels, ran a thread of 1 MB of stack off it, which ends the server (the kernels' index of the expression, among other walks of it a level at a time, asks for no room as it goes). An evaluation now keeps room for the rules' longest row before it starts, as their compilation does.
+
 ### Changed
 
 - Storage: the bytes a cube's cells take, as `Cube::storage` gives them, count the store's key filter (1.4 bytes a cell on the 10M-cell measure, which said 6.4 bytes a cell and takes 7.8); `Cube::footprint` gives them part by part (keys, values packed and plain, block headers, Bloom filters, zone maps, key filter) with the value and key blocks counted by bit width.

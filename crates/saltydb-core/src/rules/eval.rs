@@ -198,7 +198,8 @@ pub fn read(
     });
     // Models chain DB() reads and consolidations deeply: grow the stack on
     // the heap instead of overflowing it.
-    let out = crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || read_inner(model, cube, compiled, dims, coords))?;
+    let (room, piece) = compiled.stack_room();
+    let out = crate::with_stack_of(room, piece, || read_inner(model, cube, compiled, dims, coords))?;
     // Within an evaluation, a cell that took other rule cells to work out
     // is kept for the cells that read it next.
     if let (CellValue::Number(v), ruled) = &out {
@@ -354,7 +355,7 @@ pub fn read_total(model: &Model, cube: &Cube, coords: &[ElementId], totals: &Tot
     if totals.iter().all(Option::is_none) {
         return model.read_cell(cube, coords);
     }
-    crate::with_stack_of(256 * 1024, 4 * 1024 * 1024, || read_total_inner(model, cube, coords, totals))
+    crate::with_stack_of(crate::PART_ROOM, crate::PART_PIECE, || read_total_inner(model, cube, coords, totals))
 }
 
 pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId], totals: &Totals) -> Result<CellValue> {
