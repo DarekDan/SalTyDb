@@ -64,30 +64,86 @@ pub(crate) mod cell_frame {
     }
 
     /// How a frame holds its values.
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, PartialEq, Debug)]
     pub(crate) enum Values {
         /// Numbers and text, each with its kind.
-        Mixed = 0,
+        Mixed,
         /// Numbers, eight bytes each.
-        Wide = 1,
+        Wide,
         /// Numbers an `f32` holds exactly, four bytes each.
-        Narrow = 2,
+        Narrow,
+        /// Numbers that are whole multiples of `10^-scale` (scale 0 to 4),
+        /// each the multiple as a variable-length integer: amounts from 1 to
+        /// 63 or tenths up to 6.3 take a byte, where an `f32` took four and
+        /// 0.1 eight. Each read back bit for bit (checked as written).
+        Scaled(u8),
+    }
+
+    /// The largest power of ten a scaled frame divides by.
+    const MAX_SCALE: usize = 4;
+    const POW10: [f64; MAX_SCALE + 1] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
+
+    /// `n` as a whole multiple of `10^-scale` that reads back bit for bit.
+    #[inline]
+    fn scaled(n: f64, scale: usize) -> Option<i64> {
+        let x = (n * POW10[scale]).round();
+        if !x.is_finite() || x.abs() >= 9.0e15 {
+            return None;
+        }
+        let i = x as i64;
+        (((i as f64) / POW10[scale]).to_bits() == n.to_bits()).then_some(i)
+    }
+
+    #[inline]
+    fn zigzag(i: i64) -> u64 {
+        ((i << 1) ^ (i >> 63)) as u64
+    }
+
+    #[inline]
+    fn varint_len(v: u64) -> usize {
+        (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
     }
 
     impl Values {
-        /// For numbers alone (`None`: there is text among the values).
-        pub(crate) fn of(numbers: impl Iterator<Item = Option<f64>>) -> Values {
+        /// For numbers alone (`None`: there is text among the values): the
+        /// form that takes the fewest bytes.
+        pub(crate) fn of<I: Iterator<Item = Option<f64>>>(numbers: impl Fn() -> I) -> Values {
             let mut narrow = true;
-            for n in numbers {
+            // The least scale every number so far takes (past the last: none).
+            let mut scale = 0usize;
+            for n in numbers() {
                 match n {
                     None => return Values::Mixed,
-                    Some(n) => narrow = narrow && f64::from(n as f32).to_bits() == n.to_bits(),
+                    Some(n) => {
+                        narrow = narrow && f64::from(n as f32).to_bits() == n.to_bits();
+                        while scale <= MAX_SCALE && scaled(n, scale).is_none() {
+                            scale += 1;
+                        }
+                    }
                 }
             }
-            if narrow {
-                Values::Narrow
+            let plain = if narrow { Values::Narrow } else { Values::Wide };
+            if scale > MAX_SCALE {
+                return plain;
+            }
+            let (mut bytes, mut count) = (0usize, 0usize);
+            for n in numbers().flatten() {
+                bytes += varint_len(zigzag(scaled(n, scale).expect("checked")));
+                count += 1;
+            }
+            if bytes < count * if narrow { 4 } else { 8 } {
+                Values::Scaled(scale as u8)
             } else {
-                Values::Wide
+                plain
+            }
+        }
+
+        fn byte(self) -> u8 {
+            match self {
+                Values::Mixed => 0,
+                Values::Wide => 1,
+                Values::Narrow => 2,
+                Values::Scaled(_) => 3,
             }
         }
     }
@@ -149,6 +205,11 @@ pub(crate) mod cell_frame {
                 Val::Number(n) if self.kind == Values::Narrow => {
                     self.values.extend_from_slice(&(n as f32).to_le_bytes());
                 }
+                Val::Number(n) if matches!(self.kind, Values::Scaled(_)) => {
+                    let Values::Scaled(scale) = self.kind else { unreachable!("matched") };
+                    let i = scaled(n, scale as usize).expect("the frame's scale holds every value");
+                    put_varint(&mut self.values, zigzag(i));
+                }
                 Val::Number(n) => {
                     if self.kind == Values::Mixed {
                         self.values.push(0);
@@ -170,7 +231,10 @@ pub(crate) mod cell_frame {
             out.push(FORMAT);
             put_varint(&mut out, self.cells);
             put_varint(&mut out, self.arity.map_or(0, |a| a as u64 + 1));
-            out.push(self.kind as u8);
+            out.push(self.kind.byte());
+            if let Values::Scaled(scale) = self.kind {
+                out.push(scale);
+            }
             out.extend_from_slice(&self.coords);
             out.extend_from_slice(&self.values);
             out
@@ -179,10 +243,12 @@ pub(crate) mod cell_frame {
 
     pub(crate) fn encode(cells: &[CellWrite]) -> Vec<u8> {
         let arity = cells.first().map(|c| c.coords.len()).filter(|a| cells.iter().all(|c| c.coords.len() == *a));
-        let kind = Values::of(cells.iter().map(|c| match &c.value {
-            CellValue::Number(n) => Some(*n),
-            CellValue::String(_) => None,
-        }));
+        let kind = Values::of(|| {
+            cells.iter().map(|c| match &c.value {
+                CellValue::Number(n) => Some(*n),
+                CellValue::String(_) => None,
+            })
+        });
         let mut w = Writer::new(arity, kind, cells.len());
         for c in cells {
             w.push(
@@ -209,6 +275,13 @@ pub(crate) mod cell_frame {
             0 => Values::Mixed,
             1 => Values::Wide,
             2 => Values::Narrow,
+            3 => {
+                pos += 1;
+                match *buf.get(pos).ok_or_else(short)? {
+                    s if s as usize <= MAX_SCALE => Values::Scaled(s),
+                    other => return Err(format!("cell frame: values scaled by an unknown power ({other})")),
+                }
+            }
             other => return Err(format!("cell frame: values of an unknown kind ({other})")),
         };
         pos += 1;
@@ -238,6 +311,10 @@ pub(crate) mod cell_frame {
         for cell in &mut out {
             cell.value = if kind == Values::Wide {
                 CellValue::Number(number(&mut pos)?)
+            } else if let Values::Scaled(scale) = kind {
+                let z = get_varint(buf, &mut pos)?;
+                let i = ((z >> 1) as i64) ^ -((z & 1) as i64);
+                CellValue::Number(if scale == 0 { i as f64 } else { (i as f64) / POW10[scale as usize] })
             } else if kind == Values::Narrow {
                 let bytes = buf.get(pos..pos + 4).ok_or_else(short)?;
                 pos += 4;
@@ -343,7 +420,7 @@ impl Serialize for TxOps<'_> {
                     let arity = keys.next().map(<[ElementId]>::len).filter(|a| keys.all(|k| k.len() == *a));
                     let kind = match self.0.texts().next() {
                         Some(_) => cell_frame::Values::Mixed,
-                        None => cell_frame::Values::of(self.0.numbers().map(|(_, n)| Some(n))),
+                        None => cell_frame::Values::of(|| self.0.numbers().map(|(_, n)| Some(n))),
                     };
                     let mut frame = cell_frame::Writer::new(arity, kind, self.0.len());
                     for (k, n) in self.0.numbers() {
@@ -929,6 +1006,48 @@ mod cell_write_tests {
         assert_eq!(ciborium::from_reader::<Op, _>(&bytes[..]).unwrap(), op);
         let json = serde_json::to_string(&op).unwrap();
         assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
+    }
+
+    /// Numbers that are whole multiples of a power of ten up to 10^-4 are
+    /// framed as those multiples, a byte or a few each, and read back bit for
+    /// bit; a frame with a number no such scale holds exactly (a third,
+    /// -0.0, NaN) keeps eight or four bytes a value.
+    #[test]
+    fn scaled_numbers_are_framed_in_few_bytes() {
+        use cell_frame::{decode, encode, Values};
+        let frame = |values: &[f64]| -> (Vec<u8>, Vec<CellWrite>) {
+            let cells: Vec<CellWrite> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| CellWrite { coords: vec![i as u32, 3], value: CellValue::Number(*v) })
+                .collect();
+            (encode(&cells), cells)
+        };
+        let kind = |values: &[f64]| Values::of(|| values.iter().map(|v| Some(*v)));
+        for values in [
+            vec![1.0, 2.0, 63.0, 100.0, -5.0, 0.0],
+            vec![0.1, 0.25, 1234.5678, -0.0001, 9.0e11],
+            vec![1.0 / 3.0, 2.0],
+            vec![-0.0, 1.0],
+            vec![f64::NAN, 1.0],
+            vec![f64::INFINITY],
+            vec![8.9e15, -8.9e15],
+        ] {
+            let (bytes, cells) = frame(&values);
+            let back = decode(&bytes).unwrap();
+            for (a, b) in cells.iter().zip(&back) {
+                let (CellValue::Number(x), CellValue::Number(y)) = (&a.value, &b.value) else { panic!() };
+                assert_eq!(x.to_bits(), y.to_bits(), "{values:?}");
+            }
+        }
+        assert_eq!(kind(&[1.0, 2.0, 63.0]), Values::Scaled(0));
+        assert_eq!(kind(&[0.1, 0.25, 1234.5678]), Values::Scaled(4));
+        assert_eq!(kind(&[1.0 / 3.0, 2.0]), Values::Wide);
+        assert_eq!(kind(&[-0.0, 1.0]), Values::Narrow);
+        // Amounts of 1 to 63: a byte each, with two of coordinates.
+        let amounts: Vec<f64> = (0..10_000).map(|i| f64::from(i % 63 + 1)).collect();
+        let (bytes, _) = frame(&amounts);
+        assert!(bytes.len() < 10_000 * 5, "{} bytes", bytes.len());
     }
 
     /// The cells of a write are one block of bytes in the logs' format: read
