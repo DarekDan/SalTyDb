@@ -744,6 +744,27 @@ fn memory_of_a_large_dimension() {
         "a dimension of {LEAVES} leaves in two hierarchies: {:.1} B an element held, built in {took:?}",
         held as f64 / LEAVES as f64
     );
+    // The leaf lists of every consolidation, as totals ask for them: a total
+    // of each hierarchy over its groups (the same leaves in both).
+    for h in ["Berth", "By Quay"] {
+        d.add_element(h, &format!("{h} All"), ElementType::Consolidated).unwrap();
+        for g in 0..GROUPS {
+            d.add_edge(h, &format!("{h} All"), &format!("{h} Group {g:05}"), 1.0).unwrap();
+        }
+    }
+    let before = LIVE.load(Ordering::Relaxed);
+    let mut entries = 0;
+    for h in ["Berth", "By Quay"] {
+        for name in std::iter::once(format!("{h} All")).chain((0..GROUPS).map(|g| format!("{h} Group {g:05}"))) {
+            entries += d.leaf_weights(d.lookup(h, &name).unwrap()).len();
+        }
+    }
+    let lists = LIVE.load(Ordering::Relaxed) - before;
+    println!(
+        "leaf lists of every consolidation: {:.1} MB held for {entries} leaves listed ({:.1} MB as pairs of a leaf and a weight)",
+        lists as f64 / 1e6,
+        (entries * 16) as f64 / 1e6
+    );
     drop(d);
 }
 

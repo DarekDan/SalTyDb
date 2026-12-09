@@ -779,9 +779,7 @@ fn kept_totals_follow_what_they_depend_on() {
             for total in ["AllKilns", "FirstKilns"] {
                 let Some(t) = hierarchy.find(total) else { continue };
                 let leaves = kilns.leaf_weights(t);
-                sums.push(
-                    leaves.iter().map(|(e, w)| w * num(&db, "Pottery", &[kilns.element_name(*e), measure])).sum(),
-                );
+                sums.push(leaves.iter().map(|(e, w)| w * num(&db, "Pottery", &[kilns.element_name(e), measure])).sum());
                 cells.push([total, measure]);
             }
             let refs: Vec<&[&str]> = cells.iter().map(|c| c.as_slice()).collect();

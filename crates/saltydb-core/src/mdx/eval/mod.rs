@@ -1075,7 +1075,7 @@ impl<'a> Evaluator<'a> {
                         let leaves = (0..dim.id_capacity() as ElementId)
                             .filter(|e| dim.element(*e).is_some() && dim.element_type(*e).is_leaf())
                             .count();
-                        under.len() == leaves && under.iter().all(|(_, w)| *w == 1.0)
+                        under.len() == leaves && under.iter().all(|(_, w)| w == 1.0)
                     }
                     MId::Calc(_) => true,
                 };
@@ -1104,9 +1104,9 @@ impl<'a> Evaluator<'a> {
             let MId::Element(e) = part.id else { continue };
             let under = dim.leaf_weights(e);
             if i == 0 {
-                leaves = under.iter().copied().collect();
+                leaves = under.iter().collect();
             } else {
-                let weights: rustc_hash::FxHashMap<ElementId, f64> = under.iter().copied().collect();
+                let weights: rustc_hash::FxHashMap<ElementId, f64> = under.iter().collect();
                 leaves = leaves.into_iter().filter_map(|(l, w)| weights.get(&l).map(|x| (l, w * x))).collect();
             }
         }

@@ -579,7 +579,7 @@ pub(super) fn split_total(
         return None;
     }
     let mut parts = Vec::with_capacity(leaves.len());
-    for &(l, w) in leaves.iter() {
+    for (l, w) in leaves.iter() {
         // A leaf whose weights cancel (1 by one path, -1 by another) adds
         // nothing unless it holds an error cell, which makes the total
         // one: left to the sum over the leaves, which has it so. (Left
@@ -800,7 +800,7 @@ pub(super) fn covering_cell(compiled: &Compiled, dims: &[Arc<Dimension>], coords
                 return None;
             }
             for (e, _) in leaves.iter() {
-                if let Some(list) = ix.by_element.get(e) {
+                if let Some(list) = ix.by_element.get(&e) {
                     out.extend_from_slice(list);
                 }
             }
@@ -874,7 +874,7 @@ pub(super) fn closed_plan(
                 }
                 for (e, x) in leaves.iter() {
                     let mut part = c.clone();
-                    part[p] = *e;
+                    part[p] = e;
                     work.push((w * x, part));
                 }
             }
@@ -918,7 +918,7 @@ pub(super) fn linear_plan(
     plan: &mut Plan,
 ) -> bool {
     let leaves: Vec<crate::dimension::LeafWeights> = dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
-    let sums: Vec<f64> = leaves.iter().map(|l| l.iter().map(|(_, x)| *x).sum()).collect();
+    let sums: Vec<f64> = leaves.iter().map(|l| l.iter().map(|(_, x)| x).sum()).collect();
     let mut constant = 0.0;
     let mut added: Vec<(f64, Source, Vec<ElementId>)> = Vec::new();
     let mut cubes: Vec<Arc<Cube>> = plan.cubes.clone();
@@ -1051,7 +1051,7 @@ pub(super) fn linear_plan(
         'combos: loop {
             let mut wd = 1.0;
             for (p, i) in positions.iter().zip(&idx) {
-                let (e, x) = leaves[*p][*i];
+                let (e, x) = leaves[*p].get(*i);
                 at[*p] = e;
                 wd *= x;
             }
@@ -1118,7 +1118,7 @@ pub(super) fn piecewise_plan(
         return false;
     }
     let leaves: Vec<FxHashMap<ElementId, f64>> =
-        dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c).iter().copied().collect()).collect();
+        dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c).iter().collect()).collect();
     let region: Region =
         leaves.iter().map(|m| Some(Arc::new(m.keys().copied().collect::<FxHashSet<ElementId>>()))).collect();
     let Ok(Some(keys)) = support_keys(model, cube, compiled, dims, &pw.holds, &region, 0) else { return false };
@@ -1220,7 +1220,7 @@ pub(super) fn separable_sum(
         'combos: loop {
             let mut wd = 1.0;
             for (p, i) in positions.iter().zip(&idx) {
-                let (e, x) = leaves[*p][*i];
+                let (e, x) = leaves[*p].get(*i);
                 at[*p] = e;
                 wd *= x;
             }
@@ -1728,7 +1728,7 @@ pub(super) fn consolidate_leaves(
 ) -> Result<f64> {
     stats::bump(|s| s.consolidations += 1);
     let listed: Vec<crate::dimension::LeafWeights> = dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
-    let weights: Vec<FxHashMap<ElementId, f64>> = listed.iter().map(|l| l.iter().copied().collect()).collect();
+    let weights: Vec<FxHashMap<ElementId, f64>> = listed.iter().map(|l| l.iter().collect()).collect();
     if weights.iter().any(|w| w.is_empty()) {
         return Ok(0.0);
     }
@@ -1932,7 +1932,7 @@ pub(super) fn updated_consolidation(
     let weights: Vec<crate::dimension::LeafWeights> =
         dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
     let region: Region =
-        weights.iter().map(|w| Some(Arc::new(w.iter().map(|(e, _)| *e).collect::<FxHashSet<_>>()))).collect();
+        weights.iter().map(|w| Some(Arc::new(w.iter().map(|(e, _)| e).collect::<FxHashSet<_>>()))).collect();
     let Some((version, deps, differences)) =
         leaf_differences(model, cube, compiled, dims, &region, known.version, &known.deps)?
     else {

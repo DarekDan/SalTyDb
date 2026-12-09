@@ -662,7 +662,7 @@ impl<'a> Evaluator<'a> {
             for e in members {
                 leaves_only &= self.dims[p].element_type(e) != ElementType::Consolidated;
                 for (leaf, _) in self.dims[p].leaf_weights(e).iter() {
-                    cover[p].entry(*leaf).or_default().push(e);
+                    cover[p].entry(leaf).or_default().push(e);
                 }
             }
         }

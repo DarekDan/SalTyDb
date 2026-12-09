@@ -347,11 +347,8 @@ impl<'db> Run<'db, '_> {
                         }
                         // The leaves a rule gives stay: the others make up
                         // what they lack of the value.
-                        let weights: Vec<rustc_hash::FxHashMap<ElementId, f64>> = dims
-                            .iter()
-                            .zip(&coords)
-                            .map(|(d, &c)| d.leaf_weights(c).iter().copied().collect())
-                            .collect();
+                        let weights: Vec<rustc_hash::FxHashMap<ElementId, f64>> =
+                            dims.iter().zip(&coords).map(|(d, &c)| d.leaf_weights(c).iter().collect()).collect();
                         let of = |k: &[ElementId]| -> f64 {
                             k.iter().zip(&weights).map(|(e, w)| w.get(e).copied().unwrap_or(0.0)).product()
                         };

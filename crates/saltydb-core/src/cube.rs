@@ -1505,7 +1505,7 @@ impl Cube {
                                                 1.0
                                             } else {
                                                 let lw = dims[p].leaf_weights(el);
-                                                lw.binary_search_by_key(&k[p], |(id, _)| *id).map_or(0.0, |i| lw[i].1)
+                                                lw.weight_of(k[p]).unwrap_or(0.0)
                                             };
                                             *slot = (stamp, weight);
                                         }
@@ -2727,7 +2727,7 @@ pub(crate) const LATEST_UPDATES: u32 = 1024;
 fn leaf_term(weights: &[LeafWeights], key: &[ElementId], value: f64) -> Option<f64> {
     let mut x = value;
     for (ws, e) in weights.iter().zip(key) {
-        x *= ws[ws.binary_search_by_key(e, |(id, _)| *id).ok()?].1;
+        x *= ws.weight_of(*e)?;
     }
     Some(x)
 }
@@ -2737,7 +2737,7 @@ fn leaf_term(weights: &[LeafWeights], key: &[ElementId], value: f64) -> Option<f
 pub(crate) fn leaf_weight(weights: &[LeafWeights], key: &[ElementId]) -> Option<f64> {
     let mut w = 1.0;
     for (ws, e) in weights.iter().zip(key) {
-        w *= ws[ws.binary_search_by_key(e, |(id, _)| *id).ok()?].1;
+        w *= ws.weight_of(*e)?;
     }
     Some(w)
 }
@@ -3116,7 +3116,7 @@ fn enumerate_slice(
 fn enumerate(store: &StoreView<'_>, weights: &[LeafWeights]) -> Sum {
     let n = weights.len();
     let mut idx = vec![0usize; n];
-    let mut key: Vec<ElementId> = weights.iter().map(|w| w[0].0).collect();
+    let mut key: Vec<ElementId> = weights.iter().map(|w| w.get(0).0).collect();
     let mut sum = Sum::default();
     loop {
         let v = store.get_number(&key);
@@ -3124,7 +3124,7 @@ fn enumerate(store: &StoreView<'_>, weights: &[LeafWeights]) -> Sum {
             // (Weight by weight, as `leaf_term`.)
             let mut term = v;
             for (&i, ws) in idx.iter().zip(weights) {
-                term *= ws[i].1;
+                term *= ws.get(i).1;
             }
             sum.add(term);
         }
@@ -3137,11 +3137,11 @@ fn enumerate(store: &StoreView<'_>, weights: &[LeafWeights]) -> Sum {
             d -= 1;
             idx[d] += 1;
             if idx[d] < weights[d].len() {
-                key[d] = weights[d][idx[d]].0;
+                key[d] = weights[d].get(idx[d]).0;
                 break;
             }
             idx[d] = 0;
-            key[d] = weights[d][0].0;
+            key[d] = weights[d].get(0).0;
         }
     }
 }

@@ -8,7 +8,7 @@ pub(in crate::rules) fn leaves_of(d: &Dimension, id: ElementId) -> FxHashSet<Ele
     if d.element_type(id).is_leaf() {
         [id].into_iter().collect()
     } else {
-        d.leaf_weights(id).iter().map(|(e, _)| *e).collect()
+        d.leaf_weights(id).iter().map(|(e, _)| e).collect()
     }
 }
 

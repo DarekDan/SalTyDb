@@ -1289,7 +1289,7 @@ impl<'a> Kernel<'a> {
                     t.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c)).collect();
                 let region: Region = weights
                     .iter()
-                    .map(|w| Some(Arc::new(w.iter().map(|(e, _)| *e).collect::<FxHashSet<_>>())))
+                    .map(|w| Some(Arc::new(w.iter().map(|(e, _)| e).collect::<FxHashSet<_>>())))
                     .collect();
                 let (_, _, moved) =
                     leaf_differences(t.model, t.cube, compiled, t.dims, &region, version, deps).ok()??;
@@ -1342,10 +1342,7 @@ impl<'a> Kernel<'a> {
         if let Some(changed) = t.changed {
             let aside = incremental_positions(t.cube, compiled)?;
             let under = |k: &[ElementId]| {
-                weights
-                    .iter()
-                    .enumerate()
-                    .all(|(p, ws)| aside.contains(&p) || ws.binary_search_by_key(&k[p], |(id, _)| *id).is_ok())
+                weights.iter().enumerate().all(|(p, ws)| aside.contains(&p) || ws.weight_of(k[p]).is_some())
             };
             // (First by the elements written at each position: every
             // total of a slice looked through every cell written since,
@@ -1362,9 +1359,9 @@ impl<'a> Kernel<'a> {
             let may = weights.iter().zip(ids).enumerate().all(|(p, (ws, ids))| {
                 aside.contains(&p)
                     || if ws.len() <= ids.len() {
-                        ws.iter().any(|(e, _)| ids.contains(e))
+                        ws.ids().any(|e| ids.contains(&e))
                     } else {
-                        ids.iter().any(|e| ws.binary_search_by_key(e, |(id, _)| *id).is_ok())
+                        ids.iter().any(|e| ws.weight_of(*e).is_some())
                     }
             });
             if may && changed.iter().any(|k| under(&k)) {
@@ -1627,14 +1624,14 @@ impl<'a> Kernel<'a> {
                     let region: Vec<Option<Vec<ElementId>>> = weights
                         .iter()
                         .zip(self.dims)
-                        .map(|(w, d)| (w.len() * 2 < d.id_capacity()).then(|| w.iter().map(|(e, _)| *e).collect()))
+                        .map(|(w, d)| (w.len() * 2 < d.id_capacity()).then(|| w.iter().map(|(e, _)| e).collect()))
                         .collect();
                     ((crate::cube::spanned(&self.view, &region) as u128) < cells).then(|| {
                         let mut table = vec![0.0; cells as usize];
                         self.view.for_each_number_in(&region, |k, v| {
                             let (mut at, mut stride) = (0usize, 1usize);
                             for (w, e) in weights.iter().zip(k) {
-                                let Ok(i) = w.binary_search_by_key(e, |(id, _)| *id) else { return };
+                                let Some(i) = w.position(*e) else { return };
                                 at += i * stride;
                                 stride *= w.len();
                             }
@@ -1652,7 +1649,7 @@ impl<'a> Kernel<'a> {
             'cells: loop {
                 let mut w = 1.0;
                 for (p, i) in idx.iter().enumerate() {
-                    let (e, x) = weights[p][*i];
+                    let (e, x) = weights[p].get(*i);
                     leaf[p] = e;
                     w *= x;
                 }

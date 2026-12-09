@@ -83,7 +83,7 @@ impl Slice {
                 // (Listed once: the mark comes with the leaves.)
                 let leaves = dims[p].leaf_weights(e);
                 unit &= leaves.unit();
-                for &(leaf, w) in leaves.iter() {
+                for (leaf, w) in leaves.iter() {
                     by_leaf.entry(leaf).or_default().push((i, w));
                 }
             }

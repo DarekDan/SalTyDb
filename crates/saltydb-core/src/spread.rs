@@ -242,7 +242,7 @@ pub struct HoldChange {
 fn covers(dims: &[Arc<Dimension>], outer: &[ElementId], inner: &[ElementId]) -> bool {
     dims.iter()
         .zip(outer.iter().zip(inner))
-        .all(|(d, (&o, &i))| o == i || (!d.element_type(o).is_leaf() && d.leaf_weights(o).iter().any(|(e, _)| *e == i)))
+        .all(|(d, (&o, &i))| o == i || (!d.element_type(o).is_leaf() && d.leaf_weights(o).iter().any(|(e, _)| e == i)))
 }
 
 /// Applies a hold change (staging of `Op::SetHolds`).
@@ -392,7 +392,7 @@ fn leaf_region(dims: &[Arc<Dimension>], under: &[ElementId]) -> Vec<Vec<ElementI
     dims.iter()
         .zip(under)
         .map(|(d, &c)| {
-            let mut ids: Vec<ElementId> = d.leaf_weights(c).iter().map(|(e, _)| *e).collect();
+            let mut ids: Vec<ElementId> = d.leaf_weights(c).iter().map(|(e, _)| e).collect();
             ids.sort_unstable();
             ids.dedup();
             ids
@@ -861,7 +861,7 @@ impl Ctx<'_> {
     }
 
     fn weights(&self, coords: &[ElementId]) -> Vec<FxHashMap<ElementId, f64>> {
-        self.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c).iter().copied().collect()).collect()
+        self.dims.iter().zip(coords).map(|(d, &c)| d.leaf_weights(c).iter().collect()).collect()
     }
 
     /// What the leaves a rule gives beneath a cell add to it: what is left

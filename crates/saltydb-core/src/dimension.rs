@@ -126,16 +126,22 @@ pub enum AttrValue {
 /// Weighted leaf expansion of an element: `(leaf id, accumulated weight)`,
 /// sorted by leaf id. A leaf's own is held in place (a block was allocated
 /// and freed for every leaf coordinate asked about: every coordinate of
-/// every total of a grid).
+/// every total of a grid). A consolidation whose leaves all count once, as
+/// nearly every one does, holds their ids alone: four bytes a leaf, where
+/// a weight beside each took sixteen (for every consolidation, of every
+/// hierarchy, the leaves beneath it: the most a large dimension holds).
 #[derive(Debug, Clone)]
 pub enum LeafWeights {
     /// Of a consolidation with nothing beneath it.
     None,
     /// Of a leaf: itself, once.
-    One([(ElementId, f64); 1]),
-    /// Of a consolidation: shared with its hierarchy, and whether every
-    /// leaf counts once (see `unit`).
-    Shared(Arc<[(ElementId, f64)]>, bool),
+    One(ElementId),
+    /// Of a consolidation whose leaves all count once: shared with its
+    /// hierarchy (and with any consolidation of the dimension over the same
+    /// leaves).
+    Unit(Arc<[ElementId]>),
+    /// Of a consolidation with other weights: likewise shared.
+    Weighted(Arc<[(ElementId, f64)]>),
 }
 
 impl LeafWeights {
@@ -145,22 +151,213 @@ impl LeafWeights {
     /// changes, so no sum looks through the weights to find it out.
     #[inline]
     pub fn unit(&self) -> bool {
+        !matches!(self, LeafWeights::Weighted(_))
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
         match self {
-            LeafWeights::None | LeafWeights::One(_) => true,
-            LeafWeights::Shared(_, unit) => *unit,
+            LeafWeights::None => 0,
+            LeafWeights::One(_) => 1,
+            LeafWeights::Unit(ids) => ids.len(),
+            LeafWeights::Weighted(pairs) => pairs.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The leaves with their weights, in order of leaf id.
+    #[inline]
+    pub fn iter(&self) -> LeafIter<'_> {
+        match self {
+            LeafWeights::None => LeafIter::Ids([].iter()),
+            LeafWeights::One(id) => LeafIter::Ids(std::slice::from_ref(id).iter()),
+            LeafWeights::Unit(ids) => LeafIter::Ids(ids.iter()),
+            LeafWeights::Weighted(pairs) => LeafIter::Pairs(pairs.iter()),
+        }
+    }
+
+    /// The leaves alone, in order of leaf id.
+    #[inline]
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = ElementId> + DoubleEndedIterator + Clone + '_ {
+        self.iter().map(|(e, _)| e)
+    }
+
+    /// The ids of leaves that all count once, as they are held (`None` for
+    /// other weights).
+    #[inline]
+    pub fn unit_ids(&self) -> Option<&[ElementId]> {
+        match self {
+            LeafWeights::None => Some(&[]),
+            LeafWeights::One(id) => Some(std::slice::from_ref(id)),
+            LeafWeights::Unit(ids) => Some(ids),
+            LeafWeights::Weighted(_) => None,
+        }
+    }
+
+    /// The `i`th leaf with its weight.
+    #[inline]
+    pub fn get(&self, i: usize) -> (ElementId, f64) {
+        match self {
+            LeafWeights::None => panic!("no leaf {i} of none"),
+            LeafWeights::One(id) => {
+                assert_eq!(i, 0, "leaf {i} of one");
+                (*id, 1.0)
+            }
+            LeafWeights::Unit(ids) => (ids[i], 1.0),
+            LeafWeights::Weighted(pairs) => pairs[i],
+        }
+    }
+
+    /// Where a leaf is among these (`None`: not one of them).
+    #[inline]
+    pub fn position(&self, id: ElementId) -> Option<usize> {
+        match self {
+            LeafWeights::None => None,
+            LeafWeights::One(e) => (*e == id).then_some(0),
+            LeafWeights::Unit(ids) => ids.binary_search(&id).ok(),
+            LeafWeights::Weighted(pairs) => pairs.binary_search_by_key(&id, |(e, _)| *e).ok(),
+        }
+    }
+
+    /// The weight of a leaf among these (`None`: not one of them).
+    #[inline]
+    pub fn weight_of(&self, id: ElementId) -> Option<f64> {
+        match self {
+            LeafWeights::None => None,
+            LeafWeights::One(e) => (*e == id).then_some(1.0),
+            LeafWeights::Unit(ids) => ids.binary_search(&id).ok().map(|_| 1.0),
+            LeafWeights::Weighted(pairs) => pairs.binary_search_by_key(&id, |(e, _)| *e).ok().map(|i| pairs[i].1),
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<(ElementId, f64)> {
+        self.iter().collect()
+    }
+}
+
+/// The leaves of a [`LeafWeights`] with their weights.
+#[derive(Clone, Debug)]
+pub enum LeafIter<'a> {
+    Ids(std::slice::Iter<'a, ElementId>),
+    Pairs(std::slice::Iter<'a, (ElementId, f64)>),
+}
+
+impl Iterator for LeafIter<'_> {
+    type Item = (ElementId, f64);
+    #[inline]
+    fn next(&mut self) -> Option<(ElementId, f64)> {
+        match self {
+            LeafIter::Ids(it) => it.next().map(|&e| (e, 1.0)),
+            LeafIter::Pairs(it) => it.next().copied(),
+        }
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            LeafIter::Ids(it) => it.size_hint(),
+            LeafIter::Pairs(it) => it.size_hint(),
         }
     }
 }
 
-impl std::ops::Deref for LeafWeights {
-    type Target = [(ElementId, f64)];
+impl DoubleEndedIterator for LeafIter<'_> {
     #[inline]
-    fn deref(&self) -> &[(ElementId, f64)] {
+    fn next_back(&mut self) -> Option<(ElementId, f64)> {
         match self {
-            LeafWeights::None => &[],
-            LeafWeights::One(one) => one,
-            LeafWeights::Shared(many, _) => many,
+            LeafIter::Ids(it) => it.next_back().map(|&e| (e, 1.0)),
+            LeafIter::Pairs(it) => it.next_back().copied(),
         }
+    }
+}
+
+impl ExactSizeIterator for LeafIter<'_> {}
+
+/// The leaf lists of a dimension's consolidations, each held once: two
+/// consolidations over the same leaves (a total of one child, the same
+/// rollup in two hierarchies) share one list. Weak, so a list no hierarchy
+/// keeps any more goes; a copy of the dimension starts with none.
+#[derive(Default)]
+struct LeafLists(parking_lot::Mutex<FxHashMap<u64, Vec<WeakList>>>);
+
+enum WeakList {
+    Unit(std::sync::Weak<[ElementId]>),
+    Weighted(std::sync::Weak<[(ElementId, f64)]>),
+}
+
+impl Clone for LeafLists {
+    fn clone(&self) -> Self {
+        LeafLists::default()
+    }
+}
+
+impl std::fmt::Debug for LeafLists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LeafLists")
+    }
+}
+
+impl LeafLists {
+    /// The list of these leaves the dimension holds, or this one, held
+    /// from now on.
+    fn intern(&self, list: LeafWeights) -> LeafWeights {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        match &list {
+            LeafWeights::Unit(ids) => ids.hash(&mut h),
+            LeafWeights::Weighted(pairs) => {
+                for (e, w) in pairs.iter() {
+                    e.hash(&mut h);
+                    w.to_bits().hash(&mut h);
+                }
+            }
+            LeafWeights::None | LeafWeights::One(_) => return list,
+        }
+        let key = h.finish();
+        let mut map = self.0.lock();
+        let held = map.entry(key).or_default();
+        for w in held.iter() {
+            match (w, &list) {
+                (WeakList::Unit(w), LeafWeights::Unit(ids)) => {
+                    if let Some(found) = w.upgrade().filter(|f| f[..] == ids[..]) {
+                        return LeafWeights::Unit(found);
+                    }
+                }
+                (WeakList::Weighted(w), LeafWeights::Weighted(pairs)) => {
+                    let same = |f: &[(ElementId, f64)]| {
+                        f.len() == pairs.len()
+                            && f.iter().zip(pairs.iter()).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
+                    };
+                    if let Some(found) = w.upgrade().filter(|f| same(f)) {
+                        return LeafWeights::Weighted(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        held.retain(|w| match w {
+            WeakList::Unit(w) => w.strong_count() > 0,
+            WeakList::Weighted(w) => w.strong_count() > 0,
+        });
+        held.push(match &list {
+            LeafWeights::Unit(ids) => WeakList::Unit(Arc::downgrade(ids)),
+            LeafWeights::Weighted(pairs) => WeakList::Weighted(Arc::downgrade(pairs)),
+            LeafWeights::None | LeafWeights::One(_) => unreachable!("returned above"),
+        });
+        // What no hierarchy holds any more is let go of now and then.
+        if map.len() > 1024 && map.len().is_power_of_two() {
+            map.retain(|_, held| {
+                held.retain(|w| match w {
+                    WeakList::Unit(w) => w.strong_count() > 0,
+                    WeakList::Weighted(w) => w.strong_count() > 0,
+                });
+                !held.is_empty()
+            });
+        }
+        list
     }
 }
 
@@ -267,7 +464,7 @@ pub struct Hierarchy {
     default_member: Option<String>,
     /// Lazily computed leaf expansions. Hierarchies are immutable once
     /// committed, so the cache never needs invalidation; clones start empty.
-    leaf_cache: RwLock<FxHashMap<ElementId, (Arc<[(ElementId, f64)]>, bool)>>,
+    leaf_cache: RwLock<FxHashMap<ElementId, LeafWeights>>,
     /// The hierarchy's `Structure`, once worked out (as the leaf cache:
     /// forgotten with every change).
     structure_cache: std::sync::OnceLock<u8>,
@@ -900,9 +1097,9 @@ impl Hierarchy {
     /// (it adds nothing to the total, an error cell there does not make the
     /// total one, and spreading into the total leaves it alone). A leaf
     /// whose weights cancel over several paths stays, with weight 0.
-    fn leaf_weights(&self, id: ElementId, pool: &PartVec<ElementEntry>) -> LeafWeights {
-        if let Some((hit, unit)) = self.leaf_cache.read().get(&id) {
-            return LeafWeights::Shared(hit.clone(), *unit);
+    fn leaf_weights(&self, id: ElementId, pool: &PartVec<ElementEntry>, lists: &LeafLists) -> LeafWeights {
+        if let Some(hit) = self.leaf_cache.read().get(&id) {
+            return hit.clone();
         }
         let mut acc: FxHashMap<ElementId, f64> = FxHashMap::default();
         let mut stack: Vec<(ElementId, f64)> = vec![(id, 1.0)];
@@ -921,10 +1118,14 @@ impl Hierarchy {
         }
         let mut v: Vec<(ElementId, f64)> = acc.into_iter().collect();
         v.sort_unstable_by_key(|(e, _)| *e);
-        let unit = v.iter().all(|(_, w)| *w == 1.0);
-        let arc: Arc<[(ElementId, f64)]> = v.into();
-        self.leaf_cache.write().insert(id, (arc.clone(), unit));
-        LeafWeights::Shared(arc, unit)
+        let list = if v.iter().all(|(_, w)| *w == 1.0) {
+            LeafWeights::Unit(v.iter().map(|(e, _)| *e).collect())
+        } else {
+            LeafWeights::Weighted(v.into())
+        };
+        let list = lists.intern(list);
+        self.leaf_cache.write().insert(id, list.clone());
+        list
     }
 }
 
@@ -939,6 +1140,8 @@ pub struct Dimension {
     /// Live leaf elements by name (shared across hierarchies).
     leaves: PartMap<NameKey, ElementId>,
     hierarchies: IndexMap<NameKey, Hierarchy, FxBuildHasher>,
+    /// The leaf lists of the hierarchies' consolidations, each held once.
+    leaf_lists: LeafLists,
     attributes: IndexMap<NameKey, AttributeDef, FxBuildHasher>,
     attr_values: FxHashMap<NameKey, PartMap<ElementId, AttrValue>>,
     /// Alias value -> element id (alias values are unique per dimension).
@@ -1042,6 +1245,7 @@ impl Dimension {
             detached: FxHashMap::default(),
             version: next_version(),
             levels: LevelCache::default(),
+            leaf_lists: LeafLists::default(),
             ruled: None,
         })
     }
@@ -1187,9 +1391,9 @@ impl Dimension {
     /// The leaves under both of two elements, with the products of their
     /// weights.
     pub fn met(&self, a: ElementId, b: ElementId) -> Vec<(ElementId, f64)> {
-        let under: rustc_hash::FxHashMap<ElementId, f64> = self.leaf_weights(b).iter().copied().collect();
+        let under: rustc_hash::FxHashMap<ElementId, f64> = self.leaf_weights(b).iter().collect();
         let both = self.leaf_weights(a);
-        both.iter().filter_map(|(l, w)| under.get(l).map(|x| (*l, w * x))).filter(|(_, w)| *w != 0.0).collect()
+        both.iter().filter_map(|(l, w)| under.get(&l).map(|x| (l, w * x))).filter(|(_, w)| *w != 0.0).collect()
     }
 
     /// An element as a cell's address names it: of the default hierarchy,
@@ -1330,9 +1534,9 @@ impl Dimension {
         match entry.etype {
             // (A text element is a leaf too: of any dimension but the
             // last its cells are numbers.)
-            ElementType::Numeric | ElementType::String => LeafWeights::One([(id, 1.0)]),
+            ElementType::Numeric | ElementType::String => LeafWeights::One(id),
             ElementType::Consolidated => match self.owning_hierarchy(id) {
-                Some(h) => h.leaf_weights(id, &self.pool),
+                Some(h) => h.leaf_weights(id, &self.pool, &self.leaf_lists),
                 None => LeafWeights::None,
             },
         }
@@ -2140,6 +2344,7 @@ impl DimensionBuilder {
             detached: FxHashMap::default(),
             version: next_version(),
             levels: LevelCache::default(),
+            leaf_lists: LeafLists::default(),
             ruled: None,
         };
         for def in attributes {
@@ -2544,6 +2749,45 @@ mod tests {
         let e9 = before.lookup("Big", "e9").unwrap();
         assert_eq!(before.default_hierarchy().unwrap().parents(e9), &[all]);
         assert!(d.default_hierarchy().unwrap().parents(e9).is_empty());
+    }
+
+    /// A consolidation whose leaves all count once holds their ids alone,
+    /// and consolidations over the same leaves share one list: a total of
+    /// one child, the same rollup in another hierarchy. Other weights keep
+    /// their weights.
+    #[test]
+    fn leaf_lists_of_unit_weights_are_ids_held_once() {
+        let mut d = Dimension::new("D").unwrap();
+        d.add_hierarchy("Alt").unwrap();
+        for h in ["D", "Alt"] {
+            for c in ["Total", "Sub"] {
+                d.add_element(h, c, ElementType::Consolidated).unwrap();
+            }
+            for l in ["a", "b", "c"] {
+                d.add_element(h, l, ElementType::Numeric).unwrap();
+                d.add_edge(h, "Sub", l, 1.0).unwrap();
+            }
+            d.add_edge(h, "Total", "Sub", 1.0).unwrap();
+        }
+        d.add_element("Alt", "Net", ElementType::Consolidated).unwrap();
+        d.add_edge("Alt", "Net", "a", 1.0).unwrap();
+        d.add_edge("Alt", "Net", "b", -1.0).unwrap();
+        let list = |h: &str, n: &str| d.leaf_weights(d.lookup(h, n).unwrap());
+        let (LeafWeights::Unit(total), LeafWeights::Unit(sub), LeafWeights::Unit(alt)) =
+            (list("D", "Total"), list("D", "Sub"), list("Alt", "Total"))
+        else {
+            panic!("lists of ids");
+        };
+        assert_eq!(total.len(), 3);
+        assert!(Arc::ptr_eq(&total, &sub), "a total of one child");
+        assert!(Arc::ptr_eq(&total, &alt), "the same rollup in another hierarchy");
+        let net = list("Alt", "Net");
+        assert!(matches!(net, LeafWeights::Weighted(_)) && !net.unit());
+        let (a, b) = (d.lookup("D", "a").unwrap(), d.lookup("D", "b").unwrap());
+        assert_eq!(net.to_vec(), vec![(a, 1.0), (b, -1.0)]);
+        assert_eq!((net.weight_of(b), net.position(b), net.weight_of(9999)), (Some(-1.0), Some(1), None));
+        let one = list("D", "a");
+        assert_eq!((one.len(), one.get(0), one.unit_ids()), (1, (a, 1.0), Some(&[a][..])));
     }
 
     #[test]

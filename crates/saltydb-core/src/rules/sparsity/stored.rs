@@ -210,7 +210,7 @@ pub fn gives_leaves(model: &Model, cube: &Cube, dims: &[Arc<Dimension>], coords:
     let region: Region = dims
         .iter()
         .zip(coords)
-        .map(|(d, &c)| Some(Arc::new(d.leaf_weights(c).iter().map(|(e, _)| *e).collect())))
+        .map(|(d, &c)| Some(Arc::new(d.leaf_weights(c).iter().map(|(e, _)| e).collect())))
         .collect();
     !rule_free(compiled, dims, &region)
 }

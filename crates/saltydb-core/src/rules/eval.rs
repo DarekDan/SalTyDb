@@ -427,11 +427,11 @@ pub(super) fn read_total_inner(model: &Model, cube: &Cube, coords: &[ElementId],
         .zip(coords)
         .zip(totals)
         .map(|((d, &c), t)| match t {
-            None => d.leaf_weights(c).iter().copied().collect(),
+            None => d.leaf_weights(c).iter().collect(),
             Some(members) => {
                 let mut w: FxHashMap<ElementId, f64> = FxHashMap::default();
                 for &m in members.iter() {
-                    for &(leaf, x) in d.leaf_weights(m).iter() {
+                    for (leaf, x) in d.leaf_weights(m).iter() {
                         *w.entry(leaf).or_insert(0.0) += x;
                     }
                 }
@@ -1147,7 +1147,7 @@ pub(super) fn consolidated(ctx: &Ctx<'_>, kind: ConsKind, args: &[CExpr]) -> Res
             // too: a meter over a quarter counts 0 there.)
             leaves_counted = if d.element_type(e) == ElementType::Consolidated { d.leaves_beneath(e) } else { 0 };
         }
-        weights.push(d.leaf_weights(e).iter().copied().filter(|(_, w)| *w != 0.0).collect());
+        weights.push(d.leaf_weights(e).iter().filter(|(_, w)| *w != 0.0).collect());
     }
     // (Nothing to consolidate where every element is a leaf: empty, as on
     // the reference server.)
