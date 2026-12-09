@@ -1858,6 +1858,33 @@ fn elements_added_in_bulk_and_rule_warnings() {
     assert_eq!(call(&base, "POST", "Cubes('Nowhere')/saltydb.RuleWarnings", Value::Null).0, 404);
 }
 
+/// `saltydb.StorageAdvice`: the bytes a cell would take with the cube's
+/// dimensions in each other order, fewest first, the order as it is marked;
+/// nothing changes.
+#[test]
+fn storage_advice_weighs_the_orders_of_a_cubes_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    small_model(&base);
+    let mut write = json!({ "Cells": [{ "Tuple@odata.bind": [
+        "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
+        "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
+    ] }] });
+    write["Value"] = json!(5);
+    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", write).0, 204);
+    let (s, advice) = call(&base, "POST", "Cubes('Sales')/saltydb.StorageAdvice", Value::Null);
+    assert_eq!(s, 200, "{advice}");
+    assert!(advice["BytesPerCell"].as_f64().unwrap() > 0.0, "{advice}");
+    let orders = advice["value"].as_array().unwrap();
+    assert_eq!(orders.len(), 2, "{advice}");
+    let current: Vec<&Value> = orders.iter().filter(|o| o["Current"] == json!(true)).collect();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["Dimensions"], json!(["Region", "Measure"]));
+    let bytes: Vec<f64> = orders.iter().map(|o| o["BytesPerCell"].as_f64().unwrap()).collect();
+    assert!(bytes[0] <= bytes[1], "{advice}");
+    assert_eq!(call(&base, "POST", "Cubes('Nowhere')/saltydb.StorageAdvice", Value::Null).0, 404);
+}
+
 /// A page of another site cannot change anything through its visitor's
 /// browser: a request that names another origin is refused unless the
 /// configuration allows that origin; reads, and programs (which name none),

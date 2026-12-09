@@ -1921,3 +1921,69 @@ fn rates_to_ten_places_are_packed() {
         assert!(p.bytes() < 128 * 8 / 2, "{} bytes", p.bytes());
     }
 }
+
+/// The bytes a cell would take under another order of the positions are
+/// the bytes a store packed in that order takes (keys and values): with a
+/// measure most significant, each block of values is one measure's, which
+/// packs them closer; an estimate of a sample comes near the whole.
+#[test]
+fn order_estimates_are_what_a_store_in_that_order_takes() {
+    // Positions: a measure of 3 (whole amounts, decimals, large numbers),
+    // 3000 items, 12 months; the measure least significant.
+    let caps = [3usize, 3000, 12];
+    let mut cells: Vec<([ElementId; 3], f64)> = Vec::new();
+    let mut seed = 7u64;
+    for item in 0..3000u32 {
+        for month in 0..12u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if !(seed >> 33).is_multiple_of(3) {
+                continue;
+            }
+            let r = (seed >> 40) as u32;
+            cells.push(([0, item, month], f64::from(r % 100 + 1)));
+            cells.push(([1, item, month], f64::from(r % 1_000_000) / 100.0));
+            cells.push(([2, item, month], f64::from(r) * 1000.0 + 0.5));
+        }
+    }
+    let store_in = |order: &[usize]| {
+        // The store whose own order (position 0 least significant) is
+        // `order`: its position j holds position order[j].
+        let c: Vec<usize> = order.iter().map(|&p| caps[p]).collect();
+        let mut l = CellStore::loader(3, &c);
+        let mut moved: Vec<(Vec<ElementId>, f64)> =
+            cells.iter().map(|(k, v)| (order.iter().map(|&p| k[p]).collect(), *v)).collect();
+        moved.sort_by(|a, b| a.0.iter().rev().cmp(b.0.iter().rev()));
+        for (k, v) in &moved {
+            l.push_number(k, *v);
+        }
+        let s = l.finish();
+        assert_eq!(s.run_lengths().len(), 1);
+        let f = s.footprint();
+        (
+            (f.keys as f64) / cells.len() as f64,
+            (f.value_blocks + f.value_words + f.value_raw) as f64 / cells.len() as f64,
+        )
+    };
+    let mut s = CellStore::loader(3, &caps);
+    let mut sorted = cells.clone();
+    sorted.sort_by(|a, b| a.0.iter().rev().cmp(b.0.iter().rev()));
+    for (k, v) in &sorted {
+        s.push_number(k, *v);
+    }
+    let s = s.finish();
+    let orders = vec![vec![0, 1, 2], vec![1, 2, 0], vec![2, 1, 0]];
+    let all = s.order_estimates(&orders, usize::MAX).unwrap();
+    for e in &all {
+        let (keys, values) = store_in(&e.order);
+        assert!((e.keys - keys).abs() <= keys * 0.02 + 0.01, "{e:?}: keys {keys}");
+        assert!((e.values - values).abs() <= values * 0.02 + 0.01, "{e:?}: values {values}");
+    }
+    // The measure most significant packs the values closer.
+    assert!(all[1].values < all[0].values * 0.8, "{all:?}");
+    // A sample of a tenth: near the whole.
+    let sample = s.order_estimates(&orders, cells.len() / 10).unwrap();
+    for (a, b) in sample.iter().zip(&all) {
+        assert!((a.bytes() - b.bytes()).abs() <= b.bytes() * 0.15, "{a:?} against {b:?}");
+    }
+    assert!(s.order_estimates(&[vec![0, 0, 1]], 100).is_none(), "not an order");
+}

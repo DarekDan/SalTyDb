@@ -644,6 +644,30 @@ fn cube_action(
                 .collect();
             Ok(Reply::json(200, json!({ "value": value })))
         }
+        // The bytes a cell would take with the cube's dimensions in other
+        // orders (see `Cube::order_advice`): advice, nothing changes.
+        "saltydb.storageadvice" => {
+            let dims = cube.dimensions();
+            let Some(advice) = cube.order_advice() else {
+                return Ok(Reply::json(200, json!({ "value": [] })));
+            };
+            let round = |x: f64| (x * 100.0).round() / 100.0;
+            let value: Vec<Value> = advice
+                .iter()
+                .map(|e| {
+                    json!({
+                        "Dimensions": e.order.iter().map(|&p| dims[p].as_str()).collect::<Vec<_>>(),
+                        "Current": e.order.iter().enumerate().all(|(i, &p)| i == p),
+                        "BytesPerCell": round(e.bytes()),
+                        "KeyBytesPerCell": round(e.keys),
+                        "ValueBytesPerCell": round(e.values),
+                    })
+                })
+                .collect();
+            let f = cube.footprint();
+            let cells = cube.stored_cells().0.max(1) as f64;
+            Ok(Reply::json(200, json!({ "BytesPerCell": round(f.total() as f64 / cells), "value": value })))
+        }
         // `{"Shard": n}`: moves the cube to shard `n` (its cells are copied
         // while it stays readable; writers wait).
         "saltydb.movetoshard" => {

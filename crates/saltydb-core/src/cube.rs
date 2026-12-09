@@ -988,6 +988,20 @@ impl Cube {
         self.store.read().store.footprint()
     }
 
+    /// The bytes a cell's key and value would take with the cube's
+    /// dimensions in other orders, fewest first (the order as now among
+    /// them): of all orders for up to five dimensions, else of the order as
+    /// now with each dimension moved to either end. Worked out on a copy of
+    /// the cells (writers go on), on at most 65,536 of them taken evenly.
+    /// Advice for an operator, never acted on. `None` for keys that are not
+    /// packed.
+    pub fn order_advice(&self) -> Option<Vec<crate::store::OrderEstimate>> {
+        let copy = self.store.read().store.clone();
+        let mut est = copy.order_estimates(&candidate_orders(self.dimensions.len()), 1 << 16)?;
+        est.sort_by(|a, b| a.bytes().total_cmp(&b.bytes()));
+        Some(est)
+    }
+
     /// Whether the cells are keyed in hierarchy order (see
     /// [`Cube::relayout_if_due`]).
     pub fn keyed_in_hierarchy_order(&self) -> bool {
@@ -3144,4 +3158,43 @@ fn enumerate(store: &StoreView<'_>, weights: &[LeafWeights]) -> Sum {
             key[d] = weights[d].get(0).0;
         }
     }
+}
+
+/// The orders of `n` positions `Cube::order_advice` weighs (each from
+/// least significant to most): every one for up to five, else the order as
+/// it is with each position moved to the most significant end and to the
+/// least.
+fn candidate_orders(n: usize) -> Vec<Vec<usize>> {
+    fn all(rest: &mut Vec<usize>, at: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if rest.is_empty() {
+            out.push(at.clone());
+        }
+        for i in 0..rest.len() {
+            let p = rest.remove(i);
+            at.push(p);
+            all(rest, at, out);
+            at.pop();
+            rest.insert(i, p);
+        }
+    }
+    let mut out = Vec::new();
+    if n <= 5 {
+        all(&mut (0..n).collect(), &mut Vec::new(), &mut out);
+        return out;
+    }
+    let now: Vec<usize> = (0..n).collect();
+    out.push(now.clone());
+    for p in 0..n {
+        let rest: Vec<usize> = now.iter().copied().filter(|q| *q != p).collect();
+        let mut top = rest.clone();
+        top.push(p);
+        let mut bottom = vec![p];
+        bottom.extend(&rest);
+        for o in [top, bottom] {
+            if !out.contains(&o) {
+                out.push(o);
+            }
+        }
+    }
+    out
 }

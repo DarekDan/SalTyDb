@@ -8,6 +8,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Added
 
+- REST: `POST Cubes('c')/saltydb.StorageAdvice` gives the bytes a cell's key and value would take with the cube's dimensions in other orders, fewest first (every order for up to five dimensions, else each dimension moved to either end), worked out on a copy of at most 65,536 cells while writes go on. Advice only: nothing changes.
 - Processes: `Processes.ExecuteCommandInheritsEnvironment` (on by default, as on the reference server): off, a program `ExecuteCommand` starts has only what a shell needs to find programs, not the server's environment and the credentials it may hold.
 
 ### Less memory
