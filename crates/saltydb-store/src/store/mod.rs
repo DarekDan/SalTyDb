@@ -280,9 +280,10 @@ impl CellStore {
         let mut c = self.clone();
         // The bits go along unless a file holds them as they are (then the
         // checkpoint refers to the file).
-        let bits = if self.filter.file() != 0 { Vec::new() } else { self.filter.bits.clone() };
+        let bits = if self.filter.file() != 0 { Default::default() } else { self.filter.bits.clone() };
         c.filter = KeyFilter {
             bits,
+            borrowed: true,
             inserted: self.filter.inserted,
             generation: self.filter.generation,
             saved: self.filter.saved.clone(),
@@ -336,7 +337,7 @@ impl CellStore {
     pub fn rebuild_filter_on(copy: &CellStore) -> Option<(KeyCodec, KeyFilterParts)> {
         let codec = copy.codec.as_ref()?;
         let f = copy.build_filter()?;
-        Some((codec.clone(), KeyFilterParts { bits: f.bits, inserted: f.inserted }))
+        Some((codec.clone(), KeyFilterParts { bits: f.bits.to_vec(), inserted: f.inserted }))
     }
 
     /// Installs a filter rebuilt on a copy: the keys written since go in
@@ -414,10 +415,26 @@ impl CellStore {
         self.runs[r].file.store(id, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The key filter's words and the keys it counts (the words are empty
-    /// when a file holds them, see [`Self::key_filter_file`]).
-    pub fn key_filter(&self) -> (&[u64], u64) {
-        (&self.filter.bits, self.filter.inserted as u64)
+    /// The key filter's words and the keys it counts (no words when a file
+    /// holds them, see [`Self::key_filter_file`]).
+    pub fn key_filter_len(&self) -> (usize, u64) {
+        (self.filter.bits.len(), self.filter.inserted as u64)
+    }
+
+    /// Hands the key filter's words to `put` a piece at a time (a copy of
+    /// the whole filter, 1.5 to 3 bytes a cell, is never made: the words are
+    /// shared with the store, which may set bits meanwhile, for keys this
+    /// copy does not hold).
+    pub fn key_filter_words(&self, mut put: impl FnMut(&[u64]) -> std::io::Result<()>) -> std::io::Result<()> {
+        const PIECE: usize = 1 << 21;
+        let bits = &self.filter.bits;
+        let mut piece = Vec::with_capacity(PIECE.min(bits.len()));
+        for start in (0..bits.len()).step_by(PIECE) {
+            piece.clear();
+            piece.extend((start..(start + PIECE).min(bits.len())).map(|i| bits.word(i)));
+            put(&piece)?;
+        }
+        Ok(())
     }
 
     /// The file holding the key filter as it is (0: none).
@@ -536,7 +553,7 @@ impl CellStore {
                         [b0 / (ZONE / BLOCK) * arity..(b1.div_ceil(ZONE / BLOCK) * arity).min(run.zones.len())]
                         .to_vec(),
                     bloom: if b0 == 0 { run.bloom.to_vec() } else { Vec::new() },
-                    filter: if b0 == 0 && with_filter { self.filter.bits.clone() } else { Vec::new() },
+                    filter: if b0 == 0 && with_filter { self.filter.bits.to_vec() } else { Vec::new() },
                     filter_keys: if b0 == 0 && with_filter { self.filter.inserted as u64 } else { 0 },
                     file: 0,
                 })?;
@@ -894,6 +911,7 @@ impl CellStore {
             prepared.run
         };
         if !run.is_empty() {
+            let run = if self.runs.is_empty() { run.without_bloom() } else { run };
             self.runs.push(std::sync::Arc::new(run));
         }
         Some(olds)
@@ -1357,6 +1375,7 @@ impl CellStore {
             _ => unreachable!("codec/keys mismatch"),
         };
         if !run.is_empty() {
+            let run = if self.runs.is_empty() && self.codec.is_some() { run.without_bloom() } else { run };
             self.runs.push(std::sync::Arc::new(run));
         }
     }
@@ -1436,7 +1455,7 @@ impl CellStore {
                 let mut v: Vec<(u128, f64)> = cells.iter().map(|(k, x)| (c.encode(k), *x)).collect();
                 v.sort_unstable_by_key(|(k, _)| *k);
                 let keys: Vec<u128> = v.iter().map(|(k, _)| *k).collect();
-                Run::narrow(&keys, v.iter().map(|(_, x)| *x).collect(), c)
+                Run::narrow(&keys, v.iter().map(|(_, x)| *x).collect(), c).without_bloom()
             }
             None => {
                 cells.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1450,7 +1469,6 @@ impl CellStore {
         self.numeric = run.len();
         self.buffer = std::sync::Arc::new(Keys::new(narrow));
         self.runs = if !run.is_empty() { vec![std::sync::Arc::new(run)] } else { Vec::new() };
-        // Keys are encoded anew: the filter is rebuilt by the next write.
         self.filter = KeyFilter::default();
         // Strings follow the layout.
         if codec != self.codec {
@@ -1475,6 +1493,9 @@ impl CellStore {
         } else {
             self.codec = codec;
         }
+        // Keys are encoded anew: the filter over them is built now (the
+        // one run has no Bloom filter of its own to answer reads meanwhile).
+        self.rebuild_filter();
     }
 
     /// Removes every cell whose coordinate on dimension `pos` is in `dead`.
@@ -1546,29 +1567,40 @@ impl CellStore {
         let Some(old) = self.codec.clone() else { return self.collapse(Some(next.clone()), |_| true) };
         debug_assert_eq!(old.layout_id(), next.layout_id());
         self.cancel_relayout();
+        let total = self.runs.iter().map(|r| r.len()).sum::<usize>() + self.buffer.len();
+        let mut filter = KeyFilter::build(total, std::iter::empty());
         self.runs = self
             .runs
             .iter()
-            .map(|run| std::sync::Arc::new(widen_run(run, &old, next, None).expect("not called off")))
+            .enumerate()
+            .map(|(i, run)| {
+                std::sync::Arc::new(widen_run(run, &old, next, None, i == 0, &mut filter).expect("not called off"))
+            })
             .collect();
-        self.widen_recent(&old, next);
+        self.widen_recent(&old, next, filter);
     }
 
     /// The recent writes and the strings under wider fields, and the store
-    /// taking them as its key layout (its runs are under them already).
-    fn widen_recent(&mut self, old: &KeyCodec, next: &KeyCodec) {
+    /// taking them as its key layout (its runs are under them already) with
+    /// `filter`, which covers the runs' keys and is given the recent ones.
+    fn widen_recent(&mut self, old: &KeyCodec, next: &KeyCodec, mut filter: KeyFilter) {
         let mut fields = vec![0 as ElementId; self.arity];
         if let Keys::Narrow(m) = std::sync::Arc::make_mut(&mut self.buffer) {
             let entries = std::mem::take(m);
             m.reserve(entries.len());
-            m.extend(entries.into_iter().map(|(k, v)| (widen_key(k, old, next, &mut fields), v)));
+            m.extend(entries.into_iter().map(|(k, v)| {
+                let k = widen_key(k, old, next, &mut fields);
+                filter.insert(key_hash(Key::Narrow(k)));
+                (k, v)
+            }));
         }
         if let TextKeys::Narrow(m) = &*self.text {
             let wider = m.iter().map(|(k, v)| (widen_key(*k, old, next, &mut fields), v.clone())).collect();
             self.text = std::sync::Arc::new(TextKeys::Narrow(wider));
         }
-        // Keys are encoded anew: the filter is rebuilt by the next write.
-        self.filter = KeyFilter::default();
+        // (Keys are encoded anew, and the filter with them: the oldest run
+        // has no Bloom filter of its own to answer reads meanwhile.)
+        self.filter = filter;
         self.codec = Some(next.clone());
         // (A job that was widening them ahead of need has nothing left to do.)
         if let Some(flag) = self.widening.take() {
@@ -1634,12 +1666,12 @@ impl CellStore {
     /// are the recent writes and the strings. `false`, and nothing changes,
     /// when the key layout changed since the job was taken or the runs made
     /// since are too many to write again under the lock.
-    pub fn complete_widen(&mut self, job: WidenJob, built: Option<Vec<std::sync::Arc<Run>>>) -> bool {
+    pub fn complete_widen(&mut self, job: WidenJob, built: Option<Widened>) -> bool {
         let ours = self.widening.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &job.cancelled));
         if ours {
             self.widening = None;
         }
-        let Some(built) = built else { return false };
+        let Some(Widened { runs: built, mut filter }) = built else { return false };
         if !ours
             || self.codec.as_ref() != Some(&job.from)
             || built.len() != job.runs.len()
@@ -1656,12 +1688,15 @@ impl CellStore {
         self.runs = self
             .runs
             .iter()
-            .map(|r| match of_job(r) {
+            .enumerate()
+            .map(|(at, r)| match of_job(r) {
                 Some(i) => built[i].clone(),
-                None => std::sync::Arc::new(widen_run(r, &job.from, &job.to, None).expect("not called off")),
+                None => std::sync::Arc::new(
+                    widen_run(r, &job.from, &job.to, None, at == 0, &mut filter).expect("not called off"),
+                ),
             })
             .collect();
-        self.widen_recent(&job.from, &job.to);
+        self.widen_recent(&job.from, &job.to, filter);
         true
     }
 

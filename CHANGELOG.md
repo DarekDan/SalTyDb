@@ -12,6 +12,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Less memory
 
+- Storage: the oldest sorted run of a cube, which holds most of its cells, keeps no Bloom filter of its own: the cube's key filter answers for it, and copies of the cells a reader holds share that filter where each took nothing (a copy written to takes one of its own). 1.25 bytes a cell less, 6.7 bytes a cell in all where it was 7.8 on the 10M-cell measure, with point reads unchanged; run files on disk lose the same. Keys packed with wider fields build the new key filter as they go, and a checkpoint writes a key filter a piece at a time, not from a copy of it.
 - Server: the memory the rule engine keeps its sets of non-zero cells and of single statements in follows what the databases hold (16 and 8 bytes for each stored cell, at least 64 MB and 32 MB, worked out again every 10 seconds) where it was a fixed 256 MB and 128 MB: a small model with large rule cubes was held to twice the reference server's memory. `Server.RuleSetCacheMb` and `Server.StatementSetCacheMb` still fix them when set.
 
 ### Faster

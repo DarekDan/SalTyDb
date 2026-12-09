@@ -207,7 +207,9 @@ fn a_backup_keeps_its_run_files_when_the_data_folder_drops_them() {
     let report = db.backup_into(&to).unwrap();
     let held = files_in(&to);
     assert!(held.iter().any(|f| f.starts_with("run-")), "{held:?}");
-    assert!(report.bytes > 1_000_000, "{report:?}");
+    // (180,000 cells: about 4.6 bytes a cell; the oldest run carries no
+    // Bloom filter.)
+    assert!(report.bytes > 500_000, "{report:?}");
     // The cube deleted in the data folder: the next checkpoint removes its
     // files.
     db.execute(vec![Op::DeleteCube { name: "Big".into() }]).unwrap();

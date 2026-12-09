@@ -1757,6 +1757,107 @@ fn the_footprint_counts_every_part_of_a_store() {
     assert_eq!(f.value_raw, 128 * 8);
     assert_eq!(f.value_blocks, 3 * 24);
     assert_eq!(f.key_widths.iter().sum::<usize>(), 3);
-    assert!(f.key_filter > 0 && f.bloom > 0 && f.zones > 0 && f.keys > 0 && f.buffer > 0, "{f:?}");
+    assert!(f.key_filter > 0 && f.zones > 0 && f.keys > 0 && f.buffer > 0, "{f:?}");
+    // (One run, the oldest: no Bloom filter of its own.)
+    assert_eq!(f.bloom, 0);
     assert_eq!(f.total(), store.numeric_bytes());
+}
+
+/// The oldest run of a store with narrow keys holds no Bloom filter: the
+/// store's key filter answers for it, in the store and in every copy of it
+/// (they share the filter's bits). Newer runs keep theirs. A copy written
+/// to takes the bits for its own, so its keys never reach the store's.
+#[test]
+fn the_oldest_run_needs_no_bloom_filter_of_its_own() {
+    let cell = |i: u32| [i % 1000, i / 1000];
+    let mut s = CellStore::new(2, &[1024, 1024]);
+    for i in 0..50_000u32 {
+        s.set_number(&cell(i), f64::from(i) + 1.0);
+    }
+    s.freeze();
+    assert_eq!(s.runs.len(), 1);
+    assert!(s.runs[0].bloom.is_empty(), "the first run is the oldest");
+    for i in 50_000..60_000u32 {
+        s.set_number(&cell(i), f64::from(i) + 1.0);
+    }
+    s.freeze();
+    assert!(!s.runs[1].bloom.is_empty(), "a newer run keeps its filter");
+    while let Some(job) = s.merge_job(true) {
+        let run = job.run();
+        s.complete_merge(job, run);
+    }
+    assert_eq!(s.runs.len(), 1);
+    assert!(s.runs[0].bloom.is_empty(), "a merge of the oldest run makes the oldest run");
+    assert_eq!(s.footprint().bloom, 0);
+    s.set_number(&cell(70_000), 3.0);
+    s.freeze();
+    // A reader's copy: the store's bits, and every cell read as stored.
+    let copy = s.clone();
+    assert!(std::sync::Arc::ptr_eq(&copy.filter.bits, &s.filter.bits));
+    let mut cur = ReadCursor::default();
+    for i in (0..60_000u32).step_by(7) {
+        assert_eq!(copy.get_number(&cell(i)), f64::from(i) + 1.0, "cell {i}");
+        assert_eq!(copy.get_number_near(&mut cur, &cell(i)), f64::from(i) + 1.0, "cell {i}");
+    }
+    assert_eq!(copy.get_number(&cell(70_000)), 3.0);
+    assert_eq!(copy.get_number(&cell(80_000)), 0.0);
+    // A copy written to: bits of its own; the store's never see its keys.
+    let mut written = s.clone();
+    let before = s.filter.bits.to_vec();
+    let fresh = (90_000..99_000u32).find(|&i| !s.filter.may_contain(key_hash(s.key(&cell(i)).unwrap()))).unwrap();
+    written.set_number(&cell(fresh), 5.0);
+    assert!(!std::sync::Arc::ptr_eq(&written.filter.bits, &s.filter.bits));
+    assert_eq!(s.filter.bits.to_vec(), before);
+    assert_eq!(written.get_number(&cell(fresh)), 5.0);
+    assert_eq!(s.get_number(&cell(fresh)), 0.0);
+    // The store keeps setting the bits its copies read.
+    s.set_number(&cell(95_000), 6.0);
+    assert!(copy.filter.bits.may_contain(key_hash(s.key(&cell(95_000)).unwrap())));
+}
+
+/// Keys packed with wider fields, in passing or by a job ahead of need:
+/// the oldest run is written again without a Bloom filter, and the key
+/// filter over the new keys is there at once (no read waits for a write to
+/// rebuild it), covering the runs, the recent writes and every key since.
+#[test]
+fn widened_keys_keep_the_oldest_run_without_a_bloom_filter() {
+    let cell = |i: u32| [i % 1000, i / 1000];
+    let check = |s: &CellStore, upto: u32| {
+        assert!(s.runs[0].bloom.is_empty(), "the oldest run");
+        assert!(s.runs[1..].iter().all(|r| !r.bloom.is_empty()), "newer runs");
+        assert!(!s.filter.bits.is_empty(), "the key filter, at once");
+        for i in (0..upto).step_by(13) {
+            let c = cell(i);
+            assert!(s.filter.may_contain(key_hash(s.key(&c).unwrap())), "cell {i} in the filter");
+            assert_eq!(s.get_number(&cell(i)), f64::from(i) + 1.0, "cell {i}");
+        }
+    };
+    let fill = |s: &mut CellStore, from: u32, to: u32| {
+        for i in from..to {
+            s.set_number(&cell(i), f64::from(i) + 1.0);
+        }
+    };
+    // In passing: a write past the fields' room.
+    let mut s = CellStore::new(2, &[1024, 64]);
+    fill(&mut s, 0, 40_000);
+    s.freeze();
+    fill(&mut s, 40_000, 50_000);
+    s.freeze();
+    fill(&mut s, 50_000, 51_000);
+    let bits = s.codec.as_ref().unwrap().bits.clone();
+    s.set_number(&[7, 5000], 9.0);
+    assert_ne!(s.codec.as_ref().unwrap().bits, bits, "widened");
+    check(&s, 51_000);
+    assert_eq!(s.get_number(&[7, 5000]), 9.0);
+    // By a job, with a run made and cells written while it ran.
+    let mut s = CellStore::new(2, &[1024, 64]);
+    fill(&mut s, 0, 40_000);
+    s.freeze();
+    let job = s.widen_job(&[1024, 100], 0).expect("a field three quarters used");
+    fill(&mut s, 40_000, 50_000);
+    s.freeze();
+    fill(&mut s, 50_000, 51_000);
+    let built = job.run();
+    assert!(s.complete_widen(job, built));
+    check(&s, 51_000);
 }

@@ -138,7 +138,13 @@ pub(super) const BLOOM_BLOCK_WORDS: usize = 8;
 /// The block and the bit masks per word a key sets.
 #[inline]
 pub(super) fn bloom_block(bits: &[u64], h: u64) -> (usize, [(usize, u64); BLOOM_HASHES as usize]) {
-    let blocks = bits.len() / BLOOM_BLOCK_WORDS;
+    bloom_block_of(bits.len(), h)
+}
+
+/// [`bloom_block`] of a filter of `len` words.
+#[inline]
+pub(super) fn bloom_block_of(len: usize, h: u64) -> (usize, [(usize, u64); BLOOM_HASHES as usize]) {
+    let blocks = len / BLOOM_BLOCK_WORDS;
     // (The hash scaled to the count of blocks.)
     let block = (((h >> 32) * blocks as u64) >> 32) as usize;
     let mut masks = [(0usize, 0u64); BLOOM_HASHES as usize];
@@ -159,8 +165,14 @@ pub(super) fn bloom_insert(bits: &mut [u64], h: u64) {
     }
 }
 
+/// Whether a key may be among those inserted; `true` for a filter with no
+/// bits (the oldest run of a store with a key filter has none: see
+/// [`Run::without_bloom`]).
 #[inline]
 pub(super) fn bloom_may_contain(bits: &[u64], h: u64) -> bool {
+    if bits.is_empty() {
+        return true;
+    }
     let (base, masks) = bloom_block(bits, h);
     masks.iter().all(|&(w, m)| bits[base + w] & m != 0)
 }
@@ -724,17 +736,26 @@ impl Run {
 
     /// A run from loaded packed parts (see [`RunFrame`]): the Bloom filter
     /// and zone map are rebuilt from the keys.
-    pub(super) fn from_parts(keys: PackedKeys, values: PackedValues, codec: &KeyCodec, filter: &mut KeyFilter) -> Run {
+    pub(super) fn from_parts(
+        keys: PackedKeys,
+        values: PackedValues,
+        codec: &KeyCodec,
+        filter: &mut KeyFilter,
+        oldest: bool,
+    ) -> Run {
         // One pass over the keys: Bloom filter, zone map and the store's key
         // filter together (a load of a billion cells decodes each key once).
         let arity = codec.shifts.len();
         let mut zones = Vec::with_capacity(keys.len().div_ceil(ZONE) * arity);
-        let words = bloom_words(keys.len() * 10);
+        // (The oldest run of the store has none: see `Self::without_bloom`.)
+        let words = if oldest { 0 } else { bloom_words(keys.len() * 10) };
         let mut bloom = vec![0u64; words];
         for i in 0..keys.len() {
             let k = keys.get(i);
             let h = key_hash(Key::Narrow(k));
-            bloom_insert(&mut bloom, h);
+            if !oldest {
+                bloom_insert(&mut bloom, h);
+            }
             filter.insert(h);
             if i % ZONE == 0 {
                 zones.extend(std::iter::repeat_n((ElementId::MAX, 0), arity));
@@ -748,6 +769,17 @@ impl Run {
             }
         }
         Run { keys: RunKeys::Narrow(keys), values, bloom: bloom.into(), zones, file: Default::default() }
+    }
+
+    /// This run without its Bloom filter, for the oldest run of a store
+    /// with narrow keys: a read asks the store's key filter, which covers
+    /// every key held, and looks in the oldest run when no newer one holds
+    /// the key, so that run's filter (10 bits a key, most of the cells) is
+    /// never asked (see `CellStore::lookup`). A run with no filter is
+    /// searched by any read that reaches it.
+    pub(super) fn without_bloom(mut self) -> Run {
+        self.bloom = Buf::default();
+        self
     }
 
     /// A narrow run over sorted keys, with its zone map.
@@ -848,10 +880,16 @@ pub(super) const MERGE_RATIO: usize = 2;
 /// replaces (the common case of a load), and a read of an absent cell
 /// answers at once. Removals leave it alone, so it is rebuilt at twice the
 /// size once the keys inserted outgrow it. A copy of a store (a snapshot
-/// for a reader) has none: it answers "unknown".
+/// for a reader) shares the bits: they only gain keys, so they cover what
+/// the copy holds for as long as it lives, and the oldest run, which most
+/// cells are in, needs no Bloom filter of its own. A copy written to takes
+/// the bits for its own first (see [`Self::insert`]).
 #[derive(Debug, Default)]
 pub(super) struct KeyFilter {
-    pub(super) bits: Vec<u64>,
+    pub(super) bits: std::sync::Arc<FilterBits>,
+    /// The bits are another store's (this is a copy of it): the first key
+    /// this one adds copies them.
+    pub(super) borrowed: bool,
     pub(super) inserted: usize,
     /// A rebuild is under way on another thread (see
     /// [`CellStore::filter_rebuild_due`]): keys inserted meanwhile are kept
@@ -868,7 +906,64 @@ pub(super) struct KeyFilter {
 
 impl Clone for KeyFilter {
     fn clone(&self) -> Self {
-        KeyFilter::default()
+        KeyFilter { bits: self.bits.clone(), borrowed: true, inserted: self.inserted, ..Default::default() }
+    }
+}
+
+/// The words of a key filter, shared by a store and its copies. Only the
+/// store that owns them sets bits (a copy that adds a key takes a copy of
+/// its own first), while copies read them on other threads: words that
+/// are read and written as atomics, relaxed (a bit set after a copy was
+/// taken is for a key the copy does not hold; one set before was set
+/// under the store's lock the copy was taken under).
+#[derive(Debug, Default)]
+pub(super) struct FilterBits(Box<[std::sync::atomic::AtomicU64]>);
+
+impl FilterBits {
+    pub(super) fn from_vec(words: Vec<u64>) -> FilterBits {
+        FilterBits(words.into_iter().map(std::sync::atomic::AtomicU64::new).collect())
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn word(&self, i: usize) -> u64 {
+        self.0[i].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The words as they are now.
+    pub(super) fn to_vec(&self) -> Vec<u64> {
+        (0..self.len()).map(|i| self.word(i)).collect()
+    }
+
+    #[inline]
+    pub(super) fn may_contain(&self, h: u64) -> bool {
+        let (base, masks) = bloom_block_of(self.len(), h);
+        masks.iter().all(|&(w, m)| self.word(base + w) & m != 0)
+    }
+
+    /// Sets the key's bits (by the one store that owns the words: a load
+    /// and a store, no read-modify-write).
+    #[inline]
+    fn insert(&self, h: u64) {
+        let (base, masks) = bloom_block_of(self.len(), h);
+        for (w, m) in masks {
+            let word = &self.0[base + w];
+            word.store(word.load(std::sync::atomic::Ordering::Relaxed) | m, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn as_ptr(&self) -> *const u64 {
+        self.0.as_ptr() as *const u64
     }
 }
 
@@ -887,11 +982,16 @@ pub struct KeyFilterParts {
 impl KeyFilter {
     /// Heap bytes held: the bits and the keys kept for a rebuild.
     pub(super) fn bytes(&self) -> usize {
-        self.bits.capacity() * 8 + self.pending.capacity() * 8
+        self.bits.len() * 8 + self.pending.capacity() * 8
     }
 
     pub(super) fn new(bits: Vec<u64>, inserted: usize) -> KeyFilter {
-        KeyFilter { bits, inserted, generation: 1, ..Default::default() }
+        KeyFilter {
+            bits: std::sync::Arc::new(FilterBits::from_vec(bits)),
+            inserted,
+            generation: 1,
+            ..Default::default()
+        }
     }
 
     /// A filter with these bits, loaded from file `file`.
@@ -927,7 +1027,7 @@ impl KeyFilter {
     pub(super) fn prefetch(&self, h: u64) {
         #[cfg(target_arch = "x86_64")]
         if !self.bits.is_empty() {
-            let (base, _) = bloom_block(&self.bits, h);
+            let (base, _) = bloom_block_of(self.bits.len(), h);
             // SAFETY: `base` is a block of `bits`; a prefetch reads nothing.
             unsafe {
                 std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
@@ -942,15 +1042,20 @@ impl KeyFilter {
     /// Whether the key may be stored (`true` without a filter).
     #[inline]
     pub(super) fn may_contain(&self, h: u64) -> bool {
-        self.bits.is_empty() || bloom_may_contain(&self.bits, h)
+        self.bits.is_empty() || self.bits.may_contain(h)
     }
 
     #[inline]
     pub(super) fn insert(&mut self, h: u64) {
-        if !self.bits.is_empty() && !bloom_may_contain(&self.bits, h) {
+        if !self.bits.is_empty() && !self.bits.may_contain(h) {
             // A key the filter covers already (written before) leaves the
-            // bits as they are.
-            bloom_insert(&mut self.bits, h);
+            // bits as they are. A copy's first key of its own takes the
+            // bits for itself (they are its store's and its other copies').
+            if self.borrowed {
+                self.bits = std::sync::Arc::new(FilterBits::from_vec(self.bits.to_vec()));
+                self.borrowed = false;
+            }
+            self.bits.insert(h);
             self.inserted += 1;
             self.generation += 1;
         }
@@ -967,12 +1072,12 @@ impl KeyFilter {
 
     /// A filter over `keys` at 12 bits per key or more (rebuilt below 8).
     pub(super) fn build(keys: usize, hashes: impl Iterator<Item = u64>) -> KeyFilter {
-        let words = bloom_words(keys.max(1 << 12) * 12);
-        let mut f = KeyFilter::new(vec![0u64; words], 0);
+        let mut bits = vec![0u64; bloom_words(keys.max(1 << 12) * 12)];
+        let mut inserted = 0;
         for h in hashes {
-            bloom_insert(&mut f.bits, h);
-            f.inserted += 1;
+            bloom_insert(&mut bits, h);
+            inserted += 1;
         }
-        f
+        KeyFilter::new(bits, inserted)
     }
 }

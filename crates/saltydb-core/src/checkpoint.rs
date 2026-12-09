@@ -143,21 +143,38 @@ const FILTER_MAGIC: &[u8; 8] = b"SDFLT02\0";
 
 /// Writes a store's key filter as a file: magic, keys counted, word count,
 /// the words, and a CRC32 of all of that.
+#[cfg(test)]
 fn write_filter_file(w: &mut impl Write, keys: u64, bits: &[u64]) -> std::io::Result<u64> {
+    write_filter_words(w, keys, bits.len(), |put| bits.chunks(1 << 21).try_for_each(put))
+}
+
+/// A filter file of `words` words, which `each` hands over a piece at a
+/// time.
+fn write_filter_words(
+    w: &mut impl Write,
+    keys: u64,
+    words: usize,
+    each: impl FnOnce(&mut dyn FnMut(&[u64]) -> std::io::Result<()>) -> std::io::Result<()>,
+) -> std::io::Result<u64> {
     let mut h = crc32fast::Hasher::new();
     let mut head = Vec::with_capacity(24);
     head.extend_from_slice(FILTER_MAGIC);
     put_u64(&mut head, keys);
-    put_u64(&mut head, bits.len() as u64);
+    put_u64(&mut head, words as u64);
     h.update(&head);
     w.write_all(&head)?;
-    let words = crate::mapped::bytes_of(bits);
-    for piece in words.chunks(1 << 24) {
-        h.update(piece);
-        w.write_all(piece)?;
+    let mut written = 0usize;
+    each(&mut |piece: &[u64]| {
+        let bytes = crate::mapped::bytes_of(piece);
+        h.update(bytes);
+        written += piece.len();
+        w.write_all(bytes)
+    })?;
+    if written != words {
+        return Err(std::io::Error::other("the key filter changed size while it was written"));
     }
     w.write_all(&h.finalize().to_le_bytes())?;
-    Ok(28 + words.len() as u64)
+    Ok(28 + words as u64 * 8)
 }
 
 /// Reads a filter file back: the keys counted and the words. The words are
@@ -328,8 +345,8 @@ impl<'a> RunFiles<'a> {
     fn filter_file_of(&self, store: &crate::store::CellStore) -> Result<u64> {
         let mut id = store.key_filter_file();
         if id == 0 || !filter_file_path(&self.dir, id).exists() {
-            let (bits, keys) = store.key_filter();
-            if bits.is_empty() {
+            let (words, keys) = store.key_filter_len();
+            if words == 0 {
                 return Ok(0);
             }
             id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -338,7 +355,7 @@ impl<'a> RunFiles<'a> {
             let tmp = path.with_extension("sdflt.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-                let bytes = write_filter_file(&mut w, keys, bits)?;
+                let bytes = write_filter_words(&mut w, keys, words, |put| store.key_filter_words(put))?;
                 w.flush()?;
                 w.get_ref().sync_all()?;
                 self.written.set(self.written.get() + bytes);

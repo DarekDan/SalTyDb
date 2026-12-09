@@ -31,6 +31,10 @@ impl MergeJob {
             // merged keys), the Bloom filter filled on the way.
             let expected = self.inputs.iter().map(|r| r.len()).sum::<usize>();
             let mut b = RunBuilder::with_capacity(c.clone(), expected);
+            // (A merge of the oldest run makes the store's oldest run.)
+            if self.bottom {
+                b = b.oldest();
+            }
             // The words at the size the inputs take together (memory audit
             // 7: grown by doubling, each doubling held the old words and the
             // new at once, and a merge into one run peaked near three times
@@ -94,14 +98,30 @@ pub struct WidenJob {
     pub(super) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What a widening job wrote: the runs under the wider fields, in order,
+/// and the key filter over their keys.
+#[derive(Debug)]
+pub struct Widened {
+    pub(super) runs: Vec<std::sync::Arc<Run>>,
+    pub(super) filter: KeyFilter,
+}
+
 impl WidenJob {
-    /// The runs written again under the wider fields, in order; `None`
-    /// when the store called the job off.
-    pub fn run(&self) -> Option<Vec<std::sync::Arc<Run>>> {
-        self.runs
+    /// The runs written again under the wider fields, in order, with the
+    /// key filter over them (the keys change, and with them their hashes);
+    /// `None` when the store called the job off.
+    pub fn run(&self) -> Option<Widened> {
+        let total = self.runs.iter().map(|r| r.len()).sum::<usize>();
+        let mut filter = KeyFilter::build(total, std::iter::empty());
+        let runs = self
+            .runs
             .iter()
-            .map(|r| widen_run(r, &self.from, &self.to, Some(&self.cancelled)).map(std::sync::Arc::new))
-            .collect()
+            .enumerate()
+            .map(|(i, r)| {
+                widen_run(r, &self.from, &self.to, Some(&self.cancelled), i == 0, &mut filter).map(std::sync::Arc::new)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Widened { runs, filter })
     }
 }
 
@@ -113,17 +133,24 @@ pub(super) fn widen_key(k: u128, old: &KeyCodec, next: &KeyCodec, fields: &mut [
 }
 
 /// A run written again under wider fields: key by key as it stands (wider
-/// fields leave the order of the keys as it is), with its values. `None`
-/// when `cancelled` is set meanwhile.
+/// fields leave the order of the keys as it is), with its values, and each
+/// key put in `filter`. `oldest`: the run is the store's oldest, built
+/// without a Bloom filter (see `Run::without_bloom`). `None` when
+/// `cancelled` is set meanwhile.
 pub(super) fn widen_run(
     run: &Run,
     old: &KeyCodec,
     next: &KeyCodec,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    oldest: bool,
+    filter: &mut KeyFilter,
 ) -> Option<Run> {
     let RunKeys::Narrow(keys) = &run.keys else { unreachable!("codec/keys mismatch") };
     let mut fields = vec![0 as ElementId; old.shifts.len()];
     let mut out = RunBuilder::with_capacity(next.clone(), run.len());
+    if oldest {
+        out = out.oldest();
+    }
     let (mut kbuf, mut vbuf) = ([0u128; BLOCK], [0f64; BLOCK]);
     for b in 0..keys.fences.len() {
         if b % 64 == 0 && cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -132,7 +159,9 @@ pub(super) fn widen_run(
         let n = keys.decode_block(b, &mut kbuf);
         run.values.decode_block(b, &mut vbuf);
         for (k, v) in kbuf[..n].iter().zip(&vbuf[..n]) {
-            out.push(widen_key(*k, old, next, &mut fields), *v);
+            let k = widen_key(*k, old, next, &mut fields);
+            filter.insert(key_hash(Key::Narrow(k)));
+            out.push(k, *v);
         }
     }
     Some(out.finish())
@@ -197,7 +226,8 @@ impl RelayoutJob {
                 return;
             }
             chunk.sort_unstable_by_key(|(k, _)| *k);
-            let mut b = RunBuilder::with_capacity(self.to.clone(), chunk.len());
+            // (Pieces of the one run the store will have: its oldest.)
+            let mut b = RunBuilder::with_capacity(self.to.clone(), chunk.len()).oldest();
             for (k, v) in chunk.drain(..) {
                 b.push(k, v);
             }

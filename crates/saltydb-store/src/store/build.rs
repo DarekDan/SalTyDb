@@ -165,8 +165,7 @@ pub fn open_run_file(path: &std::path::Path) -> crate::Result<RunFile> {
             && keys.starts.len() == blocks
             && values.blocks.len() == blocks
             && zones.len() == nkeys.div_ceil(ZONE) * bits.len() * 2
-            && bloom.len().is_multiple_of(BLOOM_BLOCK_WORDS)
-            && bloom.len() >= BLOOM_BLOCK_WORDS;
+            && bloom.len().is_multiple_of(BLOOM_BLOCK_WORDS);
         sized.then(|| RunFile {
             bits: bits.clone(),
             layout,
@@ -266,6 +265,9 @@ pub(super) struct RunBuilder {
     /// The Bloom filter, filled as keys come when their number is known
     /// in advance (else built at the end).
     pub(super) bloom: Vec<u64>,
+    /// The run is to be the oldest of its store: no Bloom filter (see
+    /// [`Run::without_bloom`]).
+    pub(super) oldest: bool,
 }
 
 impl RunBuilder {
@@ -279,7 +281,16 @@ impl RunBuilder {
             block_values: Vec::new(),
             last: None,
             bloom: Vec::new(),
+            oldest: false,
         }
+    }
+
+    /// For a run that is to be the oldest of its store: built without a
+    /// Bloom filter.
+    pub(super) fn oldest(mut self) -> Self {
+        self.bloom = Vec::new();
+        self.oldest = true;
+        self
     }
 
     /// A builder for at most `expected` keys: the Bloom filter is sized for
@@ -352,7 +363,7 @@ impl RunBuilder {
             zones: self.zones,
             file: Default::default(),
         };
-        if run.bloom.is_empty() {
+        if run.bloom.is_empty() && !self.oldest {
             run.bloom = bloom_build(&run).into();
         }
         run
@@ -560,11 +571,20 @@ impl Loader {
                 if keys.is_empty() {
                     continue;
                 }
-                let complete = !bloom.is_empty() && zones.len() == keys.len().div_ceil(ZONE) * codec.shifts.len();
+                // The oldest run has no Bloom filter (`Run::without_bloom`),
+                // and needs none.
+                let oldest = self.store.runs.is_empty();
+                let complete =
+                    (oldest || !bloom.is_empty()) && zones.len() == keys.len().div_ceil(ZONE) * codec.shifts.len();
                 let run = if complete && carried {
-                    Run { keys: RunKeys::Narrow(keys), values, bloom, zones, file: Default::default() }
+                    let run = Run { keys: RunKeys::Narrow(keys), values, bloom, zones, file: Default::default() };
+                    if oldest {
+                        run.without_bloom()
+                    } else {
+                        run
+                    }
                 } else {
-                    Run::from_parts(keys, values, &codec, &mut filter)
+                    Run::from_parts(keys, values, &codec, &mut filter, oldest)
                 };
                 // The run is the file's as it is: the next checkpoint refers to it.
                 run.file.store(file, std::sync::atomic::Ordering::Relaxed);
@@ -579,6 +599,7 @@ impl Loader {
                             filter.insert(key_hash(run.key(i)));
                         }
                     }
+                    let run = if self.store.runs.is_empty() { run.without_bloom() } else { run };
                     self.store.runs.push(std::sync::Arc::new(run));
                 }
             }
