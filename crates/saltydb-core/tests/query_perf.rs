@@ -1034,6 +1034,11 @@ fn hierarchy_order() {
         cube.compact_now();
     }
     assert!(!cube.keyed_in_hierarchy_order());
+    let bytes = |label: &str| {
+        let (stored, f) = (cube.stored_cells().0 as f64, cube.footprint());
+        println!("{label}: keys {:.2}, all {:.2} bytes/cell", f.keys as f64 / stored, f.total() as f64 / stored);
+    };
+    bytes("element id order");
     measure("element id order", 3);
     measure("element id order, again", 4);
     totals();
@@ -1044,6 +1049,7 @@ fn hierarchy_order() {
     }
     saltydb_core::cube::set_idle_merge_ms(3_600_000);
     println!("keyed in hierarchy order {:?} later", t.elapsed());
+    bytes("hierarchy order");
     totals();
     measure("hierarchy order", 7);
     measure("hierarchy order, again", 8);

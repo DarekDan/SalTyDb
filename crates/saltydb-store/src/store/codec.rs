@@ -154,6 +154,13 @@ pub(super) fn stored_codec(bits: &[u8], id: u64, layout: Option<&std::sync::Arc<
     Ok(KeyCodec::from_bits(bits).with_layout(layout))
 }
 
+/// The bits a field takes for `len` ids with a third more room: the most a
+/// field holds before it is widened ahead of need (three quarters used).
+pub(super) fn tight_bits(len: usize) -> u8 {
+    let target = len.saturating_mul(4).div_ceil(3).max(2);
+    (usize::BITS - (target - 1).leading_zeros()).min(32) as u8
+}
+
 impl KeyCodec {
     /// Returns `None` if the capacities don't fit into 128 bits. Each
     /// position gets room to grow (twice its size, 16 ids at least) when

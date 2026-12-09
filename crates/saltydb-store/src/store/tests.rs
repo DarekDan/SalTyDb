@@ -1861,3 +1861,42 @@ fn widened_keys_keep_the_oldest_run_without_a_bloom_filter() {
     assert!(s.complete_widen(job, built));
     check(&s, 51_000);
 }
+
+/// A relayout writes every key again, so the fields of the positions it
+/// orders take the bits their elements need with a third more room, not the
+/// room the keys were first given; a key written meanwhile for an element
+/// beyond those fields drops the job and leaves the store as it was.
+#[test]
+fn a_relayout_packs_the_keys_tight() {
+    let cell = |i: u32| [i % 3000, i / 3000];
+    let fill = |s: &mut CellStore| {
+        for i in 0..60_000u32 {
+            s.set_number(&cell(i), f64::from(i) + 1.0);
+        }
+        s.freeze();
+    };
+    // 3000 and 20 ids, given room for twice as many: 13 and 6 bits.
+    let reversed = |n: u32| (0..n).rev().collect::<Vec<ElementId>>();
+    let mut s = CellStore::new(2, &[3000, 20]);
+    assert_eq!(s.codec.as_ref().unwrap().bits, vec![13, 6]);
+    fill(&mut s);
+    let job = s.relayout_job(vec![reversed(3000), Vec::new()]).unwrap();
+    let built = job.run();
+    assert!(s.complete_relayout(job, built));
+    // 3000 ids with a third more room: 12 bits; the position with no
+    // order keeps its field.
+    assert_eq!(s.codec.as_ref().unwrap().bits, vec![12, 6]);
+    for i in (0..60_000u32).step_by(7) {
+        assert_eq!(s.get_number(&cell(i)), f64::from(i) + 1.0, "cell {i}");
+    }
+    // An element made while the job ran that the tighter field cannot hold.
+    let mut s = CellStore::new(2, &[3000, 20]);
+    fill(&mut s);
+    let job = s.relayout_job(vec![reversed(3000), Vec::new()]).unwrap();
+    s.set_number(&[5000, 1], 7.0);
+    let built = job.run();
+    assert!(!s.complete_relayout(job, built));
+    assert_eq!(s.codec.as_ref().unwrap().bits, vec![13, 6]);
+    assert_eq!(s.get_number(&[5000, 1]), 7.0);
+    assert_eq!(s.get_number(&cell(59_999)), 60_000.0);
+}

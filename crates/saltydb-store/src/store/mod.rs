@@ -1727,10 +1727,25 @@ impl CellStore {
             return None;
         }
         let layout = Layout::from_tables(tables)?;
+        // Every key is written again, so each field of a position with an
+        // element order takes the bits its elements need with a third more
+        // room (where widening ahead of need starts: see `bits_ahead`), not
+        // the room the keys were given before: a spare bit in a field below
+        // the highest that varies in a block of keys widens every offset of
+        // the block by one.
+        // (An element beyond the order is stored as its id: the field holds
+        // the largest the runs hold too. Runs without zone maps keep the
+        // fields as they were, grown to the order.)
+        let held = self.held_ids(&from);
         let mut bits = from.bits.clone();
-        for (b, t) in bits.iter_mut().zip(layout.tables()) {
-            while *b < 32 && t.len() > 1usize << *b {
-                *b += 1;
+        for (p, (b, t)) in bits.iter_mut().zip(layout.tables()).enumerate() {
+            match &held {
+                Some(held) if !t.is_empty() => *b = tight_bits(t.len().max(held[p] as usize + 1)),
+                _ => {
+                    while *b < 32 && t.len() > 1usize << *b {
+                        *b += 1;
+                    }
+                }
             }
         }
         if bits.iter().map(|&b| b as u32).sum::<u32>() > 128 {
@@ -1740,6 +1755,32 @@ impl CellStore {
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.relayout = Some(cancelled.clone());
         Some(RelayoutJob { runs: self.runs.clone(), from, to, cancelled })
+    }
+
+    /// The largest element id each position holds in the runs, from their
+    /// zone maps (`None` where a run has none): a stored field below the
+    /// length of the position's order is an ordinal, of an id below it.
+    fn held_ids(&self, from: &KeyCodec) -> Option<Vec<ElementId>> {
+        let arity = self.arity;
+        let mut most: Vec<ElementId> = vec![0; arity];
+        for run in &self.runs {
+            if run.zones.len() != run.len().div_ceil(ZONE) * arity {
+                return None;
+            }
+            for z in run.zones.chunks(arity) {
+                for (m, (_, hi)) in most.iter_mut().zip(z) {
+                    *m = (*m).max(*hi);
+                }
+            }
+        }
+        if let Some(l) = &from.layout {
+            for (m, t) in most.iter_mut().zip(&l.to_id) {
+                if (*m as usize) < t.len() {
+                    *m = (t.len() - 1) as ElementId;
+                }
+            }
+        }
+        Some(most)
     }
 
     /// Installs the run a relayout built: the recent writes and the strings
@@ -1756,8 +1797,26 @@ impl CellStore {
         if !ours || !same || !self.in_flight.is_empty() || self.codec.as_ref() != Some(&job.from) {
             return false;
         }
-        let mut filter = built.filter;
+        // Keys written meanwhile may name elements made since the job's
+        // order was taken, which the tighter fields need not hold: the job
+        // is dropped then (the next one has them in its order).
         let mut coords = vec![0; self.arity];
+        let fits = |k: u128, coords: &mut [ElementId]| {
+            job.from.decode(k, coords);
+            job.to.fits(coords)
+        };
+        let buffered = match &*self.buffer {
+            Keys::Narrow(m) => m.keys().all(|k| fits(*k, &mut coords)),
+            Keys::Wide(_) => false,
+        };
+        let texts = match &*self.text {
+            TextKeys::Narrow(m) => m.iter().all(|(k, _)| fits(*k, &mut coords)),
+            TextKeys::Wide(_) => false,
+        };
+        if !buffered || !texts {
+            return false;
+        }
+        let mut filter = built.filter;
         if let Keys::Narrow(m) = std::sync::Arc::make_mut(&mut self.buffer) {
             let old = std::mem::take(m);
             m.reserve(old.len());

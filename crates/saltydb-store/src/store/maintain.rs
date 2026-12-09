@@ -255,6 +255,12 @@ impl RelayoutJob {
                         continue;
                     }
                     self.from.decode(keys.get(b * BLOCK + j), &mut coords);
+                    // (An element beyond the order's fields: never, as the
+                    // order holds every element; dropped rather than packed
+                    // into its neighbour's bits.)
+                    if !self.to.fits(&coords) {
+                        return None;
+                    }
                     let k = self.to.encode(&coords);
                     filter.insert(key_hash(Key::Narrow(k)));
                     chunk.push((k, v));
