@@ -27,8 +27,9 @@ cargo test --workspace
 
 ## Performance
 
-Measured against a leading commercial in-memory OLAP server (the reference server) on the same
-machine and the same synthetic planning model: 15 cubes, about 5 million stored cells, a general
+Measured against a leading commercial in-memory OLAP server (the reference server), whose rules
+work out which cells can be non-zero through a fed sparsity engine (feeders written beside the
+rules), on the same machine and the same synthetic planning model: 15 cubes, about 5 million stored cells, a general
 ledger fed by sales, payroll and depreciation rules, and KPIs computed over the ledger. Every
 query shape was generated from each cube's dimensions and run three times on each server,
 alternating.
@@ -167,6 +168,7 @@ Extensions available to every client, on top of the compatible API:
 | **Online backups** | `saltydb.Backup` or a schedule: taken while the server runs, every file checksummed and verified before it is kept; `saltydb --verify-backup` checks one again. |
 | **Modern security** | OAuth 2.0 / OpenID Connect, Argon2 password hashes, signed session tokens, absolute session lifetimes, current-password checks, TLS 1.3-only mode, mutual TLS between cluster nodes. |
 | **Sealed secrets** | Data-source passwords, configuration secrets and TLS private keys sealed with a server key kept apart from the data (on Windows, protected by the operating system for the machine): the data folder, its log, checkpoints and backups hold no password. |
+| **Process extensions** | `CubeSliceCopy` rolls a slice of a cube forward (one year or version into another, with clearing, adding and a factor) in the engine, committing as it goes, where the usual way is an export file read back by a second process; `ProcessCommit` commits part of a run and goes on; `AsyncExecuteProcess` starts processes side by side, each on its own thread and transaction, `JoinAsyncExecuteProcess` waits for them and `AsyncExecuteProcessResult` reads how each ended; arrays of numbers and texts (`ArrayCreateN`, `ArrayPushS`, ...). See [docs/processes.md](docs/processes.md#extensions). |
 | **MDX additions** | Set subtraction (`a - b`), `LinkMember`, `Format`, `MID`, rounding and number functions, comparisons as values, `ESCAPEMDX...`, strict member names. |
 | **Operations** | One JSON configuration file, Linux and Windows builds, a container image, Windows service and systemd support, fault reports kept on disk and sent by email or webhook, a process debugger for administrators. |
 
