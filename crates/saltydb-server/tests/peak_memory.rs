@@ -528,3 +528,67 @@ fn a_page_of_a_filtered_or_ordered_collection_holds_the_page() {
     assert!(peaks[2] < 300_000 && peaks[3] < 300_000, "{peaks:?}");
     assert!(peaks[4] < peaks[5] + 100_000, "{peaks:?}");
 }
+
+/// The text of an answer.
+fn text_of(api: &str, path: &str) -> (u16, String) {
+    let r = http::send("GET", &format!("{api}/{path}"), &[("Accept-Encoding", "identity")], None).unwrap();
+    let status = r.status().as_u16();
+    let mut body = String::new();
+    r.into_body().into_reader().read_to_string(&mut body).unwrap();
+    (status, body)
+}
+
+/// The transaction log's entries in log order are written out as text as
+/// they are read: they were held as maps, then made into a tree written
+/// out as text beside it. The text is what the entries put in order by
+/// their LSN (a tree, as before) give.
+#[test]
+fn transaction_log_entries_in_log_order_are_written_as_they_are_read() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let db = server().1.registry.databases().next().unwrap().clone();
+    let model = db.model();
+    let cube = model.cube("C").unwrap();
+    let spec = saltydb_core::model::ElementSpec::new;
+    for round in 0..2 {
+        let cells = (0..ELEMENTS)
+            .flat_map(|i| ["m1", "m2"].map(|m| (i, m)))
+            .map(|(i, m)| saltydb_core::CellWrite {
+                coords: model.resolve(cube, &[spec(format!("Element number {i}")), spec(m.to_string())]).unwrap(),
+                value: saltydb_core::CellValue::Number((i * 2 + round) as f64),
+            })
+            .collect();
+        db.execute(vec![saltydb_core::Op::WriteCells { cube: "C".into(), cells }]).unwrap();
+    }
+    let entries = ELEMENTS * 4;
+    let filter = "$filter=Cube eq 'C'";
+    for query in [
+        filter.to_string(),
+        format!("{filter}&$select=Tuple,NewValue&$count=true&$skip=7&$top=9000"),
+        format!("{filter}&$count=true&$top=0"),
+    ] {
+        let (status, text) = text_of(api, &format!("TransactionLogEntries?{query}"));
+        assert_eq!(status, 200, "{text}");
+        let (_, ordered) = text_of(api, &format!("TransactionLogEntries?{query}&$orderby=LSN"));
+        assert_eq!(text, ordered, "{query}");
+    }
+    let (_, v) = json_of("GET", api, &format!("TransactionLogEntries?{filter}&$count=true&$top=2&$skip=1"), None);
+    assert_eq!((&v["@odata.count"], v["value"].as_array().unwrap().len()), (&json!(entries), 2), "{v}");
+    assert_eq!(
+        (&v["value"][0]["Tuple"], &v["value"][0]["NewValue"]),
+        (&json!(["Element number 0", "m2"]), &json!(0)),
+        "{v}"
+    );
+    let (status, n) = text_of(api, &format!("TransactionLogEntries/$count?{filter}"));
+    assert_eq!((status, n), (200, entries.to_string()));
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &format!("TransactionLogEntries?{filter}"), None));
+    assert_eq!(status, 200);
+    let (_, ordered) = least_peak(|| send("GET", api, &format!("TransactionLogEntries?{filter}&$orderby=LSN"), None));
+    println!(
+        "{entries} log entries: {:.2} MB sent, peak {:.2} MB (put in order, as maps: {:.2} MB)",
+        bytes as f64 / MB,
+        peak as f64 / MB,
+        ordered as f64 / MB
+    );
+    assert!(peak < 2 * bytes && peak < ordered / 3, "{peak} bytes held to send {bytes} (as maps: {ordered})");
+}

@@ -130,7 +130,7 @@ fn runs_the_server(svc: &crate::rest::Services) -> bool {
 }
 
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
-    let Call { svc, method, segs, opts, body, prefix, .. } = *call;
+    let Call { svc, method, segs, opts, body, prefix, count_only, .. } = *call;
     let what = segs[0].name.to_ascii_lowercase();
     let p = principal();
     if !p.can_operate() {
@@ -150,9 +150,9 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         return Err(Reply::error(405, "278", format!("This resource does not take {method} requests.")));
     }
     if what == "transactionlogentries" {
-        return transaction_entries(db, opts, prefix);
+        return transaction_entries(db, opts, prefix, count_only);
     }
-    let mut gather = Gather::new(opts, usize::MAX);
+    let mut gather = Gather::new(opts, usize::MAX, !count_only);
     match what.as_str() {
         "auditlogentries" => {
             let database = db.database().cloned().ok_or_else(|| bad_request("not available inside a change set"))?;
@@ -189,7 +189,9 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
 /// a sort of all of them would have left out). (Every entry of the audit
 /// log, and the latest 100,000 of the event log, were made into maps and
 /// held before any was filtered: peak memory audit 24, 26; the transaction
-/// log's, memory audit 17.)
+/// log's, memory audit 17.) In log order the entries on the page are
+/// written out as text as they come, not held as maps to be made into a
+/// tree and written out beside it (peak memory audit 25).
 struct Gather<'a> {
     opts: &'a QueryOptions,
     in_order: bool,
@@ -201,6 +203,13 @@ struct Gather<'a> {
     /// Entries `$filter` let through.
     matched: usize,
     items: Vec<Map<String, Value>>,
+    /// In log order: the entries on the page, written out (`None` where
+    /// the answer is a tree, as `$count` alone is counted from).
+    written: Option<Written>,
+    /// In log order: the entries on the page so far.
+    shown: usize,
+    /// `$select` alone.
+    selected: QueryOptions,
     /// The most entries held at once.
     most: usize,
     invalid: bool,
@@ -208,7 +217,7 @@ struct Gather<'a> {
 }
 
 impl<'a> Gather<'a> {
-    fn new(opts: &'a QueryOptions, most: usize) -> Gather<'a> {
+    fn new(opts: &'a QueryOptions, most: usize, write: bool) -> Gather<'a> {
         let in_order = opts.orderby.is_empty();
         let skip = opts.skip.unwrap_or(0);
         let keep = if in_order { None } else { opts.top.map(|top| skip.saturating_add(top)) };
@@ -221,6 +230,9 @@ impl<'a> Gather<'a> {
             pruned: QueryOptions { filter: None, skip: None, top: keep, select: None, ..opts.clone() },
             matched: 0,
             items: Vec::new(),
+            written: (in_order && write).then(Written::default),
+            shown: 0,
+            selected: QueryOptions { filter: None, skip: None, top: None, orderby: Vec::new(), ..opts.clone() },
             most,
             invalid: false,
             too_many: false,
@@ -241,11 +253,21 @@ impl<'a> Gather<'a> {
         }
         self.matched += 1;
         if self.in_order {
-            if self.matched > self.skip && self.items.len() < self.top {
-                self.items.push(m);
+            if self.matched > self.skip && self.shown < self.top {
+                self.shown += 1;
+                match &mut self.written {
+                    Some(written) => match crate::process::query_json(vec![m], &self.selected) {
+                        Ok(mut m) => written.push(&m.pop().unwrap_or_default()),
+                        Err(_) => {
+                            self.invalid = true;
+                            return false;
+                        }
+                    },
+                    None => self.items.push(m),
+                }
             }
             // (Read on only for the rest of the page, or to count.)
-            if self.items.len() >= self.top && !self.opts.count {
+            if self.shown >= self.top && !self.opts.count {
                 return false;
             }
         } else {
@@ -260,7 +282,7 @@ impl<'a> Gather<'a> {
                 }
             }
         }
-        if self.items.len() >= self.most {
+        if (if self.in_order { self.shown } else { self.items.len() }) >= self.most {
             self.too_many = true;
             return false;
         }
@@ -275,6 +297,26 @@ impl<'a> Gather<'a> {
         }
         if self.too_many {
             return Err(too_many(self.most));
+        }
+        if let Some(written) = self.written {
+            let mut head = Map::new();
+            head.insert("@odata.context".into(), context.into());
+            if self.opts.count {
+                head.insert("@odata.count".into(), self.matched.into());
+            }
+            let mut start =
+                serde_json::to_vec(&Value::Object(head)).map_err(|e| Reply::error(500, "500", e.to_string()))?;
+            start.pop();
+            start.extend_from_slice(b",\"value\":[");
+            let chunks = std::sync::Arc::new(written.chunks);
+            let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
+                w.write_all(&start)?;
+                for chunk in chunks.iter() {
+                    w.write_all(chunk)?;
+                }
+                w.write_all(b"]}")
+            };
+            return Ok(Reply::new(200, crate::rest::Body::Stream(std::sync::Arc::new(write))));
         }
         let paged = if self.in_order {
             QueryOptions { filter: None, skip: None, top: None, ..self.opts.clone() }
@@ -292,6 +334,32 @@ impl<'a> Gather<'a> {
     }
 }
 
+/// Entries written out as text, comma separated, in pieces of about
+/// `WRITTEN_PIECE` bytes (one list grown to hold them all held up to
+/// twice their size).
+#[derive(Default)]
+struct Written {
+    chunks: Vec<Vec<u8>>,
+    any: bool,
+}
+
+/// About how many bytes each piece of `Written` holds.
+const WRITTEN_PIECE: usize = 1 << 16;
+
+impl Written {
+    fn push(&mut self, m: &Map<String, Value>) {
+        if self.chunks.last().is_none_or(|c| c.len() >= WRITTEN_PIECE - 1024) {
+            self.chunks.push(Vec::with_capacity(WRITTEN_PIECE));
+        }
+        let chunk = self.chunks.last_mut().expect("a piece");
+        if std::mem::replace(&mut self.any, true) {
+            chunk.push(b',');
+        }
+        // (A map of text keys is always written.)
+        let _ = serde_json::to_writer(&mut *chunk, m);
+    }
+}
+
 /// Most entries a transaction log query gathers (narrow it with `$filter`).
 const MAX_ENTRIES: usize = 1_000_000;
 
@@ -305,9 +373,9 @@ const PRUNE_SLACK: usize = 1024;
 /// and `OldValue` where the write logged it (`Engine.LogOldValues`).
 /// No transaction log is kept beside them: what a checkpoint has covered is
 /// gone. `$filter` is applied while the logs are read.
-fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) -> R<Reply> {
+fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str, count_only: bool) -> R<Reply> {
     let database = db.database().cloned().ok_or_else(|| bad_request("not available inside a change set"))?;
-    let mut gather = Gather::new(opts, MAX_ENTRIES);
+    let mut gather = Gather::new(opts, MAX_ENTRIES, !count_only);
     // The latest by time or by LSN, a page of them, nothing filtered or
     // counted: only the end of each log can be on the page.
     let by = match opts.orderby.as_slice() {
