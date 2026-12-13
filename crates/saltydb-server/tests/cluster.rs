@@ -74,7 +74,7 @@ impl Cluster {
         cfg.cluster = Some(ClusterConfig {
             node_id: ids[me].into(),
             catalog_node: "a".into(),
-            secret: "cluster-test-secret".into(),
+            secret: saltydb_server::testkit::cluster_secret().into(),
             secret_file: None,
             shards: 0,
             replicas: self.replicas,
@@ -259,6 +259,49 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// The half of `two_test_processes_share_no_port_and_no_secret` run in
+/// the other process: nothing unless it is that process.
+#[test]
+fn ports_of_another_test_process() {
+    if std::env::var_os("SALTYDB_TEST_PORTS_CHILD").is_none() {
+        return;
+    }
+    let ports: Vec<String> = (0..5).map(|_| free_port().to_string()).collect();
+    println!("PORTS {}", ports.join(" "));
+    println!("SECRET {}", saltydb_server::testkit::cluster_secret());
+}
+
+/// Hazard: two copies of one test program running at once (two working
+/// copies, one machine) given the same port for nodes not yet bound, or
+/// the same cluster secret: their clusters joined each other. Another
+/// process told to start at the very block of ports this one took gets
+/// none of it, and has a secret of its own.
+#[test]
+fn two_test_processes_share_no_port_and_no_secret() {
+    let ours = free_port();
+    let block = (ours - 10_000) / 100;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["ports_of_another_test_process", "--exact", "--nocapture", "--test-threads=1"])
+        .env("SALTYDB_TEST_PORTS_CHILD", "1")
+        .env("SALTYDB_TEST_PORT_BLOCK", block.to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "the other process: {text} {}", String::from_utf8_lossy(&out.stderr));
+    let line = |tag: &str| {
+        text.lines()
+            .find_map(|l| l.split_once(tag).map(|(_, r)| r))
+            .unwrap_or_else(|| panic!("no {tag}in {text}"))
+            .to_string()
+    };
+    let theirs: Vec<u16> = line("PORTS ").split(' ').map(|p| p.parse().unwrap()).collect();
+    assert_eq!(theirs.len(), 5);
+    for p in &theirs {
+        assert_ne!((p - 10_000) / 100, block, "port {p} is of the block this process holds (ours: {ours})");
+    }
+    assert_ne!(line("SECRET "), saltydb_server::testkit::cluster_secret(), "the two processes share a secret");
 }
 
 #[test]

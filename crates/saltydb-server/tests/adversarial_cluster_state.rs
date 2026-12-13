@@ -46,7 +46,10 @@ impl Drop for Turn {
 
 use saltydb_server::testkit::free_port;
 
-const SECRET: &str = "adversarial-state-secret";
+/// The clusters' secret: this process's own.
+fn secret() -> &'static str {
+    saltydb_server::testkit::cluster_secret()
+}
 const IDS: [&str; 4] = ["a", "b", "c", "d"];
 const DB: &str = "SalTyDB";
 
@@ -86,7 +89,7 @@ impl Cluster {
         cfg.cluster = Some(ClusterConfig {
             node_id: IDS[me].into(),
             catalog_node: "a".into(),
-            secret: SECRET.into(),
+            secret: secret().into(),
             secret_file: None,
             shards: 0,
             replicas: self.replicas,
@@ -597,10 +600,10 @@ impl Raw {
         let theirs = bytes_of(&prove["Prove"]["nonce"]);
         assert_eq!(
             bytes_of(&prove["Prove"]["mac"]),
-            hmac(SECRET, REACHED, node, &ours, &theirs),
+            hmac(secret(), REACHED, node, &ours, &theirs),
             "the node proves the secret first: {prove}"
         );
-        let mac = hmac(SECRET, CONNECTING, node, &theirs, &ours);
+        let mac = hmac(secret(), CONNECTING, node, &theirs, &ours);
         assert!(raw.send(&json!({ "Proof": { "mac": mac } })));
         assert_eq!(raw.recv().unwrap(), Some(json!("Ok")));
         raw
@@ -2485,13 +2488,13 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
     });
     refused("the node's own proof sent back", "b", &nonce, &|p| proof(bytes_of(&p["Prove"]["mac"])));
     refused("the proof of the node reached, made by the peer", "b", &nonce, &|p| {
-        proof(hmac(SECRET, REACHED, "b", &nonce, &bytes_of(&p["Prove"]["nonce"])))
+        proof(hmac(secret(), REACHED, "b", &nonce, &bytes_of(&p["Prove"]["nonce"])))
     });
     refused("a proof with the nonces the other way round", "b", &nonce, &|p| {
-        proof(hmac(SECRET, CONNECTING, "b", &nonce, &bytes_of(&p["Prove"]["nonce"])))
+        proof(hmac(secret(), CONNECTING, "b", &nonce, &bytes_of(&p["Prove"]["nonce"])))
     });
     refused("a proof made for another node's name", "b", &nonce, &|p| {
-        proof(hmac(SECRET, CONNECTING, "c", &bytes_of(&p["Prove"]["nonce"]), &nonce))
+        proof(hmac(secret(), CONNECTING, "c", &bytes_of(&p["Prove"]["nonce"]), &nonce))
     });
     refused("a request in place of the proof", "b", &nonce, &|_| Some(json!("Clock")));
     refused("an empty proof", "b", &nonce, &|_| proof(vec![]));
@@ -2503,7 +2506,7 @@ fn a_peer_that_cannot_prove_the_secret_is_not_admitted() {
         assert!(raw.send(&json!({ "Greet": { "node": "b", "nonce": nonce } })));
         let prove = raw.recv().unwrap().unwrap();
         let theirs = bytes_of(&prove["Prove"]["nonce"]);
-        let mac = hmac(SECRET, CONNECTING, "b", &theirs, &nonce);
+        let mac = hmac(secret(), CONNECTING, "b", &theirs, &nonce);
         assert!(raw.send(&json!({ "Proof": { "mac": mac } })));
         assert_eq!(raw.recv().unwrap(), Some(json!("Ok")), "the right proof is taken");
         *recorded.borrow_mut() = (theirs, mac);

@@ -286,30 +286,40 @@ mod tests {
                     assert_eq!((s.writes, s.long), (2, 1));
                 }
                 // Another short write waits for this one.
-                std::thread::scope(|s| {
-                    let waited = s.spawn(|| {
-                        let started = std::time::Instant::now();
-                        let _second = a.enter_as(Kind::Write);
-                        started.elapsed()
-                    });
-                    std::thread::sleep(Duration::from_millis(60));
-                    drop(cell);
-                    assert!(waited.join().unwrap() >= Duration::from_millis(40));
-                });
+                admitted_after_release(&a, Kind::Write, cell);
             });
         });
         // Another long write waits for the load.
-        std::thread::scope(|s| {
-            let waited = s.spawn(|| {
-                let started = std::time::Instant::now();
-                let _next = a.enter_as(Kind::Long);
-                started.elapsed()
-            });
-            std::thread::sleep(Duration::from_millis(60));
-            drop(load);
-            assert!(waited.join().unwrap() >= Duration::from_millis(40));
-        });
+        admitted_after_release(&a, Kind::Long, load);
         assert_eq!(*a.state.lock(), State { writes: 0, long: 0, next_ticket: [2, 2], serving: [2, 2] });
+    }
+
+    /// A write of `kind`, sent while `held` runs, is admitted only once
+    /// `held` is let go of. (By order, not by time: the time a waiting write
+    /// was measured from began when its thread did, which on a loaded
+    /// machine was long after the wait it was to measure, and it was found
+    /// to have waited less than it had.)
+    fn admitted_after_release(a: &Admission, kind: Kind, held: Permit<'_>) {
+        use std::sync::atomic::AtomicBool;
+        let released = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let _next = a.enter_as(kind);
+                released.load(Ordering::SeqCst)
+            });
+            // Let go of once the write waits (it is admitted, wrongly, or
+            // waits, within the bound).
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while a.waiters.load(Ordering::SeqCst) == 0 && !waiter.is_finished() {
+                assert!(std::time::Instant::now() < deadline, "the write neither waits nor is admitted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // (Some more time to be admitted in, were it to be.)
+            std::thread::sleep(Duration::from_millis(30));
+            released.store(true, Ordering::SeqCst);
+            drop(held);
+            assert!(waiter.join().unwrap(), "a write ({kind:?}) admitted while the one before it held its place");
+        });
     }
 
     /// A write that waits gives its place to the next one and takes it
