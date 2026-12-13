@@ -416,7 +416,10 @@ impl<'a> Evaluator<'a> {
         // A large grid's cells are made on the cores other work leaves
         // free (as many went to making them, on one thread, as to reading
         // their values on several: 37 of 78 ms for a million cells).
-        let busy = (out_total >= GRID_CELLS_PARALLEL).then(crate::cube::take_threads);
+        // (Not where cells have picklists: a list of a dimension or a subset
+        // is worked out with the request's element security, which keeps
+        // what it learns unshared and is asked on the request's thread.)
+        let busy = (out_total >= GRID_CELLS_PARALLEL && picklists.is_none()).then(crate::cube::take_threads);
         let threads = busy.as_ref().map_or(1, |b| b.0.min(out_total / 16_384).max(1));
         let per = out_total.div_ceil(threads).max(1);
         let parts: Vec<Result<Beside>> = if threads > 1 {

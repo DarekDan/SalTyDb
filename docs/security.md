@@ -155,7 +155,10 @@ Settings by provider. `Issuer` and `JwksUrl` are the `issuer` and `jwks_uri` of 
 discovery document (`<issuer>/.well-known/openid-configuration`); the claims are the ones each
 provider's tokens carry unless its administrator maps others. Each row is a test of
 `single_sign_on` (`crates/saltydb-server/tests`), which signs tokens of that shape with a
-simulated authority.
+simulated authority. The `UsernameClaim` column is the claim with a readable name where the
+provider has one; such a name (Entra ID's `preferred_username`, Keycloak's, an `email`) is one
+some providers let their users or administrators change, so leave the default `sub` unless the
+provider keeps the name fixed.
 
 | Provider | `Issuer` | Key set under the issuer's host | `UsernameClaim` | `GroupsClaim` | Notes |
 | --- | --- | --- | --- | --- | --- |
