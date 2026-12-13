@@ -2932,69 +2932,102 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
 /// They come from two leaders, in either order; here the shard's comes
 /// first (the link to the catalog's leader is down a little longer): its
 /// install waits for the node's catalog to reach the one it was taken
-/// with. The node must end with the cube's cells either way.
+/// with. The node must end with the cube's cells either way. A run where
+/// the shard's snapshot is not the first to arrive (the node had entries
+/// of its log to apply first, which wait for its catalog) is done again,
+/// and the test fails if no run took the snapshot first.
 #[test]
 fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_comes_first() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 0, 30);
-    let cat = fleet.leader(None);
-    // (A node that leads neither the catalog nor, below, the cube's shard.)
-    let away = (0..3).rev().find(|i| *i != cat).unwrap();
-    fleet.stop(away);
-    let a = fleet.n(cat);
-    // A cube on a shard that another node than the catalog's leader leads.
-    let mut made = None;
-    for k in 0..6 {
-        let name = format!("Late{k}");
-        a.ok_again("POST", "/Cubes", cube(&name));
-        let shard = fleet.shard(&name);
-        // (Its group starts with its first write.)
-        a.ok_again("POST", &format!("/Cubes('{name}')/tm1.Update"), update("R0", "Units", json!(1)));
-        let leader = fleet.leader(Some(shard));
-        if leader != cat && leader != away {
-            made = Some((name, shard, leader));
+    let mut next = 0;
+    let mut paths = Vec::new();
+    for run in 0..5 {
+        fleet.settle();
+        let cat = fleet.leader(None);
+        // (A node that leads neither the catalog nor, below, the cube's shard.)
+        let away = (0..3).rev().find(|i| *i != cat).unwrap();
+        fleet.stop(away);
+        let a = fleet.n(cat);
+        // A cube on a shard that another node than the catalog's leader leads.
+        let mut made = None;
+        for _ in 0..6 {
+            let name = format!("Late{next}");
+            next += 1;
+            a.ok_again("POST", "/Cubes", cube(&name));
+            let shard = fleet.shard(&name);
+            // (Its group starts with its first write.)
+            a.ok_again("POST", &format!("/Cubes('{name}')/tm1.Update"), update("R0", "Units", json!(1)));
+            let leader = fleet.leader(Some(shard));
+            if leader != cat && leader != away {
+                made = Some((name, shard, leader));
+                break;
+            }
+        }
+        let Some((name, shard, leader)) = made else {
+            // (No shard is led by another running node than the catalog's
+            // leader: not this run.)
+            paths.push((false, None));
+            fleet.start(away);
+            continue;
+        };
+        // (The node stopped has no more of the shard's log than this.)
+        let held = fleet.n(leader).db().applied_lsn(Some(shard));
+        let mut ledger = Ledger::default();
+        ledger.fill_again(&fleet, &[cat, leader], &name, 0..20);
+        for i in 0..8 {
+            a.ok_again("POST", "/Dimensions", dim(&format!("Spare{run}x{i}"), &["x"]));
+        }
+        fleet.purged(cat, "catalog");
+        // (Past what the node holds: a purge from before it stopped left the
+        // entries it needs, and the shard's log came first, not a snapshot.)
+        fleet.purged_past(leader, &format!("shard-{shard}"), held);
+        drop(a);
+        // The node starts without its link to the catalog's leader: the
+        // shard's snapshot is the first to arrive.
+        fleet.cut(away, cat);
+        let group = fleet.folder(away).join("raft").join(format!("shard-{shard}"));
+        let back = fleet.start(away);
+        // (Written as the install begins, before the database takes it; the
+        // other once it is installed.) Only these show the shard's snapshot
+        // taken first: entries of its log the node still had to apply are
+        // no snapshot. A current snapshot counts only past what the node
+        // held: one it builds itself (every few entries applied) covers no
+        // more than that.
+        let installed_past = |held: u64| {
+            std::fs::read(group.join("snapshot.meta"))
+                .ok()
+                .and_then(|b| {
+                    ciborium::from_reader::<(openraft::SnapshotMeta<u64, openraft::BasicNode>, String, String), _>(
+                        &b[..],
+                    )
+                    .ok()
+                })
+                .and_then(|(meta, _, _)| meta.last_log_id)
+                .is_some_and(|l| l.index > held)
+        };
+        let began = Instant::now();
+        let first = loop {
+            if group.join("snapshot.installing").exists() || installed_past(held) {
+                break true;
+            }
+            if began.elapsed() > Duration::from_secs(10) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let groups = back.status().map(|s| s["Groups"].clone());
+        paths.push((first, groups));
+        assert!(back.db().model().cube(&name).is_err(), "the catalog came first: the test did not order the snapshots");
+        fleet.mend_all();
+        wait_until("the cube on the node", || back.db().model().cube(&name).is_ok());
+        ledger.check(&fleet, &name);
+        drop(back);
+        if first {
             break;
         }
     }
-    let Some((name, shard, leader)) = made else {
-        panic!("no shard is led by another running node than the catalog's leader");
-    };
-    // (The node stopped has no more of the shard's log than this.)
-    let held = fleet.n(leader).db().applied_lsn(Some(shard));
-    let mut ledger = Ledger::default();
-    ledger.fill_again(&fleet, &[cat, leader], &name, 0..20);
-    for i in 0..8 {
-        a.ok_again("POST", "/Dimensions", dim(&format!("Spare{i}"), &["x"]));
-    }
-    fleet.purged(cat, "catalog");
-    // (Past what the node holds: a purge from before it stopped left the
-    // entries it needs, and the shard's log came first, not a snapshot.)
-    fleet.purged_past(leader, &format!("shard-{shard}"), held);
-    drop(a);
-    // The node starts without its link to the catalog's leader: the
-    // shard's snapshot is the first to arrive.
-    fleet.cut(away, cat);
-    let back = fleet.start(away);
-    // (Written as the install begins, before the database takes it; the
-    // other once it is installed.) An entry of the shard's log sent to the
-    // node before it stopped can still reach it once it is back (sent
-    // again by the leader's link to it): it waits for the catalog, and
-    // the snapshot after it. Either way the node must end with the cells.
-    let group = fleet.folder(away).join("raft").join(format!("shard-{shard}"));
-    let entry_first = || {
-        back.status().is_some_and(|s| {
-            s["Groups"].as_array().is_some_and(|g| {
-                g.iter().any(|g| g["Shard"] == json!(shard) && g["LastLogIndex"].as_u64() > g["AppliedIndex"].as_u64())
-            })
-        })
-    };
-    wait_until("the shard's snapshot on the node", || {
-        group.join("snapshot.installing").exists() || group.join("snapshot.meta").exists() || entry_first()
-    });
-    assert!(back.db().model().cube(&name).is_err(), "the catalog came first: the test did not order the snapshots");
-    fleet.mend_all();
-    wait_until("the cube on the node", || back.db().model().cube(&name).is_ok());
-    ledger.check(&fleet, &name);
+    assert!(paths.iter().any(|p| p.0), "no run took the shard's snapshot first: {paths:?}");
 }
 
 /// A node is stopped while it installs the snapshot of a shard held in

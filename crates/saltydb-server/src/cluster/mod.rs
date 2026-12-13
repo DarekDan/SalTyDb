@@ -417,7 +417,12 @@ pub struct Cluster {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
     groups: RwLock<HashMap<(String, Group), Raft>>,
-    /// Held while a group is started (see `start_group`).
+    /// The logs of the groups started (told first when the node stops: see
+    /// `LogStore::stop`; and looked at before a consensus message is
+    /// handed to a group: see `LogStore::holds_acks`).
+    logs: Mutex<HashMap<(String, Group), LogStore>>,
+    /// Held while a group is started (see `start_group`), and while the
+    /// node stops takes the groups (none is started after that).
     starting: Mutex<()>,
     /// The proposers of the shard groups this node has led (see `proposer`).
     proposers: Mutex<HashMap<(String, u32), tokio::sync::mpsc::UnboundedSender<Waiting>>>,
@@ -534,6 +539,7 @@ impl Cluster {
             runtime: Mutex::new(Some(runtime)),
             handle,
             groups: RwLock::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
             starting: Mutex::new(()),
             proposers: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
@@ -1026,6 +1032,23 @@ impl Cluster {
         self.groups.read().get(&(db.to_string(), group)).cloned()
     }
 
+    /// A consensus message for a group whose log holds acknowledgements
+    /// until a snapshot's install is done is refused at once: its runtime
+    /// takes nothing until then (minutes for a large shard), and each
+    /// message handed to it would wait there, a thread parked with it, as
+    /// many as the sender tries again. The sender takes the refusal as a
+    /// node it cannot reach and tries again after a pause.
+    fn refuse_while_held(&self, db: &str, group: Group) -> Result<()> {
+        let holds = self.logs.lock().get(&(db.to_string(), group)).is_some_and(LogStore::holds_acks);
+        if holds {
+            return Err(io_err(format!(
+                "{} takes no consensus message until a snapshot's install is done",
+                group_name(db, group)
+            )));
+        }
+        Ok(())
+    }
+
     fn is_leader(&self, raft: &Raft) -> bool {
         let m = raft.metrics();
         let m = m.borrow();
@@ -1440,11 +1463,25 @@ impl Cluster {
         wire.into_result(model)
     }
 
+    /// The node stops: a group whose runtime waits for entries to be
+    /// acknowledged after a snapshot install that cannot end now would not
+    /// stop, so they are refused first (`LogStore::stop`).
+    fn stop_logs(&self) {
+        for (_, log) in self.logs.lock().drain() {
+            log.stop();
+        }
+    }
+
     pub fn stop(&self) {
         if self.stop.swap(true, Ordering::AcqRel) {
             return;
         }
-        let rafts: Vec<Raft> = self.groups.write().drain().map(|(_, r)| r).collect();
+        let rafts: Vec<Raft> = {
+            // (A group being started is done first; none is started after.)
+            let _starting = self.starting.lock();
+            self.stop_logs();
+            self.groups.write().drain().map(|(_, r)| r).collect()
+        };
         for r in rafts {
             let _ = self.run(async move { r.shutdown().await });
         }
@@ -2059,6 +2096,122 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(registry);
+    }
+
+    /// A group whose log holds entries until a snapshot's install is done
+    /// (its consensus runtime waits with them, minutes for a large shard)
+    /// refuses consensus messages at once: handed to it, each waited there
+    /// with a thread parked, as many as its leader tried again. The node
+    /// that stops refuses those entries without telling of a group stopped
+    /// by an error, and starts no group once it stops.
+    #[test]
+    fn a_group_waiting_for_an_install_refuses_messages_and_stops_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
+        let cfg = crate::config::Config::from_json(&format!(
+            r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+        ))
+        .unwrap();
+        let mine = cfg.cluster.as_ref().unwrap().local_shards()[0];
+        let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+        let cluster = registry.cluster().unwrap().clone();
+        let db = registry.get("P").unwrap().clone();
+        let weak = Arc::downgrade(&registry);
+        start_group(&cluster, &db, Some(mine), true).unwrap();
+        let raft = cluster.raft("P", Some(mine)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let applied = loop {
+            let m = raft.metrics().borrow().clone();
+            if let Some(applied) = m.last_applied.filter(|_| m.current_leader == Some(cluster.me)) {
+                break applied;
+            }
+            assert!(Instant::now() < deadline, "no leader: {m:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let message = move || Msg::Append {
+            db: "P".into(),
+            group: Some(mine),
+            req: AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(0, 9),
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            },
+        };
+        // (Taken at once while nothing is held.)
+        assert!(handle(&weak, &cluster, message()).is_ok());
+
+        // A purge during an install, and a write after it: held.
+        let log = cluster.logs.lock().get(&("P".to_string(), Some(mine))).unwrap().clone();
+        log.defer_a_purge(applied).unwrap();
+        let r = raft.clone();
+        cluster.handle.spawn(async move {
+            let cmd = crate::raft::Cmd {
+                timestamp_us: 1,
+                ops: Vec::new(),
+                shard: None,
+                batch: Vec::new(),
+                part: None,
+                user: None,
+            };
+            let _ = r.client_write(cmd).await;
+        });
+        wait_for(|| log.holds_acks());
+        // Messages for it are refused at once, however many come (handed
+        // to it, the first would wait as long as it does).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (w, c) = (weak.clone(), cluster.clone());
+        std::thread::spawn(move || {
+            let mut answers = Vec::new();
+            for _ in 0..50 {
+                let vote = Msg::Vote {
+                    db: "P".into(),
+                    group: Some(mine),
+                    req: VoteRequest { vote: openraft::Vote::new(9, 9), last_log_id: None },
+                };
+                for m in [message(), vote] {
+                    answers.push(handle(&w, &c, m).map(|_| ()).map_err(|e| e.to_string()));
+                }
+            }
+            let _ = tx.send(answers);
+        });
+        let answers =
+            rx.recv_timeout(Duration::from_secs(5)).expect("a message handed to a waiting group waits with it");
+        assert_eq!(answers.len(), 100);
+        for a in answers {
+            assert!(a.as_ref().is_err_and(|e| e.contains("until a snapshot's install is done")), "{a:?}");
+        }
+
+        // The node stops (its first steps): the entries held are refused,
+        // the group ends with a storage error, and that is not told.
+        cluster.stop.store(true, Ordering::Release);
+        {
+            let _starting = cluster.starting.lock();
+            cluster.stop_logs();
+        }
+        let name = group_name("P", Some(mine));
+        wait_for(|| serve::WATCHED.lock().iter().any(|(n, _)| *n == name));
+        assert!(
+            serve::WATCHED.lock().iter().all(|(n, told)| *n != name || !told),
+            "a group stopped at a stop was told"
+        );
+        // No group is started once it stops.
+        let dir_of = crate::raft::group_dir(&db, Some(1 - mine));
+        assert!(start_group(&cluster, &db, Some(1 - mine), false).is_err());
+        assert_eq!(started_at(&dir_of), 0, "a group started on a node that stops");
+        cluster.stop.store(false, Ordering::Release);
+        cluster.stop();
+        drop(registry);
+    }
+
+    fn wait_for(what: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < deadline, "not in time");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A peer that has not shown the secret gets no more than a hello's

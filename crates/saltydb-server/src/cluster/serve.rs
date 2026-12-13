@@ -102,6 +102,11 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     if cluster.raft(db.name(), group).is_some() {
         return Ok(());
     }
+    // (The node stops: its groups were taken, under this lock, and one
+    // started now would not be stopped.)
+    if cluster.stop.load(Ordering::Acquire) {
+        return Err(io_err("cluster stopped"));
+    }
     let raft_config = Arc::new(
         openraft::Config {
             // A follower looks for a new leader when it has not heard from
@@ -145,6 +150,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     let fresh = log.is_empty();
     let sized = (cfg.snapshot_every_entries == 0).then(|| (log.clone(), cfg.snapshot_after_log_bytes()));
     let sm = StateMachine { db: Arc::downgrade(db), group, log: log.clone() };
+    let log_of_group = log.clone();
     let net = NetFactory { cluster: Arc::downgrade(cluster), db: db.name().to_string(), group };
     let id = cluster.me;
     let raft = cluster
@@ -162,6 +168,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     // more until the server restarts: said, not left silent (robustness D1).
     let watched = raft.clone();
     let name = group_name(db.name(), group);
+    let stopping = Arc::downgrade(cluster);
     cluster.handle.spawn(async move {
         let mut metrics = watched.metrics();
         loop {
@@ -172,13 +179,23 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             match state {
                 Ok(()) => {}
                 Err(openraft::error::Fatal::Stopped) => return,
+                // (The node stops: entries held for a snapshot's install
+                // are refused, and the group ends with a storage error.)
+                Err(_) if stopping.upgrade().is_none_or(|c| c.stop.load(Ordering::Acquire)) => {
+                    #[cfg(test)]
+                    WATCHED.lock().push((name, false));
+                    return;
+                }
                 Err(e) => {
+                    #[cfg(test)]
+                    WATCHED.lock().push((name.clone(), true));
                     tracing::error!(group = %name, error = %e, "a consensus group stopped on this node: it serves and votes no more until the server restarts");
                     return;
                 }
             }
         }
     });
+    cluster.logs.lock().insert((db.name().to_string(), group), log_of_group);
     cluster.groups.write().insert((db.name().to_string(), group), raft);
     Ok(())
 }
@@ -186,6 +203,11 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
 /// The directories groups were started on (tests: how many times each).
 #[cfg(test)]
 pub(super) static STARTED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// The groups that stopped with an error, and whether that was told
+/// (tests).
+#[cfg(test)]
+pub(super) static WATCHED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(super) fn started_at(dir: &std::path::Path) -> usize {
@@ -327,6 +349,7 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
     Ok(match msg {
         Msg::Append { db, group, req } => {
             let raft = raft_for(registry, cluster, &db, group)?;
+            cluster.refuse_while_held(&db, group)?;
             // Word from the leader only once the consensus has taken the
             // request as its leader's (a heartbeat of an old term, refused
             // with a higher vote, is not): taken as sent when it came, and
@@ -346,6 +369,7 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
         }
         Msg::Vote { db, group, req } => {
             let raft = raft_for(registry, cluster, &db, group)?;
+            cluster.refuse_while_held(&db, group)?;
             match cluster.run(async move { raft.vote(req).await })? {
                 Ok(r) => Msg::VoteOk(r),
                 Err(e) => return Err(io_err(e)),
@@ -353,6 +377,7 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
         }
         Msg::Snapshot { db, group, req } => {
             let raft = raft_for(registry, cluster, &db, group)?;
+            cluster.refuse_while_held(&db, group)?;
             match cluster.run(async move { raft.install_snapshot(req).await })? {
                 Ok(r) => Msg::SnapshotOk(r),
                 Err(e) => return Err(io_err(e)),

@@ -150,8 +150,15 @@ for such a snapshot: the snapshot holds the copy.)
 
 An install can be stopped at any point. The consensus log is purged up to the snapshot only
 once the install is done (the purge is taken in memory meanwhile), so a node stopped half way
-starts at the position its database holds and is sent the snapshot again. The parts it took as
-run files before the checkpoint naming them are listed first (`runs.unnamed`, see
+starts at the position its database holds and is sent the snapshot again. Entries appended after
+the snapshot meanwhile (a leader elected during the install sends them) are acknowledged only once
+the install is done: those a node stopped half way cuts at its start were never counted toward a
+commit. Until then the node's member of that group takes nothing more (the consensus library
+waits for each append to be acknowledged) and refuses the group's consensus messages at once;
+its leader tries again after a pause. A shard group with no other member to make up a quorum
+with its leader takes no writes until the install is done (seconds to minutes for a large
+shard). A node stopped meanwhile refuses the entries held and stops at once. The parts it took
+as run files before the checkpoint naming them are listed first (`runs.unnamed`, see
 [Recovery](#recovery)).
 
 **Clocks.** The times in the audit log, the event log and the transaction log are each server's system
