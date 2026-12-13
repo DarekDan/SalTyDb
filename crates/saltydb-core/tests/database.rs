@@ -2420,46 +2420,6 @@ fn a_private_view_is_changed_in_parts() {
     check(&db);
 }
 
-/// A log written before views were created only (where a view, public or
-/// private, made under a name taken replaced the one there: a private view
-/// `PATCH` was sent so) is read back as it was written: the database opens,
-/// with the views it replaced with. (Refused on replay, the database did
-/// not open.)
-#[test]
-fn a_log_whose_views_replaced_views_of_their_name_is_read_back() {
-    use saltydb_core::view::{View, ViewKind};
-    let dir = tempfile::tempdir().unwrap();
-    let mdx = |q: &str| View { name: "V".into(), kind: ViewKind::Mdx { mdx: q.into() } };
-    let (old, new) =
-        ("SELECT {[Month].[Month].[Jan]} ON 0 FROM [Sales]", "SELECT {[Month].[Month].[Feb]} ON 0 FROM [Sales]");
-    let last = {
-        let db = Database::open(cfg(dir.path())).unwrap();
-        build_sales(&db);
-        db.execute(vec![
-            Op::CreateView { cube: "Sales".into(), view: mdx(old) },
-            Op::CreatePrivateView { user: "u1".into(), cube: "Sales".into(), view: mdx(old) },
-        ])
-        .unwrap();
-        db.last_lsn()
-    };
-    // The records as an earlier release logged them.
-    let wal = saltydb_core::wal::Wal::open(dir.path(), last + 1, SyncMode::Never, 64 << 20).unwrap();
-    wal.append(&[Op::CreateView { cube: "Sales".into(), view: mdx(new) }]).unwrap();
-    wal.append(&[Op::CreatePrivateView { user: "u1".into(), cube: "Sales".into(), view: mdx(new) }]).unwrap();
-    drop(wal);
-    let db = Database::open(cfg(dir.path())).unwrap();
-    let m = db.model();
-    let c = m.cube("Sales").unwrap();
-    let query = |v: &View| match &v.kind {
-        ViewKind::Mdx { mdx } => mdx.clone(),
-        _ => panic!("an MDX view"),
-    };
-    assert_eq!(query(&m.view(c, "V").unwrap()), new);
-    assert_eq!(query(&m.private_view("u1", c, "V").unwrap()), new);
-    // Made now, a view of a taken name is still refused.
-    assert!(db.execute(vec![Op::CreateView { cube: "Sales".into(), view: mdx(old) }]).is_err());
-}
-
 /// Elements put into a static subset at a place (as a process's
 /// `SubsetElementInsert` does) and one listing taken out at a place (its
 /// `SubsetElementDelete`) land on the list as it is then: a place past the

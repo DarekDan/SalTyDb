@@ -39,7 +39,7 @@ use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDTXLOG\0";
 /// The one version read: a log of another is refused.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER_LEN: u64 = 12;
 const MAX_RECORD: u32 = 1 << 30;
 
@@ -1181,7 +1181,8 @@ impl SegmentReader {
         }
         let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
         if version != VERSION {
-            return Err(Error::Log(format!("{}: unsupported log version {version}", path.display())));
+            let why = crate::checkpoint::another_version("log", version, VERSION);
+            return Err(Error::Log(format!("{}: {why}", path.display())));
         }
         Ok(Some(SegmentReader { path, is_last, live: false, file_len, reader, offset: HEADER_LEN, buf: Vec::new() }))
     }

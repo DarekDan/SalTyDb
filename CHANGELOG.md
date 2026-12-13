@@ -8,6 +8,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Changed
 
+- Storage: log format 3 and checkpoint format 11 (two-phase decisions name the shards that await them, new operations): a data folder of 0.9.0-beta.23 or earlier does not open; make it again with this version. A log or checkpoint of another version is refused with an error that says so (a checkpoint's said the file could not be read and to restore a backup).
 - Views: `Op::CreateView` and `Op::CreatePrivateView` create only: a name the views have is refused when the change lands (`ViewCreate`, `ViewCreateByMDX` and `POST .../Views` refused it only on the copy where they were asked, and the change replaced a view of the name made meanwhile, through another node or by another run). A temporary `ViewCreate` and `PublishView` with overwrite delete the view they take the place of first.
 
 ### Fixed

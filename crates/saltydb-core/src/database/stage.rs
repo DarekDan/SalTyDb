@@ -837,8 +837,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         Op::CreatePrivateView { user, cube, view } => {
             let c = model.cube(cube)?.clone();
             validate_name("View", &view.name)?;
-            // (Read back from the log, it replaces: see `CreateView`.)
-            if !model.replaying && model.private_view(user, &c, &view.name).is_ok() {
+            if model.private_view(user, &c, &view.name).is_ok() {
                 return Err(Error::exists("View", view.name.clone()));
             }
             if let crate::view::ViewKind::Native(n) = &view.kind {
@@ -1081,10 +1080,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
         Op::CreateView { cube, view } => {
             let c = model.cube(cube)?.clone();
             validate_name("View", &view.name)?;
-            // (A record read back from the log was staged when it was
-            // written: one an earlier release wrote replaced the view of
-            // its name, and is read back so.)
-            if !model.replaying && model.view(&c, &view.name).is_ok() {
+            if model.view(&c, &view.name).is_ok() {
                 return Err(Error::exists("View", view.name.clone()));
             }
             if let crate::view::ViewKind::Native(n) = &view.kind {

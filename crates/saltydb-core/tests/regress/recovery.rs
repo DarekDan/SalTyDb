@@ -511,8 +511,9 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A log of another version is refused when the database opens, not read
-/// (formats are not kept across versions in the beta).
+/// A log of another version (that of 0.9.0-beta.23, format 2) is refused
+/// when the database opens, not read, with an error that says so (formats
+/// are not kept across versions in the beta).
 #[test]
 fn a_log_of_another_version_is_refused() {
     let db = small();
@@ -528,8 +529,8 @@ fn a_log_of_another_version_is_refused() {
                 changed += as_other(&path);
             } else if path.extension().is_some_and(|x| x == "sdtl") {
                 let mut bytes = std::fs::read(&path).unwrap();
-                assert_eq!(bytes[8..12], 2u32.to_le_bytes());
-                bytes[8] = 1;
+                assert_eq!(bytes[8..12], 3u32.to_le_bytes());
+                bytes[8] = 2;
                 std::fs::write(&path, bytes).unwrap();
                 changed += 1;
             }
@@ -541,7 +542,40 @@ fn a_log_of_another_version_is_refused() {
         Ok(_) => panic!("a log of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported log version 1"), "{refused}");
+    assert!(refused.contains("unsupported log version 2"), "{refused}");
+    assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
+}
+
+/// A checkpoint of another version (that of 0.9.0-beta.23, format 10) is
+/// refused when the database opens, not read, with an error that says so
+/// rather than one of a damaged file.
+#[test]
+fn a_checkpoint_of_another_version_is_refused() {
+    let db = small();
+    put(&db, "C", &["a", "v"], 2.0);
+    db.checkpoint().unwrap();
+    db.shutdown().unwrap();
+    let Db { dir, db } = db;
+    drop(db);
+    let mut changed = 0;
+    for e in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        let path = e.path();
+        if path.extension().is_some_and(|x| x == "sdcp") {
+            let mut bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes[8..12], 11u32.to_le_bytes());
+            bytes[8] = 10;
+            std::fs::write(&path, bytes).unwrap();
+            changed += 1;
+        }
+    }
+    assert!(changed > 0, "a checkpoint to change");
+    let refused = match Database::open(config(dir.path())) {
+        Ok(_) => panic!("a checkpoint of another version was read"),
+        Err(e) => e.to_string(),
+    };
+    assert!(refused.contains("unsupported image version 10"), "{refused}");
+    assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
+    assert!(!refused.contains("from a backup"), "{refused}");
 }
 
 /// Cuts the last record off the newest segment of a log that has one.

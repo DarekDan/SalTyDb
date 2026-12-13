@@ -628,6 +628,10 @@ impl Database {
                     shard_start = positions;
                     tracing::info!(lsn, path = %path.display(), "loaded checkpoint");
                 }
+                // (Of another version: refused, as a log of one is.)
+                Err(e) if checkpoint::of_another_version(path) => {
+                    return Err(Error::Log(format!("the checkpoint {}: {e}", path.display())))
+                }
                 Err(e) => {
                     return Err(Error::Log(format!(
                         "the checkpoint {} cannot be read ({e}): the database is not opened, so that nothing overwrites it. Restore the data folder from a backup; or, to start from an older checkpoint or from the logs alone (losing what only this one holds), move the file aside",

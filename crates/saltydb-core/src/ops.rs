@@ -1049,7 +1049,6 @@ pub enum Op {
     DecideTx {
         txid: String,
         commit: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shards: Vec<u32>,
     },
     /// Shards that hold these two-phase transactions prepared no more

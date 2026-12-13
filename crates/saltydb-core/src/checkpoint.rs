@@ -59,7 +59,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
 /// The one version read: a data directory of another is refused (and its
 /// key filters, which are read through it).
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 const HEADER: u8 = 1;
 const CELLS: u8 = 2;
 const END: u8 = 3;
@@ -942,7 +942,7 @@ pub(crate) fn read_image<R: Read>(
     }
     let version = u32::from_le_bytes(magic[8..12].try_into().unwrap());
     if version != VERSION {
-        return Err(Error::Stored(format!("unsupported image version {version}")));
+        return Err(Error::Stored(another_version("image", version, VERSION)));
     }
     let mut on_header = Some(on_header);
     let mut catalog: Option<Assembling> = None;
@@ -1467,9 +1467,7 @@ struct Head {
     shard_lsns: Vec<(u32, u64)>,
     cluster: Option<crate::config::ClusterMembership>,
     decisions: Vec<(String, bool)>,
-    #[serde(default)]
     awaiting: Vec<(String, Vec<u32>)>,
-    #[serde(default)]
     decisions_dropped: u64,
     locks: Vec<(crate::ops::LockTarget, String)>,
     reservations: Vec<crate::reservation::Reservation>,
@@ -1670,6 +1668,23 @@ impl Assembling {
     }
 }
 
+/// Why a file of format `version` (of a log or an `image`) is refused
+/// where this one reads `reads`: formats are not kept across versions in
+/// the beta.
+pub(crate) fn another_version(what: &str, version: u32, reads: u32) -> String {
+    format!(
+        "unsupported {what} version {version}: written by another version of SalTyDB (this one reads {what} version {reads}). Formats are not kept across versions in the beta: make the data folder again with this version (port the model in again)"
+    )
+}
+
+/// Whether the image at `path` is of another format than this version reads.
+pub(crate) fn of_another_version(path: &Path) -> bool {
+    let mut head = [0u8; 12];
+    std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok()
+        && &head[..8] == MAGIC
+        && u32::from_le_bytes(head[8..12].try_into().unwrap()) != VERSION
+}
+
 pub(crate) fn checkpoint_path(dir: &Path, lsn: u64) -> PathBuf {
     dir.join(format!("checkpoint-{lsn:020}.sdcp"))
 }
@@ -1822,39 +1837,5 @@ mod numbers_tests {
         let wide: Vec<ElementId> = (0..500).flat_map(|i| [i, 1 << 29, i * 3, 7, 1_000_000_000]).collect();
         round_trip(5, wide, (0..500).map(|i| i as f64 * 0.001).collect());
         round_trip(2, Vec::new(), Vec::new());
-    }
-}
-
-#[cfg(test)]
-mod head_tests {
-    use super::*;
-
-    /// A header written before decisions awaited by shards were kept (no
-    /// `awaiting`, no `decisions_dropped`) is read, with neither: an
-    /// existing data folder opens.
-    #[test]
-    fn a_header_without_the_decisions_awaited_is_read() {
-        let empty = || ciborium::Value::Array(Vec::new());
-        let field = |k: &str, v: ciborium::Value| (ciborium::Value::Text(k.into()), v);
-        let head = ciborium::Value::Map(vec![
-            field("lsn", ciborium::Value::Integer(7.into())),
-            field("shard_lsns", empty()),
-            field("cluster", ciborium::Value::Null),
-            field(
-                "decisions",
-                ciborium::Value::Array(vec![ciborium::Value::Array(vec![
-                    ciborium::Value::Text("T-1-0".into()),
-                    ciborium::Value::Bool(true),
-                ])]),
-            ),
-            field("locks", empty()),
-            field("reservations", empty()),
-            field("cubes", empty()),
-            field("attribute_cubes", empty()),
-        ]);
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&head, &mut bytes).unwrap();
-        let head: Head = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!((head.lsn, head.decisions.len(), head.awaiting.len(), head.decisions_dropped), (7, 1, 0, 0));
     }
 }
