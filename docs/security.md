@@ -43,7 +43,10 @@ user it was made for (see [Application tokens](#application-tokens)).
 * A session is its user's as the user is now: the groups are read again when users or
   memberships change (an administrator taken out of `ADMIN` is none in a session opened
   before), and the session of a user who is disabled or deleted is closed. A change of a user's
-  password closes the user's other sessions; the session that changed it goes on.
+  password closes the user's other sessions; the session that changed it goes on. A request
+  already admitted keeps the rights it was admitted with to its end: the requests of a `$batch`
+  and a request answered later (`respond-async`) are one request, and what changed reaches the
+  session's next request.
 * A token sent with every request (an application token, an OAuth token) has one session: its
   requests share it instead of opening one each, so a client that never keeps the cookie does
   not fill the session list. The session is per token and per user acted as.

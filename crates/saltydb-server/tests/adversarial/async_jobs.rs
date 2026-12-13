@@ -674,7 +674,7 @@ fn a_deleted_users_result_is_not_the_next_user_of_that_name() {
 /// session follows what its user may do now), so the dimension its second
 /// request makes is not made.
 #[test]
-#[ignore = "not a defect: a batch is one request, authorized when admitted (sessions follow their user from the next request on, as documented)"]
+#[ignore = "not a defect: a batch is one request, authorized when admitted (docs/security.md: an admitted request keeps its rights to its end; the session follows its user from the next request)"]
 fn a_user_demoted_while_their_batch_runs_keeps_no_rights() {
     let (s, gate, admin) = secured_with_gate(|_| {});
     let admin = [("Authorization", admin.as_str())];

@@ -625,7 +625,7 @@ The `Location` is relative to the address the request was sent to, by its slashe
 repeatedly and are kept for `Server.AsyncResultRetentionSeconds` from when their request ended;
 read after that they answer `404`. At most `Server.MaxAsyncJobs` requests may be pending or
 retained at a time per database. A result is its sender's: a user made later under the name of
-a deleted one does not read it (the deleted user's results are let go). Results of 1 KB or more
+a deleted one does not read it (the deleted user's results are never served; they are kept until their retention ends or the memory bound lets them go). Results of 1 KB or more
 go compressed to clients that accept it, as other answers do (`CompressResponses`).
 
 ## MDX and cellsets
