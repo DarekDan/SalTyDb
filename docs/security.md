@@ -237,8 +237,10 @@ address cost nothing; each one after that holds that address off for that name, 
 then 2, 4 and so on up to 5 minutes, and a login in that time is answered `401` without the
 password being looked at (the right one too). A right password, or 15 minutes without a wrong
 one, starts the count again. Names that are no user's are counted the same, so the answer does
-not tell which names exist. The address is the connection's: behind a reverse proxy every user
-comes from the proxy's address and the count is per name alone. Password checks are also
+not tell which names exist. The address is the connection's, or, behind a reverse proxy named
+in `Server.TrustedProxies`, the client's address the proxy gives in `X-Forwarded-For` (without
+it every user comes from the proxy's address, and one user's guesses hold off everyone's
+logins for that name). The header is read only from the proxies named there. Password checks are also
 limited to as many at once as the machine has cores.
 
 What a sender of logins can use up is bounded too. Requests with credentials wait for their
@@ -247,7 +249,11 @@ cores); past 4,096 waiting, a request is answered `503` with `Retry-After`, and 
 sessions already open are not held up by the line. A refused sign-in is written to the audit
 log with the name that was sent, up to ten a minute for one address; the rest of that minute
 are counted, and the count is written (`490 more sign-ins refused from 10.0.0.1, not written
-one by one`). The table of slowed-down names holds 100,000: full, it lets go of those that
+one by one`). A request refused for its user's rights (a change of the model by a user who
+may not make it, answered `400` as the reference server answers, or a `403`) is written there
+too, with the method and the path (`Refused: POST Groups`), ten a minute for one user and the
+rest counted. The event log's access line of each request (`saltydb::http`) names its user
+(empty before credentials were taken) and the client's address. The table of slowed-down names holds 100,000: full, it lets go of those that
 guessed longest ago, and a hold in force stays.
 
 REST resources are described in [rest-api.md](rest-api.md#users-groups-and-sessions).

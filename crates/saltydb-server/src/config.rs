@@ -366,6 +366,14 @@ pub struct ServerConfig {
     /// page a request comes from (`Origin`); one from another site is
     /// refused (see docs/security.md).
     pub allowed_origins: Vec<String>,
+    /// The reverse proxies in front of the server: addresses, or networks
+    /// as `address/bits`. A request that comes from one of them is taken
+    /// as from the last address its `X-Forwarded-For` names that is not
+    /// one of them: wrong passwords are held off, and sign-ins written to
+    /// the audit log and the access log, by the client's address, not the
+    /// proxy's. Empty: the header is never read (any client could name
+    /// any address in it).
+    pub trusted_proxies: Vec<String>,
     /// How long cellsets created by `ExecuteMDX` are kept.
     pub cellset_retention_seconds: u64,
     /// Maximum number of stored cellsets per database (oldest are evicted).
@@ -452,6 +460,7 @@ impl Default for ServerConfig {
             rule_set_cache_mb: None,
             statement_set_cache_mb: None,
             allowed_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
             cellset_retention_seconds: 1200,
             max_cellsets: 10_000,
             cellset_memory_mb: 1024,
@@ -746,6 +755,13 @@ impl Config {
         if let Some(def) = &self.server.default_database {
             if !names.contains(&NameKey::new(def)) {
                 return Err(Error::Config(format!("Server.DefaultDatabase {def:?} is not configured")));
+            }
+        }
+        for p in &self.server.trusted_proxies {
+            if crate::server::Network::parse(p).is_none() {
+                return Err(Error::Config(format!(
+                    "Server.TrustedProxies: {p:?} is neither an address nor a network (address/bits)"
+                )));
             }
         }
         // Without security every request is an administrator's, and an

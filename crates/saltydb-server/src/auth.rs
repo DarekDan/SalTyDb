@@ -769,7 +769,13 @@ pub fn authenticate(
         Some(caller) => match impersonate(db, &caller, headers) {
             Ok(Some(user)) => Some(user),
             Ok(None) => Some(caller),
-            Err(reply) => return Outcome::Denied(reply),
+            Err(reply) => {
+                if reply.status == 403 {
+                    let target = headers.get(crate::compat::IMPERSONATE_HEADER).and_then(|v| v.to_str().ok());
+                    audit_refusal(db, &caller.user, "act as", target.unwrap_or_default().trim());
+                }
+                return Outcome::Denied(reply);
+            }
         },
         None => None,
     };
@@ -934,6 +940,26 @@ impl Refusals {
             r.more += 1;
         }
         (written, before)
+    }
+}
+
+/// Requests refused for their user's rights, by database and user: written
+/// to the audit log as sign-ins refused are, ten a minute by one user one
+/// by one and the rest counted (a client that asks again and again for
+/// what it may not have would otherwise grow the log a line a request).
+static DENIALS: std::sync::LazyLock<Mutex<Refusals>> = std::sync::LazyLock::new(Default::default);
+
+/// Writes a refused request (`403`) to the audit log: who, what was asked
+/// (the method and the path, or what was asked for otherwise) and of what.
+pub fn audit_refusal(db: &Database, user: &str, method: &str, path: &str) {
+    let place = db.config().storage.data_directory.to_string_lossy().into_owned();
+    let (written, before) = DENIALS.lock().refused(&place, &user.to_lowercase(), Instant::now());
+    for (who, more) in before {
+        db.audit_event(&who, "Request", "", format!("{more} more requests of {who} refused, not written one by one"));
+    }
+    if written {
+        let path = path.trim_start_matches('/');
+        db.audit_event(user, "Request", path, format!("Refused: {method} {path}"));
     }
 }
 

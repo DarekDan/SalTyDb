@@ -26,6 +26,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Security: `OAuth.UsernameClaim` is `sub` by default (it was `preferred_username`): the subject is the one claim a provider never lets change, where a readable name some providers let their users change would sign one user in as another. Name `preferred_username` or `email` only where the provider does not let it change.
 - Security: `PasswordMinimumLength` is 12 by default (it was 0, any length): passwords set over REST and by processes shorter than that are refused.
 
+### Added
+
+- Security: `Server.TrustedProxies` names the reverse proxies in front of the server (addresses or `address/bits` networks); a request from one of them is taken as from the client its `X-Forwarded-For` names. Wrong passwords then hold off that client, not every user behind the proxy, and the audit log and the access line name the client's address. The header is never read from anyone else.
+- Security: requests refused for their user's rights (a change of the model by a user who may not make it, answered `400` as the reference server answers, or a `403`, an administrator acting as a user it may not act as among them) are written to the audit log with the method and the path (`Refused: POST Groups`), ten a minute for one user and the rest counted. The access line of each request in the event log names its user and the client's address.
+
 ## 0.9.0-beta.23
 
 ### Added

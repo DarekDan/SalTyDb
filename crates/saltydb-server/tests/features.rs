@@ -1290,6 +1290,49 @@ fn logs_documents_and_startup_chores() {
     assert_eq!(v["Cells"][0]["Value"], json!(42), "{v}");
 }
 
+/// Behind a trusted reverse proxy wrong passwords hold off the client that
+/// sent them (the address `X-Forwarded-For` names), not every client of
+/// the proxy; from a sender that is no trusted proxy the header is not
+/// read.
+#[test]
+fn wrong_passwords_hold_off_the_client_behind_a_trusted_proxy() {
+    use base64::Engine;
+    let auth = |pw: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{pw}")));
+    let serve = |dir: &std::path::Path, trusted: Vec<String>| {
+        let mut db = DatabaseConfig::in_dir("db", dir.to_path_buf());
+        db.storage.sync_mode = SyncMode::Never;
+        db.security.mode = saltydb_core::SecurityMode::Basic;
+        db.security.admin_password = ADMIN_PASSWORD.into();
+        let mut config = Config { databases: vec![db], ..Default::default() };
+        config.server.trusted_proxies = trusted;
+        saltydb_server::testkit::serve(&config).api()
+    };
+    let who = |base: &str, pw: &str, client: &str| {
+        send(
+            base,
+            "GET",
+            "ActiveUser",
+            &[("Authorization", auth(pw).as_str()), ("X-Forwarded-For", client)],
+            Value::Null,
+        )
+        .status
+    };
+    for (trusted, other_client_let_in) in
+        [(vec!["10.0.0.0/8".to_string(), "127.0.0.1".to_string()], true), (vec![], false)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve(dir.path(), trusted);
+        assert_eq!(who(&base, ADMIN_PASSWORD, "203.0.113.5"), 200);
+        for _ in 0..6 {
+            assert_eq!(who(&base, "wrong", "198.51.100.7, 10.1.2.3"), 401);
+        }
+        // (The guesser is held off: even the right password is refused.)
+        assert_eq!(who(&base, ADMIN_PASSWORD, "198.51.100.7"), 401);
+        let other = who(&base, ADMIN_PASSWORD, "203.0.113.5");
+        assert_eq!(other == 200, other_client_let_in, "{other}");
+    }
+}
+
 /// Without `PasswordMinimumLength` configured a password has 12 characters
 /// at least (a one-letter password was taken).
 #[test]
@@ -3609,6 +3652,48 @@ fn sign_ins_are_in_the_audit_log() {
     assert!(has("Admin", "Sign-in refused (a password) from 127.0.0.1"), "{lines:#?}");
     assert!(has("nobody", "Sign-in refused"), "{lines:#?}");
     assert!(has("Admin", "Signed out"), "{lines:#?}");
+}
+
+/// A request refused for its user's rights is in the audit log, with what
+/// was asked: one answered `400` as the reference server answers (a change
+/// of the model by a user who may not), and one answered `403` (an
+/// administrator's act as a user it may not act as).
+#[test]
+fn refused_requests_are_in_the_audit_log() {
+    use base64::Engine;
+    let auth = |user: &str, pw: &str| {
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
+    };
+    let admin = auth("Admin", ADMIN_PASSWORD);
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let call = |who: &[(&str, &str)], method: &str, path: &str, body: Value| send(&base, method, path, who, body);
+    let as_admin = [("Authorization", admin.as_str())];
+    let a = call(&as_admin, "POST", "Users", json!({ "Name": "wren", "Password": "a-long-password" }));
+    assert_eq!(a.status, 201, "{}", a.text);
+    let wren = auth("wren", "a-long-password");
+    let a = call(&[("Authorization", wren.as_str())], "POST", "Groups", json!({ "Name": "kites" }));
+    assert_eq!(a.status, 400, "{}", a.text);
+    let a = call(
+        &[("Authorization", admin.as_str()), (saltydb_server::compat::IMPERSONATE_HEADER, "Admin")],
+        "GET",
+        "Cubes",
+        Value::Null,
+    );
+    assert_eq!(a.status, 403, "{}", a.text);
+    let a = call(&as_admin, "GET", "AuditLogEntries?$filter=ObjectType%20eq%20'Request'", Value::Null);
+    let lines: Vec<String> = a.json()["value"]
+        .as_array()
+        .map(|v| {
+            v.iter()
+                .map(|e| {
+                    format!("{} | {}", e["UserName"].as_str().unwrap_or(""), e["Description"].as_str().unwrap_or(""))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(lines.iter().any(|l| l == "wren | Refused: POST Groups"), "{lines:#?} {}", a.text);
+    assert!(lines.iter().any(|l| l == "Admin | Refused: act as Admin"), "{lines:#?}");
 }
 
 /// The caches of all cubes together stay within `Server.CacheMemoryMb`:
