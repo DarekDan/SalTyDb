@@ -41,18 +41,19 @@ pub fn root_action(
 fn mdx_error(e: Error) -> Reply {
     match &e {
         Error::NotFound { kind: "Element", name } => {
-            Reply::error(400, "501", format!("Member '{name}' does not exist."))
+            Reply::error(400, "501", format!("Member '{name}' does not exist.")).retried_if_behind()
         }
         Error::NotFound { kind: "Database", .. } => Reply::from(e),
         Error::NotFound { kind: "Subset", name } => Reply::error(
             400,
             "248",
             format!("Could not execute MDX expression. Error Code:rte114. Error:{name}: Cannot resolve subset"),
-        ),
+        )
+        .retried_if_behind(),
         // Evaluation failures the reference server reports as "Could not execute MDX expression".
         Error::Invalid(m) if m.starts_with("MDX runtime error") => Reply::error(400, "248", m.clone()),
         Error::Invalid(m) => Reply::error(400, "501", m.clone()),
-        Error::NotFound { .. } => Reply::error(400, "501", e.to_string()),
+        Error::NotFound { .. } => Reply::error(400, "501", e.to_string()).retried_if_behind(),
         _ => Reply::from(e),
     }
 }

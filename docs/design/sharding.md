@@ -148,8 +148,13 @@ cubes that exceed one machine.
   (rare: batch atomicity groups) uses two-phase commit coordinated through the catalog leader.
 * **Model changes** go through the catalog log; every node applies them. A node learns of one made
   through another at the next entry or heartbeat (100 ms): a request that names what it does not
-  know (`404`, or a query that fails) is answered again once its catalog has come as far as the
-  leader's, where that has brought a change.
+  know, or names as new what it still holds, is answered again once its catalog has come as far
+  as the leader's, where that has brought a change. The answers retried so are a `404`, a query
+  that fails, a `400` naming an element, member, subset or sandbox it could not find (an edge to
+  an element made a moment before through another node, a subset or view naming one), and a `400`
+  or `409` saying a name already exists (a view, process, chore, dimension, subset or other object
+  made again right after it was deleted through another node). The status sent is the one the
+  final answer carries; nothing on the wire tells a retried answer apart.
 * **MDX** runs where the data is: `ExecuteMDX` is pushed down to the node owning the queried
   cube (its shard executor materializes the cellset next to the cells); the cellset id encodes
   its owner so `Cellsets('id')` routes there. Cross-shard cell reads (rules `DB()`,

@@ -71,7 +71,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let v = parse_body(body)?;
             let chore = parse(&model, &v, None)?;
             if model.chore(&chore.name).is_ok() {
-                return Err(bad_request(format!("Chore '{}' already exists.", chore.name)));
+                return Err(bad_request(format!("Chore '{}' already exists.", chore.name)).retried_if_behind());
             }
             db.execute(vec![Op::SetChore { chore: chore.clone() }])?;
             let mut out = render(&model, &chore, &QueryOptions::default())?;

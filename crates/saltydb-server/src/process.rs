@@ -181,7 +181,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let p = parse(&v, None)?;
             crate::rest::refuse_signs(&p.name)?;
             if model.process(&p.name).is_ok() {
-                return Err(bad_request(format!("Process '{}' already exists.", p.name)));
+                return Err(bad_request(format!("Process '{}' already exists.", p.name)).retried_if_behind());
             }
             db.execute(vec![Op::SetProcess { process: p.clone() }])?;
             let mut out = render(&p);

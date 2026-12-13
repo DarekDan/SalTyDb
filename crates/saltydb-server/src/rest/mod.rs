@@ -52,11 +52,17 @@ pub struct Reply {
     pub body: Body,
     /// Extra response headers (`ETag`, `Location`).
     pub headers: Vec<(&'static str, String)>,
+    /// The request was refused for what this node's model holds or lacks
+    /// (a name it does not know, one it holds as taken), answered with a
+    /// status other than 404: on a node of a cluster it may be the moment
+    /// behind its catalog's leader, and is answered again once caught up
+    /// (see `dispatch`). Not sent.
+    pub(crate) retry_if_behind: bool,
 }
 
 impl Reply {
     pub fn new(status: u16, body: Body) -> Reply {
-        Reply { status, body, headers: Vec::new() }
+        Reply { status, body, headers: Vec::new(), retry_if_behind: false }
     }
 
     pub fn json(status: u16, v: Value) -> Reply {
@@ -70,6 +76,13 @@ impl Reply {
     /// Error body: `{"error":{"code":"278","message":"..."}}`.
     pub fn error(status: u16, code: &str, message: impl Into<String>) -> Reply {
         Reply::json(status, json!({ "error": { "code": code, "message": message.into() } }))
+    }
+
+    /// The same reply, answered again where the node's catalog was behind
+    /// (see `retry_if_behind`).
+    pub(crate) fn retried_if_behind(mut self) -> Reply {
+        self.retry_if_behind = true;
+        self
     }
 
     pub(crate) fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Reply {
@@ -628,8 +641,12 @@ impl From<Error> for Reply {
                 Reply::error(404, "278", "No such edge: an edge is named by its parent and its component.")
             }
             Error::NotFound { .. } => Reply::error(404, "278", e.to_string()),
-            Error::AlreadyExists { kind: "Dimension", .. } => Reply::error(400, "52", e.to_string()),
-            Error::AlreadyExists { .. } => Reply::error(400, "278", e.to_string()),
+            // (A name taken in this node's model may have been freed through
+            // another node a moment before.)
+            Error::AlreadyExists { kind: "Dimension", .. } => {
+                Reply::error(400, "52", e.to_string()).retried_if_behind()
+            }
+            Error::AlreadyExists { .. } => Reply::error(400, "278", e.to_string()).retried_if_behind(),
             Error::InvalidName { .. } => Reply::error(400, "54", e.to_string()),
             Error::Cycle { .. } => Reply::error(400, "29", e.to_string()),
             Error::DuplicateEdge { .. } => Reply::error(400, "24", e.to_string()),
@@ -1179,8 +1196,10 @@ fn collection_context_path(parent: &Option<Node>, name: &str) -> String {
 }
 
 /// Answers a request. One that names what a node of a cluster does not know
-/// is answered again where its catalog was behind: a cube made through
-/// another node a moment before was not found here until the change came.
+/// (or names as new what it still holds) is answered again where its
+/// catalog was behind: a cube made through another node a moment before was
+/// not found here until the change came, an edge to an element made so was
+/// refused, and so was a view of a name freed so as taken.
 pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     // (A node alone has nothing to be behind; a transaction goes on with
     // the model it began with. A request not found has changed nothing.)
@@ -1201,10 +1220,12 @@ pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     }
 }
 
-/// Whether a request named something that is not there (a query says so of
-/// its cube and members as of any other mistake in it).
+/// Whether a request named something that is not there, or was refused for
+/// what the model holds (a query says so of its cube and members as of any
+/// other mistake in it).
 fn not_found(reply: &Reply, req: &Request) -> bool {
     reply.status == 404
+        || reply.retry_if_behind
         || reply.status == 400 && req.path.trim_matches('/').to_ascii_lowercase().starts_with("executemdx")
 }
 
@@ -1257,7 +1278,7 @@ fn sandbox_of(db: &dyn Backend, req: &Request) -> Result<Option<(String, String)
     match db.model().sandbox(&principal().user, &name) {
         Some(s) => Ok(Some((s.owner.clone(), s.name.clone()))),
         // (A bad request, as the reference server answers it, not a missing resource.)
-        None => Err(Reply::error(400, "248", format!("Sandbox \"{name}\" not found."))),
+        None => Err(Reply::error(400, "248", format!("Sandbox \"{name}\" not found.")).retried_if_behind()),
     }
 }
 

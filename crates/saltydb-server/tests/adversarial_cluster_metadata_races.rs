@@ -778,7 +778,7 @@ fn traffic<R>(
                     }
                     j += 1;
                     let k = cubes[(j as usize) % cubes.len()];
-                    let r = if stopping || j % 2 == 0 { format!("R{i}") } else { format!("R{}", i + 3) };
+                    let r = if stopping || j.is_multiple_of(2) { format!("R{i}") } else { format!("R{}", i + 3) };
                     let v = (i as u64 * 1_000_000 + j) as f64;
                     let (s, b) = node.write(k, &r, "Sales", v);
                     t.judge(lenient, &format!("a write of {k} {r} through node {i}"), s, &b);
@@ -2258,7 +2258,7 @@ fn a_cube_moved_while_elements_are_added_and_written() {
                 for _ in 0..3 {
                     let s = move_next(n[0], "K0");
                     assert!(s == 204 || s == 409 || s == 503, "a move: {s}");
-                    moves_done(&n);
+                    moves_done(n);
                 }
             });
             sc.spawn(move || {
@@ -3300,7 +3300,6 @@ fn users_and_groups_changed_through_every_node_at_once_agree_everywhere() {
 /// So the edge is taken every round (as a cell write of the new element is,
 /// in `an_element_made_through_one_node_is_written_through_another_at_once`).
 #[test]
-#[ignore = "finding: an edge naming an element just made through another node is refused 400 (\"Could not find element\") instead of being answered once the node's catalog caught up (seen under load)"]
 fn an_edge_naming_an_element_just_made_through_another_node_is_taken() {
     let t = three(3);
     let n = t.refs();
@@ -3339,7 +3338,6 @@ fn an_edge_naming_an_element_just_made_through_another_node_is_taken() {
 /// the catalog's log after the deletion, so it is to be taken, not refused
 /// as a duplicate by the stale model of the node it came through.
 #[test]
-#[ignore = "finding: an object made through one node right after one of its name was deleted through another is refused 409 (already exists) by the second node's stale model (seen under load)"]
 fn a_name_freed_through_one_node_is_taken_at_once_through_another() {
     let t = three(1);
     let n = t.refs();
