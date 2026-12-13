@@ -296,7 +296,11 @@ of data cubes go to their shards by element names, each with the type and hierar
 the run wrote it, resolved where the catalog's entry leaves the model: cells of an element that no
 longer stands so (another writer made the leaf a consolidation, or deleted it and added it again
 as a string), of an element the run itself deleted later (added again or not), or of a cube it
-deleted later, are left out and the rest commits, as on one node. A run whose operations cannot be
+deleted later, are left out and the rest commits, as on one node (each cell by the ids it was
+written with, so two consolidations of one name in two hierarchies stay two cells). A run with no
+model changes of its own resolves its cells on the model of the node it ran on: if that node has
+not yet applied another node's model change, the shard refuses a cell that no longer takes the
+value and the run fails whole, nothing of it committed, where one node would leave that cell out. A run whose operations cannot be
 staged again on the model it began on commits nothing and says its cell addresses could not be
 followed, as one node does when the model changed meanwhile.
 

@@ -100,9 +100,10 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
     for w in &p.writes {
         let Ok(c) = model.cube(&w.cube).cloned() else { continue };
         let Ok(dims) = model.cube_dimensions(&c) else { continue };
-        // Per dimension, each name meant and its element here (`None`:
-        // none of that name, type and hierarchy).
-        let meant: Vec<rustc_hash::FxHashMap<NameKey, Option<ElementId>>> = w
+        // Per dimension, each element meant (by its id where the writes
+        // were staged, and by its name) and its element here (`None`: none
+        // of that name, type and hierarchy).
+        let meant: Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> = w
             .meant
             .iter()
             .zip(&dims)
@@ -111,20 +112,20 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
                     .iter()
                     .map(|e| {
                         let h = e.hierarchy.as_deref().map(NameKey::new);
-                        (NameKey::new(&e.name), d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
+                        (e.id, d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
                     })
                     .collect()
             })
             .collect();
-        let by_meant = meant.len() == dims.len();
+        let by_meant = meant.len() == dims.len() && w.coords.len() == w.cells.len();
         let mut cells = Vec::with_capacity(w.cells.len());
-        'cells: for (names, value) in &w.cells {
-            if names.len() != dims.len() {
+        'cells: for (i, (names, value)) in w.cells.iter().enumerate() {
+            if names.len() != dims.len() || (by_meant && w.coords[i].len() != dims.len()) {
                 continue;
             }
             let mut coords = Vec::with_capacity(names.len());
             for (k, (d, n)) in dims.iter().zip(names).enumerate() {
-                let like = if by_meant { crate::name::with_key(n, |key| meant[k].get(key).copied()) } else { None };
+                let like = if by_meant { meant[k].get(&w.coords[i][k]).copied() } else { None };
                 let found = match like {
                     Some(like) => like,
                     None => lookup(d, n),
@@ -155,6 +156,7 @@ fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<Na
     let dims = model.cube_dimensions(c)?;
     let mut seen: Vec<rustc_hash::FxHashSet<ElementId>> = vec![Default::default(); dims.len()];
     let mut meant: Vec<Vec<AddressedElement>> = vec![Vec::new(); dims.len()];
+    let coords = cells.iter().map(|w| w.coords.to_vec()).collect();
     let cells = cells
         .iter()
         .map(|w| {
@@ -179,7 +181,7 @@ fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<Na
             (names, w.value.clone())
         })
         .collect();
-    Ok(NamedCells { cube: c.name().to_string(), cells, add, meant })
+    Ok(NamedCells { cube: c.name().to_string(), cells, add, meant, coords })
 }
 
 fn new_txid(db: &str) -> String {

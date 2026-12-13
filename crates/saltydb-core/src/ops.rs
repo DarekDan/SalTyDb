@@ -537,6 +537,12 @@ pub struct NamedCells {
     /// before).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meant: Vec<Vec<AddressedElement>>,
+    /// Per cell, the ids its names stood for where the writes were staged:
+    /// each is followed through [`NamedCells::meant`] by id, so two
+    /// elements of one name (consolidations of two hierarchies) stay two.
+    /// Empty: by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coords: Vec<Vec<ElementId>>,
 }
 
 /// An element a cell address named where its operation was staged (see

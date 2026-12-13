@@ -4163,6 +4163,51 @@ mod cluster_commit_tests {
         }
     }
 
+    /// Text cells of two consolidations of one name, each its own
+    /// hierarchy's, written by a run that also changes the model (its
+    /// cells go through the shard's prepared writes): two cells, on a
+    /// cluster as on one node. (The prepared writes took each name for one
+    /// element of it: both values went to one consolidation, the last.)
+    #[test]
+    fn text_cells_of_two_consolidations_of_one_name_stay_two() {
+        let seen = on_both(
+            |db| {
+                let note = Op::AddElement {
+                    dimension: "Measure".into(),
+                    hierarchy: String::new(),
+                    name: "Note".into(),
+                    element_type: ElementType::String,
+                };
+                let total = |hierarchy: &str| Op::AddElement {
+                    dimension: "Region".into(),
+                    hierarchy: hierarchy.into(),
+                    name: "Total".into(),
+                    element_type: ElementType::Consolidated,
+                };
+                db.execute(vec![note, total(""), edge("Region", "Total", "North")]).unwrap();
+                db.execute(vec![Op::CreateHierarchy { dimension: "Region".into(), name: "H2".into() }]).unwrap();
+                db.execute(vec![total("H2")]).unwrap();
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "Mid")]).unwrap();
+                let model = t.model();
+                let sales = model.cube("Sales").unwrap();
+                let cells = [(ElementSpec::new("Total"), "one"), (ElementSpec::in_hierarchy("H2", "Total"), "two")]
+                    .map(|(total, v)| CellWrite {
+                        coords: model.resolve(sales, &[total, "Note".into()]).unwrap(),
+                        value: CellValue::String(v.into()),
+                    });
+                drop(model);
+                t.execute(vec![Op::WriteCells { cube: "Sales".into(), cells: cells.into() }]).unwrap();
+                commit_after_west(db, t);
+            },
+            |db| {
+                let read = |total: ElementSpec| db.read_cell("Sales", &[total, "Note".into()]).unwrap();
+                (read(ElementSpec::new("Total")), read(ElementSpec::in_hierarchy("H2", "Total")))
+            },
+        );
+        assert_eq!(seen, (CellValue::String("one".into()), CellValue::String("two".into())));
+    }
+
     /// A transaction on a cluster whose operations cannot be staged again
     /// on the model it began on commits nothing and says so, as on one
     /// node (its ids were sent as they were, for whatever elements have

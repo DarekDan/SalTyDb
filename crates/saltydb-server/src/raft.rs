@@ -2065,6 +2065,7 @@ mod tests {
                 cells: (0..N).map(|i| (vec![format!("e{i}"), "v".into()], CellValue::Number(1.0))).collect(),
                 add: false,
                 meant: Vec::new(),
+                coords: Vec::new(),
             }],
         };
         for (what, op) in [("sandbox", sandbox), ("holds", holds), ("prepared", prepared)] {

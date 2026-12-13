@@ -351,6 +351,7 @@ fn cells_of_a_transaction_are_kept_by_a_node_that_has_the_rules_first() {
             cells: vec![named(["a", "v"], 5.0), named(["b", "v"], 7.0), named(["c", "w"], 2.5)],
             add: false,
             meant: Vec::new(),
+            coords: Vec::new(),
         }];
         for ops in [
             vec![Op::PrepareTx { txid: "t1".into(), shard: 0, writes }],
