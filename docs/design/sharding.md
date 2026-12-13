@@ -154,7 +154,9 @@ cubes that exceed one machine.
   an element made a moment before through another node, a subset or view naming one), and a `400`
   or `409` saying a name already exists (a view, process, chore, dimension, subset or other object
   made again right after it was deleted through another node). The status sent is the one the
-  final answer carries; nothing on the wire tells a retried answer apart.
+  final answer carries; nothing on the wire tells a retried answer apart. A process or
+  chore run that failed is never answered again, whatever it said: it may have committed or
+  written files before it failed.
 * **MDX** runs where the data is: `ExecuteMDX` is pushed down to the node owning the queried
   cube (its shard executor materializes the cellset next to the cells); the cellset id encodes
   its owner so `Cellsets('id')` routes there. Cross-shard cell reads (rules `DB()`,

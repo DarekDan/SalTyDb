@@ -8,7 +8,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
-- Clusters: a request through a node whose catalog is a moment behind the leader's is answered again once it has caught up when it named an element, member, subset or sandbox the node did not know yet (answered `400`), or named as new a view, process, chore, dimension or other object deleted through another node a moment before (answered `400` or `409`); the status is unchanged where the answer stands (before, only a `404` or a failed query was answered again: an edge to an element made through another node a moment before was refused "Could not find element", and a view made again right after its deletion through another node "already exists").
+- Clusters: a request through a node whose catalog is a moment behind the leader's is answered again once it has caught up when it named an element, member, subset or sandbox the node did not know yet (answered `400`), or named as new a view, process, chore, dimension or other object deleted through another node a moment before (answered `400` or `409`); the status is unchanged where the answer stands (before, only a `404` or a failed query was answered again: an edge to an element made through another node a moment before was refused "Could not find element", and a view made again right after its deletion through another node "already exists"); a process or chore run that failed is not answered again, since it may have committed or written files first (before, one whose failure was a `404` was run a second time where the catalog had moved).
 
 ## 0.9.0-beta.23
 

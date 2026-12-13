@@ -196,7 +196,7 @@ pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) 
 /// failed.
 fn run(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore, user: &str, security_access: bool) -> R<bool> {
     let env = crate::process::run_env(db, logs, user, security_access);
-    let outcomes = ti::execute_chore(db, chore, &env).map_err(Reply::from)?;
+    let outcomes = ti::execute_chore(db, chore, &env).map_err(crate::process::ran)?;
     for t in &outcomes {
         if let Some(o) = &t.outcome {
             for log in o.child_logs.iter().chain(o.log.as_ref()) {
