@@ -143,11 +143,18 @@ const PART_TTL_US: u64 = 3_600_000_000;
 impl Cmd {
     /// Operations and cells: what the command's size goes by.
     fn weight(&self) -> usize {
-        // (A transaction's write sent with what its ids meant: its cells.)
-        let written = |op: &Op| match op {
-            Op::Addressed { op, .. } => op.cell_writes().map_or(0, |(_, cells)| cells.len()),
-            op => op.cell_writes().map_or(0, |(_, cells)| cells.len()),
-        };
+        fn written(op: &Op) -> usize {
+            let meant = |m: &[Vec<saltydb_core::ops::AddressedElement>]| m.iter().map(Vec::len).sum::<usize>();
+            match op {
+                // (A transaction's write sent with what its ids meant: its
+                // cells and those.)
+                Op::Addressed { meant: m, op } => written(op) + meant(m),
+                Op::SandboxWrite { cells, .. } => cells.len(),
+                Op::SetHolds { change, .. } => change.cells.len(),
+                Op::PrepareTx { writes, .. } => writes.iter().map(|w| w.cells.len() + meant(&w.meant)).sum(),
+                op => op.cell_writes().map_or(0, |(_, cells)| cells.len()),
+            }
+        }
         let cells = |ops: &[Op]| ops.iter().map(|op| 1 + written(op)).sum::<usize>();
         cells(&self.ops) + self.batch.iter().map(Cmd::weight).sum::<usize>()
     }
@@ -2025,6 +2032,58 @@ mod tests {
         let addressed = cmd(Op::Addressed { meant: Vec::new(), op: Box::new(write) });
         assert_eq!(addressed.weight(), alone.weight());
         assert!(addressed.pieces(4_096).is_some());
+    }
+
+    /// Writes into a sandbox, holds and a shard's prepared writes weigh
+    /// their cells, and a write sent with what its ids meant those too: a
+    /// large one is cut into pieces. (They weighed one operation each, and
+    /// went as one entry whatever their size.)
+    #[test]
+    fn writes_into_sandboxes_holds_and_prepared_writes_weigh_their_cells() {
+        use saltydb_core::ops::{AddressedElement, NamedCells};
+        use saltydb_core::{CellValue, CellWrite, ElementType};
+        const N: u32 = 5_000;
+        let cmd =
+            |op: Op| Cmd { timestamp_us: 1, ops: vec![op], shard: None, batch: Vec::new(), part: None, user: None };
+        let cells: Vec<CellWrite> =
+            (0..N).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::Number(f64::from(i)) }).collect();
+        let sandbox =
+            Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "Wide".into(), cells: cells.clone() };
+        let holds = Op::SetHolds {
+            user: "ann".into(),
+            cube: "Wide".into(),
+            change: saltydb_core::spread::HoldChange {
+                action: saltydb_core::spread::HoldAction::Hold,
+                cells: cells.iter().map(|c| c.coords.clone()).collect(),
+            },
+        };
+        let prepared = Op::PrepareTx {
+            txid: "t".into(),
+            shard: 0,
+            writes: vec![NamedCells {
+                cube: "Wide".into(),
+                cells: (0..N).map(|i| (vec![format!("e{i}"), "v".into()], CellValue::Number(1.0))).collect(),
+                add: false,
+                meant: Vec::new(),
+            }],
+        };
+        for (what, op) in [("sandbox", sandbox), ("holds", holds), ("prepared", prepared)] {
+            let c = cmd(op);
+            assert_eq!(c.weight(), 1 + N as usize, "{what}");
+            assert!(c.pieces(4_096).is_some());
+        }
+        let element = |i: u32| AddressedElement {
+            id: i,
+            name: format!("e{i}"),
+            element_type: ElementType::Numeric,
+            hierarchy: None,
+        };
+        let meant = vec![(0..N).map(element).collect(), Vec::new()];
+        let one = vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(1.0) }];
+        let write = Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "Wide".into(), cells: one };
+        let c = cmd(Op::Addressed { meant, op: Box::new(write) });
+        assert_eq!(c.weight(), 2 + N as usize);
+        assert!(c.pieces(4_096).is_some());
     }
 
     /// The pieces of a command are kept as their entries are applied (an

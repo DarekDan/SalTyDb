@@ -48,12 +48,14 @@ All data lives in memory. Durability comes from **transaction logs** plus period
 
 A transaction that spans consensus groups (model changes and cell writes, or cells of several
 shards) commits in three steps:
-1. **Prepare**: each shard group logs the transaction's writes to its cubes (by element names)
-   and keeps them without applying them.
+1. **Prepare**: each shard group logs the transaction's writes to its cubes (by element names,
+   with the type and hierarchy each element had where the transaction wrote it) and keeps them
+   without applying them.
 2. **Decide**: the catalog group logs the model changes together with the commit decision in one
    entry. That entry is the commit point.
 3. **Commit**: each shard group logs a commit record that applies the prepared writes, in that
-   shard's log order.
+   shard's log order (a cell of an element that no longer has that name, type and hierarchy is
+   left out).
 
 A failure before the decision (a shard refuses its writes, a model change fails) records an abort
 decision and drops the prepared writes everywhere. Prepared writes are logged, checkpointed and
@@ -106,7 +108,8 @@ those of them that were accepted), so every node's own logs and checkpoints hold
 and recover exactly as described below. On restart the node recovers its databases, then its
 groups re-apply any committed entries it had not applied yet and catch up from the leaders.
 
-A command too large for one entry (a transaction of many cells, a dimension of many elements:
+A command too large for one entry (a transaction of many cells, written, written into a
+sandbox, held or prepared, a dimension of many elements:
 more than 512 KB as an entry would hold it) goes as several entries, a piece in each. The
 consensus library gives a follower one heartbeat (100 ms) to take an entry, and a node that
 is logging a large one neither sends nor hears heartbeats, so an entry's size has to be

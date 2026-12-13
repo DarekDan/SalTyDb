@@ -2977,9 +2977,12 @@ impl Database {
     /// first, in their order, as one entry, then the cell writes of each
     /// shard. The catalog follows the cell addresses of the operations it
     /// takes by name as it stages them (see `transaction::for_cluster`);
-    /// cell coordinates of data cubes are re-resolved by element name
-    /// against the committed model, since element ids are assigned by the
-    /// catalog group. Each step is atomic; the sequence is not.
+    /// cell coordinates of data cubes are followed to the element of the
+    /// same name, type and hierarchy on the committed model, since element
+    /// ids are assigned by the catalog group (see
+    /// [`Dimension::element_as_in`]), and a cell of an element that no
+    /// longer stands so is left out, as on one node. Each step is atomic;
+    /// the sequence is not.
     fn commit_staged_on_cluster(&self, staged: &Model, ops: Vec<Op>, holder: u64) -> Result<u64> {
         // The shard leaders let the owner's writes through (see
         // [`Transaction::own`]).
@@ -3005,18 +3008,17 @@ impl Database {
             let (Ok(old_dims), Ok(new_dims)) = (staged.cube_dimensions(old), model.cube_dimensions(new)) else {
                 continue;
             };
+            // (Each id once per dimension: a load writes the same elements
+            // again and again.)
+            let mut seen: Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> =
+                vec![Default::default(); new_dims.len()];
             let mut writes = Vec::with_capacity(cells.len());
             'cells: for c in cells {
                 let mut coords = Vec::with_capacity(c.coords.len());
-                for ((od, nd), id) in old_dims.iter().zip(&new_dims).zip(&c.coords) {
-                    let name = od.element_name(*id);
-                    let Some(h) = nd.default_hierarchy() else { continue 'cells };
-                    match nd
-                        .lookup_in(h, name)
-                        .or_else(|_| nd.hierarchies().find_map(|h| nd.lookup_in(h, name).ok()).ok_or(()))
-                    {
-                        Ok(nid) => coords.push(nid),
-                        Err(_) => continue 'cells,
+                for (k, ((od, nd), id)) in old_dims.iter().zip(&new_dims).zip(&c.coords).enumerate() {
+                    match *seen[k].entry(*id).or_insert_with(|| nd.element_as_in(od, *id)) {
+                        Some(nid) => coords.push(nid),
+                        None => continue 'cells,
                     }
                 }
                 writes.push(CellWrite { coords, value: c.value.clone() });
@@ -3711,7 +3713,9 @@ mod cluster_commit_tests {
         fn execute(&self, _database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
             let db = self.db.lock().upgrade().unwrap();
             if let Some(shard) = shard {
-                let (write, accepted) = db.prepare_shard(shard, &ops, 0)?;
+                // (The holder a commit names, as a node's client sends it.)
+                let holder = CURRENT_HOLDER.with(|h| h.get());
+                let (write, accepted) = db.prepare_shard(shard, &ops, holder)?;
                 let lsn = db.applied_lsn(Some(shard)) + 1;
                 let lsn = db.apply_shard_entry(shard, lsn, now_ms() * 1000, &write, &ops)??;
                 drop(accepted);
@@ -4104,6 +4108,79 @@ mod cluster_commit_tests {
             |db| ["East", "North", "West"].map(|r| units(db, r)),
         );
         assert_eq!(seen, [0.0, 3.0, 0.0]);
+    }
+
+    /// Data cube cells written by a run (alone, and with a model change of
+    /// its own, which commits on a cluster in two phases), where another
+    /// writer made their leaf East a consolidation, or deleted it and added
+    /// it again as a string, after the run began: the cells of East are
+    /// left out and
+    /// the rest commits, on a cluster as on one node. (On a cluster the
+    /// cells were taken by East's name alone: the run's shard write was
+    /// refused whole, or its value written into the string element.)
+    #[test]
+    fn a_data_cell_of_an_element_another_writer_retyped_is_left_out() {
+        let string = Op::AddElement {
+            dimension: "Region".into(),
+            hierarchy: String::new(),
+            name: "East".into(),
+            element_type: ElementType::String,
+        };
+        let meanwhile: [Vec<Op>; 2] = [vec![edge("Region", "East", "North")], vec![delete("Region", "East"), string]];
+        for (i, other) in meanwhile.into_iter().enumerate() {
+            for own_change in [false, true] {
+                let seen = on_both(
+                    |db| {
+                        db.execute(vec![add("Region", "East")]).unwrap();
+                        let mut t = db.begin();
+                        if own_change {
+                            t.execute(vec![add("Region", "Mid")]).unwrap();
+                        }
+                        // (Before the run writes the cube: a delete purges
+                        // its cells, and waits for a writer that owns it.)
+                        db.execute(other.clone()).unwrap();
+                        let cells = [("East", 5.0), ("North", 3.0), ("South", 2.0)].map(|(r, v)| CellWrite {
+                            coords: at(&t, "Sales", &[r, "Units"]),
+                            value: CellValue::Number(v),
+                        });
+                        t.execute(vec![Op::WriteCells { cube: "Sales".into(), cells: cells.into() }]).unwrap();
+                        t.commit().unwrap();
+                    },
+                    |db| {
+                        let d = db.model().dimension("Region").unwrap().clone();
+                        let east = d.element(d.lookup("Region", "East").unwrap()).unwrap().etype;
+                        let mid = d.lookup("Region", "Mid").is_ok();
+                        let east_value = db.read_cell("Sales", &["East".into(), "Units".into()]).unwrap();
+                        (east, east_value, units(db, "North"), units(db, "South"), mid)
+                    },
+                );
+                let east = match i {
+                    0 => (ElementType::Consolidated, CellValue::Number(3.0)),
+                    _ => (ElementType::String, CellValue::Number(0.0)),
+                };
+                assert_eq!(seen, (east.0, east.1, 3.0, 2.0, own_change), "{i} {own_change}");
+            }
+        }
+    }
+
+    /// A transaction on a cluster whose operations cannot be staged again
+    /// on the model it began on commits nothing and says so, as on one
+    /// node (its ids were sent as they were, for whatever elements have
+    /// them now).
+    #[test]
+    fn a_transaction_whose_ids_cannot_be_followed_commits_nothing_on_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region(dir.path(), true);
+        let mut t = db.begin();
+        t.execute(vec![add("Region", "East")]).unwrap();
+        let w = write_code(&t, "Region", "East", "E");
+        t.execute(vec![w]).unwrap();
+        transaction::FOR_CLUSTER_FAILS.with(|f| f.set(true));
+        let failed = t.commit();
+        transaction::FOR_CLUSTER_FAILS.with(|f| f.set(false));
+        let failed = failed.unwrap_err().to_string();
+        assert!(failed.contains("could not be followed"), "{failed}");
+        assert!(db.model().dimension("Region").unwrap().lookup("Region", "East").is_err());
     }
 
     /// A run on a cluster that adds 100,000 elements and writes an

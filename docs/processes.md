@@ -292,9 +292,13 @@ cubes, writes into sandboxes, annotations and holds go to the catalog as one ent
 the run made them, each write with the names of the elements it named; the catalog stages them on
 its model as it is and follows each write to its elements by name where it stands among the rest,
 as one node does (the catalog gives an element the run added its id as it commits). Its cell writes
-of data cubes go to their shards by element names, resolved where the catalog's entry leaves the
-model: cells of an element the run itself deleted later (added again or not), or of a cube it
-deleted later, are left out, as on one node.
+of data cubes go to their shards by element names, each with the type and hierarchy it had where
+the run wrote it, resolved where the catalog's entry leaves the model: cells of an element that no
+longer stands so (another writer made the leaf a consolidation, or deleted it and added it again
+as a string), of an element the run itself deleted later (added again or not), or of a cube it
+deleted later, are left out and the rest commits, as on one node. A run whose operations cannot be
+staged again on the model it began on commits nothing and says its cell addresses could not be
+followed, as one node does when the model changed meanwhile.
 
 | How the run ends | Its changes |
 | --- | --- |

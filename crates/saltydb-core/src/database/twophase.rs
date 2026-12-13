@@ -22,7 +22,7 @@
 
 use super::*;
 use crate::checkpoint::PreparedTx;
-use crate::ops::NamedCells;
+use crate::ops::{AddressedElement, NamedCells};
 
 /// Decisions kept in the catalog (they are looked up by shards finishing a
 /// transaction, normally moments after it was decided).
@@ -79,16 +79,19 @@ pub(super) fn is_data(op: &Op) -> bool {
     op.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}'))
 }
 
-/// Element id of a name in any hierarchy of a dimension.
+/// Element id of a name in any hierarchy of a dimension (writes logged
+/// without what their names meant).
 fn lookup(d: &Dimension, name: &str) -> Option<ElementId> {
     d.default_hierarchy()
         .and_then(|h| d.lookup_in(h, name).ok())
         .or_else(|| d.hierarchies().find_map(|h| d.lookup_in(h, name).ok()))
 }
 
-/// Applies a prepared transaction's writes. Cells whose elements no longer
-/// exist, or that no longer take the value (an element became a
-/// consolidation), are dropped the same way on every replica. Whether a rule
+/// Applies a prepared transaction's writes. A name is taken for the element
+/// of that name, type and hierarchy it stood for where the writes were
+/// staged (see [`NamedCells::meant`]), as a commit on one node follows its
+/// cells. Cells whose elements no longer exist so, or that no longer take
+/// the value, are dropped the same way on every replica. Whether a rule
 /// gives a cell its value or a lock holds it is not asked: the transaction
 /// was taken when it was prepared, and a replica that has rules or a lock set
 /// since before it applies the commit keeps the cells as the others do (see
@@ -97,14 +100,36 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
     for w in &p.writes {
         let Ok(c) = model.cube(&w.cube).cloned() else { continue };
         let Ok(dims) = model.cube_dimensions(&c) else { continue };
+        // Per dimension, each name meant and its element here (`None`:
+        // none of that name, type and hierarchy).
+        let meant: Vec<rustc_hash::FxHashMap<NameKey, Option<ElementId>>> = w
+            .meant
+            .iter()
+            .zip(&dims)
+            .map(|(named, d)| {
+                named
+                    .iter()
+                    .map(|e| {
+                        let h = e.hierarchy.as_deref().map(NameKey::new);
+                        (NameKey::new(&e.name), d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
+                    })
+                    .collect()
+            })
+            .collect();
+        let by_meant = meant.len() == dims.len();
         let mut cells = Vec::with_capacity(w.cells.len());
         'cells: for (names, value) in &w.cells {
             if names.len() != dims.len() {
                 continue;
             }
             let mut coords = Vec::with_capacity(names.len());
-            for (d, n) in dims.iter().zip(names) {
-                match lookup(d, n) {
+            for (k, (d, n)) in dims.iter().zip(names).enumerate() {
+                let like = if by_meant { crate::name::with_key(n, |key| meant[k].get(key).copied()) } else { None };
+                let found = match like {
+                    Some(like) => like,
+                    None => lookup(d, n),
+                };
+                match found {
                     Some(id) => coords.push(id),
                     None => continue 'cells,
                 }
@@ -123,18 +148,38 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
     Ok(())
 }
 
-/// Cell writes of a cube by element names, from ids of `model`.
+/// Cell writes of a cube by element names, from ids of `model`, with what
+/// each name meant there (see [`NamedCells::meant`]).
 fn named(model: &Model, cube: &str, cells: &[CellWrite], add: bool) -> Result<NamedCells> {
     let c = model.cube(cube)?;
     let dims = model.cube_dimensions(c)?;
+    let mut seen: Vec<rustc_hash::FxHashSet<ElementId>> = vec![Default::default(); dims.len()];
+    let mut meant: Vec<Vec<AddressedElement>> = vec![Vec::new(); dims.len()];
     let cells = cells
         .iter()
         .map(|w| {
-            let names = dims.iter().zip(&w.coords).map(|(d, id)| d.element_name(*id).to_string()).collect();
+            let names = dims
+                .iter()
+                .zip(&w.coords)
+                .enumerate()
+                .map(|(k, (d, &id))| {
+                    if seen[k].insert(id) {
+                        if let Some(e) = d.element(id) {
+                            meant[k].push(AddressedElement {
+                                id,
+                                name: e.name.to_string(),
+                                element_type: e.etype,
+                                hierarchy: e.hierarchy.as_ref().map(|h| h.as_str().to_string()),
+                            });
+                        }
+                    }
+                    d.element_name(id).to_string()
+                })
+                .collect();
             (names, w.value.clone())
         })
         .collect();
-    Ok(NamedCells { cube: c.name().to_string(), cells, add })
+    Ok(NamedCells { cube: c.name().to_string(), cells, add, meant })
 }
 
 fn new_txid(db: &str) -> String {

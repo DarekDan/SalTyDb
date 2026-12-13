@@ -638,7 +638,7 @@ impl Transaction<'_> {
             self.materialize(None);
             self.explicit_clears();
             let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
-            let ops = for_cluster(&self.base, std::mem::take(&mut self.ops), cache_limit, self.now);
+            let ops = for_cluster(&self.base, std::mem::take(&mut self.ops), cache_limit, self.now)?;
             let model = std::mem::take(&mut self.model);
             return db.commit_staged_on_cluster(&model, ops, self.id);
         }
@@ -1213,6 +1213,9 @@ thread_local! {
     /// catalog, and followed by those names (the tests: they are as many
     /// as the cells, whatever the number of operations).
     pub(super) static ADDRESSES_NAMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether [`for_cluster`] on this thread finds its operations cannot
+    /// be staged again on the model their transaction began on (the tests).
+    pub(super) static FOR_CLUSTER_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`follow`] for an operation sent with what its ids meant where it was
@@ -1298,10 +1301,12 @@ pub(super) fn followed_on<'a>(model: &Model, op: &'a Op) -> Option<std::borrow::
 ///
 /// One walk of the operations: what they cost is the number of operations
 /// and cells. If an operation cannot be staged again on the model the
-/// transaction began on, they are sent as they are.
-fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Vec<Op> {
+/// transaction began on, what their ids meant is not known: nothing of it
+/// is committed, as on one node (sent as they were, the ids of the
+/// transaction's model landed on whatever elements have them now).
+fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Result<Vec<Op>> {
     if !ops.iter().any(|op| addresses(op).is_some()) {
-        return ops;
+        return Ok(ops);
     }
     let mut model = base.clone();
     let mut effects: Vec<Effect> = Vec::new();
@@ -1323,8 +1328,14 @@ fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Vec<
                 }
             }
         }
-        if stage(&mut model, op, &mut effects, cache_limit, now).is_err() {
-            return ops;
+        let failed = stage(&mut model, op, &mut effects, cache_limit, now).is_err();
+        #[cfg(test)]
+        let failed = failed || FOR_CLUSTER_FAILS.with(|f| f.get());
+        if failed {
+            return Err(Error::invalid(
+                "the transaction's cell addresses could not be followed onto the model as others changed it: \
+                 nothing of it is committed",
+            ));
         }
     }
     #[cfg(test)]
@@ -1385,7 +1396,7 @@ fn for_cluster(base: &Model, ops: Vec<Op>, cache_limit: usize, now: u64) -> Vec<
             Followed::Gone => {}
         }
     }
-    out
+    Ok(out)
 }
 
 impl Transaction<'_> {

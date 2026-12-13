@@ -237,10 +237,9 @@ async fn watch_log_size(raft: Raft, log: LogStore, after: u64) {
     }
 }
 
-/// The group a consensus message is for, started here if it is not yet (a
-/// node added to a shard group hears from its leader first).
-/// A group's consensus, started here if it is not yet, with its log's flag
-/// of entries held (see `Cluster::refuse_while_held`).
+/// The consensus of the group a message is for, started here if it is not
+/// yet (a node added to a shard group hears from its leader first), with
+/// its log's flag of entries held (see `Cluster::refuse_while_held`).
 pub(super) fn raft_for(
     registry: &Weak<Registry>,
     cluster: &Cluster,

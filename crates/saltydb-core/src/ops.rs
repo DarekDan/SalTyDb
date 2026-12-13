@@ -529,6 +529,14 @@ pub struct NamedCells {
     /// Whether the values are added to the cells (see [`Op::IncrementCells`]).
     #[serde(default)]
     pub add: bool,
+    /// Per dimension, each element the names stand for, with its type and
+    /// hierarchy where the writes were staged: a name is taken for the
+    /// element of that name, type and hierarchy, as [`Op::Addressed`]
+    /// follows its ids (a cell of a leaf another writer made a
+    /// consolidation is left out). Empty: by name alone (writes logged
+    /// before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meant: Vec<Vec<AddressedElement>>,
 }
 
 /// An element a cell address named where its operation was staged (see
