@@ -2751,9 +2751,10 @@ fn the_node_running_transactions_over_two_shards_is_killed() {
     let victim = fleet.two_shards();
     let node = fleet.n(victim);
     let stop = AtomicBool::new(false);
+    let made = AtomicUsize::new(0);
     let mut told = Vec::new();
     std::thread::scope(|sc| {
-        let (node, stop) = (&node, &stop);
+        let (node, stop, made) = (&node, &stop, &made);
         let h = sc.spawn(move || {
             let mut told = Vec::new();
             for k in 0..600 {
@@ -2764,11 +2765,20 @@ fn the_node_running_transactions_over_two_shards_is_killed() {
                     "Pair",
                     json!([{ "Name": "pRegion", "Value": format!("R{k}") }, { "Name": "pValue", "Value": k + 1 }]),
                 );
+                if t == Told::Made {
+                    made.fetch_add(1, Ordering::Relaxed);
+                }
                 told.push((k, t));
             }
             told
         });
-        std::thread::sleep(Duration::from_millis(400));
+        // Cut off once ten runs are answered, or after a while if they
+        // never are (the count is checked below). (A fixed 400 ms let five
+        // or fewer through on a loaded machine.)
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while made.load(Ordering::Relaxed) < 10 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Cut off first: what the runs are told from here on is not known
         // to be true of the cluster (the node may answer from its own state).
         fleet.isolate(victim);
