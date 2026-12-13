@@ -416,6 +416,30 @@ mod tests {
             attribute: "Next".into(),
             value: Some(crate::AttrValue::Text(format!("m{m}"))),
         }));
+        // (The last month's next is the year, a total: where it is read is
+        // not known from one cell, and those keys are kept.)
+        if shifted {
+            ops.push(Op::AddElement {
+                dimension: "Month".into(),
+                hierarchy: String::new(),
+                name: "Year".into(),
+                element_type: ElementType::Consolidated,
+            });
+            ops.extend((0..months).map(|m| Op::AddEdge {
+                dimension: "Month".into(),
+                hierarchy: String::new(),
+                parent: "Year".into(),
+                child: format!("m{m}"),
+                weight: 1.0,
+            }));
+            ops.push(Op::SetAttribute {
+                dimension: "Month".into(),
+                hierarchy: String::new(),
+                element: format!("m{}", months - 1),
+                attribute: "Next".into(),
+                value: Some(crate::AttrValue::Text("Year".into())),
+            });
+        }
         ops.push(Op::CreateCube {
             name: "Need".into(),
             dimensions: vec!["Product".into(), "Material".into(), "Plant".into(), "Month".into()],
@@ -476,8 +500,11 @@ mod tests {
                     (0..6).map(|k| (f * 17 + k * 67) % materials).collect();
                 let asked = (0..plants).flat_map(|pl| (0..months).map(move |m| (pl, m)));
                 let read = |pl: usize, m: usize| {
-                    if shifted {
-                        m + 1 < months && demanded(f, pl, m + 1)
+                    // (The year read: not known key by key, every key kept.)
+                    if shifted && m + 1 == months {
+                        true
+                    } else if shifted {
+                        demanded(f, pl, m + 1)
                     } else {
                         demanded(f, pl, m)
                     }
