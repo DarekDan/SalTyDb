@@ -35,6 +35,7 @@ pub(crate) use render::*;
 use writes::*;
 pub(crate) use writes::{bind_path, refuse_signs};
 
+#[derive(Clone)]
 pub enum Body {
     Json(Value),
     Text(String),
@@ -47,6 +48,54 @@ pub enum Body {
     Stream(Arc<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>),
 }
 
+impl Body {
+    /// The `Content-Type` a body is sent with in a reply of `status` (as the
+    /// reference server sends it).
+    pub fn content_type(&self, status: u16) -> Option<&'static str> {
+        match self {
+            Body::Json(_) if status >= 400 => Some("application/json; charset=utf-8"),
+            Body::Json(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
+            Body::Text(_) => Some("text/plain; charset=utf-8"),
+            Body::Xml(_) => Some("application/xml; charset=utf-8"),
+            Body::Bytes(_) => Some("application/octet-stream"),
+            Body::Stream(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
+            Body::Empty => None,
+        }
+    }
+
+    /// The body's bytes, copied.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Body::Json(v) => serde_json::to_vec(v).unwrap_or_default(),
+            Body::Text(t) | Body::Xml(t) => t.clone().into_bytes(),
+            Body::Bytes(b) => b.clone(),
+            Body::Empty => Vec::new(),
+            Body::Stream(f) => {
+                let mut out = Vec::new();
+                let _ = f(&mut out);
+                out
+            }
+        }
+    }
+
+    /// The body's bytes, taken: text and bytes are moved, not copied, and a
+    /// JSON tree is let go once it is written.
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Body::Json(v) => serde_json::to_vec(&v).unwrap_or_default(),
+            Body::Text(t) | Body::Xml(t) => t.into_bytes(),
+            Body::Bytes(b) => b,
+            Body::Empty => Vec::new(),
+            Body::Stream(f) => {
+                let mut out = Vec::new();
+                let _ = f(&mut out);
+                out
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Reply {
     pub status: u16,
     pub body: Body,
@@ -108,15 +157,7 @@ impl Reply {
 
     /// The `Content-Type` this reply is sent with (as the reference server sends it).
     pub fn content_type(&self) -> Option<&'static str> {
-        match &self.body {
-            Body::Json(_) if self.status >= 400 => Some("application/json; charset=utf-8"),
-            Body::Json(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
-            Body::Text(_) => Some("text/plain; charset=utf-8"),
-            Body::Xml(_) => Some("application/xml; charset=utf-8"),
-            Body::Bytes(_) => Some("application/octet-stream"),
-            Body::Stream(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
-            Body::Empty => None,
-        }
+        self.body.content_type(self.status)
     }
 
     /// The same reply with a streamed body produced into memory (where the
@@ -134,17 +175,7 @@ impl Reply {
 
     /// Serialized body bytes.
     pub fn body_bytes(&self) -> Vec<u8> {
-        match &self.body {
-            Body::Json(v) => serde_json::to_vec(v).unwrap_or_default(),
-            Body::Text(t) | Body::Xml(t) => t.clone().into_bytes(),
-            Body::Bytes(b) => b.clone(),
-            Body::Empty => Vec::new(),
-            Body::Stream(f) => {
-                let mut out = Vec::new();
-                let _ = f(&mut out);
-                out
-            }
-        }
+        self.body.to_bytes()
     }
 }
 

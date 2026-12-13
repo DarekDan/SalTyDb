@@ -23,6 +23,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ### Less memory
 
 - Rules: the feeders section of a rules text is read (one that does not read still fails the rules) but no longer kept as tokens while the rules are compiled or compared.
+- Server: a reply held in memory and sent uncompressed (or too small to compress) is moved into the response, not copied: a large text or document body and its copy were held together until it was sent.
 
 ## 0.9.0-beta.23
 
