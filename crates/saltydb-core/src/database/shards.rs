@@ -157,9 +157,10 @@ pub(super) struct Shards {
     /// Whether `unfinished` holds anything (read without its lock on every
     /// decision of where a read is served).
     pub(super) any_unfinished: AtomicBool,
-    /// Held while this node sends the commits of its unfinished two-phase
-    /// transactions again (see `Database::finish_unfinished`).
-    pub(super) finishing: Mutex<()>,
+    /// Per shard, held while this node sends the commits of its unfinished
+    /// two-phase transactions there again (see
+    /// `Database::finish_unfinished`).
+    pub(super) finishing: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
     /// Per shard, while an entry is being applied: the log position before
     /// it. An entry is logged first and its cells written after; a reader
     /// that asks how far the shard is applied must not count the entry
@@ -236,7 +237,7 @@ impl Shards {
             seen: Mutex::new(HashMap::new()),
             unfinished: Mutex::new(HashMap::new()),
             any_unfinished: AtomicBool::new(false),
-            finishing: Mutex::new(()),
+            finishing: Mutex::new(HashMap::new()),
             applying: Mutex::new(HashMap::new()),
             installing: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),

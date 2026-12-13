@@ -587,8 +587,13 @@ impl Database {
             return;
         }
         let Some(remote) = self.remote.read().clone() else { return };
-        self.acknowledge_decisions(&*remote);
-        self.finish_unfinished_everywhere(&*remote);
+        self.resolve_prepared_through(&*remote);
+    }
+
+    /// A round of [`Self::resolve_prepared`] through `remote`.
+    fn resolve_prepared_through(&self, remote: &dyn Remote) {
+        self.acknowledge_decisions(remote);
+        self.finish_unfinished_everywhere(remote);
         let model = self.model();
         if model.prepared.is_empty() {
             return;
@@ -654,6 +659,8 @@ mod tests {
         /// The database stands for a replica of the shards whose last word
         /// from their leaders was before the transaction.
         replica: bool,
+        /// How long a shard takes to answer a commit.
+        commit_takes: Duration,
     }
 
     impl Remote for AnswerLost {
@@ -667,6 +674,9 @@ mod tests {
                 _ => "other",
             };
             self.seen.lock().push(what.to_string());
+            if what == "commit" {
+                std::thread::sleep(self.commit_takes);
+            }
             if shard.is_some() {
                 let lsn = match what {
                     "commit" => self
@@ -747,6 +757,7 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             shard_lsns: (1, Mutex::new(Some(1))),
             replica: false,
+            commit_takes: Duration::ZERO,
         });
         db.set_remote(remote.clone());
         (dir, db, remote)
@@ -807,6 +818,7 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 shard_lsns: (900, Mutex::new(answered.then_some(1000))),
                 replica: true,
+                commit_takes: Duration::ZERO,
             });
             db.set_remote(remote.clone());
             db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
@@ -857,6 +869,7 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 shard_lsns: (1, Mutex::new(None)),
                 replica: true,
+                commit_takes: Duration::ZERO,
             });
             db.set_remote(remote.clone());
             (dir, db, shard, remote)
@@ -877,10 +890,11 @@ mod tests {
         db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
         assert_eq!(db.shards.unfinished_of(shard).len(), 1, "not kept for the next read");
         // The resolver sends it again: still no answer, kept; made, let go.
-        db.finish_unfinished_everywhere(&*remote);
-        assert_eq!(db.shards.unfinished_of(shard).len(), 1, "let go while not made");
+        let commits = || remote.seen.lock().iter().filter(|s| *s == "commit").count();
+        db.resolve_prepared_through(&*remote);
+        assert_eq!((db.shards.unfinished_of(shard).len(), commits()), (1, 2), "let go while not made");
         *remote.shard_lsns.1.lock() = Some(5);
-        db.finish_unfinished_everywhere(&*remote);
+        db.resolve_prepared_through(&*remote);
         assert!(db.shards.unfinished.lock().is_empty(), "kept after the commit was made");
     }
 
@@ -914,6 +928,7 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             shard_lsns: (900, Mutex::new(None)),
             replica: false,
+            commit_takes: Duration::ZERO,
         });
         db.set_remote(remote.clone());
         db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
@@ -937,5 +952,57 @@ mod tests {
         // (Once: nothing is sent again after.)
         assert!(db.serves_reads(cube));
         assert_eq!(commits(), 4);
+    }
+
+    /// Reads of a shard made together while a commit of this node's there
+    /// gets no answer: the commit is sent again once for them all, each
+    /// answered by that try. (Each sent it again in turn: with the shard's
+    /// leader not answering, a read waited out every try ahead of it.)
+    #[test]
+    fn reads_together_send_an_unanswered_commit_again_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Together", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let mut ops = Vec::new();
+        for name in ["A", "B"] {
+            ops.push(Op::CreateDimension { name: name.into() });
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: "e".into(),
+                element_type: crate::ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
+        db.execute(ops).unwrap();
+        let shard = db.model().cube("X").unwrap().shard();
+        let remote = Arc::new(AnswerLost {
+            db: Mutex::new(Arc::downgrade(&db)),
+            made: true,
+            seen: Mutex::new(Vec::new()),
+            shard_lsns: (900, Mutex::new(None)),
+            replica: false,
+            commit_takes: Duration::from_millis(500),
+        });
+        db.set_remote(remote.clone());
+        db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
+        let commits = || remote.seen.lock().iter().filter(|s| *s == "commit").count();
+        assert_eq!(commits(), 1);
+        let model = db.model();
+        let cube = model.cube("X").unwrap();
+        const READS: usize = 4;
+        let together = std::sync::Barrier::new(READS);
+        std::thread::scope(|s| {
+            for _ in 0..READS {
+                s.spawn(|| {
+                    together.wait();
+                    assert!(!db.serves_reads(cube), "read before the commit was made");
+                });
+            }
+        });
+        // (One try, or two for a read held up past the first: not one each.)
+        assert!(commits() - 1 < READS, "sent again {} times for {READS} reads", commits() - 1);
+        assert_eq!(db.shards.unfinished_of(shard).len(), 1);
     }
 }

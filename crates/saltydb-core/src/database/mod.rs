@@ -2515,7 +2515,15 @@ impl Database {
         if crate::executor::on_worker() {
             return false;
         }
-        let _one = self.shards.finishing.lock();
+        let one = self.shards.finishing.lock().entry(shard).or_default().clone();
+        // Being sent already (by a read, or by the resolver): its answer is
+        // this one's. (Each sent them again in turn: with the shard's leader
+        // not answering, a read waited out as many tries as were ahead of
+        // it, ten seconds or more each.)
+        let Some(_one) = one.try_lock() else {
+            drop(one.lock());
+            return self.shards.unfinished_of(shard).is_empty();
+        };
         for txid in self.shards.unfinished_of(shard) {
             match remote.execute(self.name(), Some(shard), vec![Op::CommitTx { txid: txid.clone(), shard }]) {
                 Ok(r) => {
