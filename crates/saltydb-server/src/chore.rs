@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use saltydb_core::{Database, Error, Op};
-use saltydb_ti::{self as ti, Chore, ChoreTask, ParamValue};
+use saltydb_ti::{self as ti, Chore, ChorePatch, ChoreTask, ParamValue};
 
 use crate::odata::{Key, QueryOptions, Segment};
 use crate::process::ErrorLogs;
@@ -101,7 +101,8 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                 ("PATCH", 1) => {
                     let v = parse_body(body)?;
                     let updated = parse(&model, &v, Some(&chore))?;
-                    db.execute(vec![Op::SetChore { chore: updated.clone() }])?;
+                    let patch = patch_of(&v, &chore, &updated);
+                    db.execute(vec![Op::PatchChore { name: chore.name.clone(), patch }])?;
                     let mut out = render(&model, &updated, &QueryOptions::default())?;
                     prepend_context_map(&mut out, format!("{prefix}$metadata#Chores/$entity"));
                     Ok(Reply::json(200, Value::Object(out)))
@@ -154,9 +155,8 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                             }
                         }
                         "activate" | "deactivate" => {
-                            let mut c = (*chore).clone();
-                            c.active = action == "activate";
-                            db.execute(vec![Op::SetChore { chore: c }])?;
+                            let patch = ChorePatch { active: Some(action == "activate"), ..Default::default() };
+                            db.execute(vec![Op::PatchChore { name: chore.name.clone(), patch }])?;
                             Ok(Reply::no_content())
                         }
                         "setserverlocalstarttime" => {
@@ -168,9 +168,8 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                             let time = v.get("StartTime").and_then(Value::as_str).unwrap_or("00:00:00");
                             let start = parse_time(&format!("{date}T{time}Z"))
                                 .ok_or_else(|| bad_request("invalid start date or time"))?;
-                            let mut c = (*chore).clone();
-                            c.start_ms = start;
-                            db.execute(vec![Op::SetChore { chore: c }])?;
+                            let patch = ChorePatch { start_ms: Some(start), ..Default::default() };
+                            db.execute(vec![Op::PatchChore { name: chore.name.clone(), patch }])?;
                             Ok(Reply::no_content())
                         }
                         _ => Err(Reply::error(
@@ -417,6 +416,25 @@ fn parse(model: &saltydb_core::Model, v: &Value, base: Option<&Chore>) -> R<Chor
         c.tasks.push(ChoreTask { process: process.name.clone(), parameters });
     }
     Ok(c)
+}
+
+/// The settings of `updated` (`parse` of `v` over `base`) that `v` gives,
+/// and the tasks it appends: the change sent, applied to the chore as the
+/// catalog holds it when it lands. (The whole chore as this node had it put
+/// back settings changed, and dropped tasks added, meanwhile through other
+/// nodes.)
+fn patch_of(v: &Value, base: &Chore, updated: &Chore) -> ChorePatch {
+    // (Given as `parse` takes them: a value of another type is passed over.)
+    let text = |k: &str| v.get(k).is_some_and(Value::is_string);
+    let flag = |k: &str| v.get(k).is_some_and(Value::is_boolean);
+    ChorePatch {
+        start_ms: text("StartTime").then_some(updated.start_ms),
+        dst_sensitive: flag("DSTSensitive").then_some(updated.dst_sensitive),
+        active: flag("Active").then_some(updated.active),
+        multiple_commit: text("ExecutionMode").then_some(updated.multiple_commit),
+        frequency_secs: text("Frequency").then_some(updated.frequency_secs),
+        add_tasks: updated.tasks[base.tasks.len()..].to_vec(),
+    }
 }
 
 /// The longest a chore's frequency may be: a thousand years (anything

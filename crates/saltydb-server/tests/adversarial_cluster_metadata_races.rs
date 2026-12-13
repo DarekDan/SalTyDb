@@ -2788,7 +2788,6 @@ fn a_rule_naming_an_element_that_is_deleted_and_made_again() {
 /// own stale list would drop the others' additions): every element added
 /// is in the subset on every node.
 #[test]
-#[ignore = "finding: a subset PATCH adding elements rebuilds the whole subset from the asking node's model (delete + create): additions made at once through other nodes are lost"]
 fn elements_added_to_a_static_subset_through_every_node_at_once_are_all_kept() {
     let t = three(1);
     let n = t.refs();
@@ -2821,6 +2820,97 @@ fn elements_added_to_a_static_subset_through_every_node_at_once_are_all_kept() {
     let mut want: Vec<String> = (0..18).map(|i| format!("S{i}")).chain(["R0".to_string()]).collect();
     want.sort();
     assert_eq!(got, want, "the subset's elements");
+    drop(n);
+    t.end();
+}
+
+/// Hazard: a PATCH of a static subset that adds nothing (only its name, or
+/// no bound element) sent through other nodes while elements are added
+/// through one (a change that made the subset again from a node's own stale
+/// list dropped the additions): every element added is in the subset.
+#[test]
+fn a_static_subset_patched_with_nothing_to_add_keeps_elements_added_at_once_through_another_node() {
+    let t = three(1);
+    let n = t.refs();
+    for i in 0..12 {
+        n[0].ok("POST", ELEMENTS, json!({ "Name": format!("S{i}"), "Type": "Numeric" }));
+    }
+    n[0].ok(
+        "POST",
+        SUBSETS,
+        json!({ "Name": "Pick", "Elements@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R0')"] }),
+    );
+    caught_up(&n);
+    std::thread::scope(|sc| {
+        let adder = n[0];
+        sc.spawn(move || {
+            for i in 0..12 {
+                adder.ok_soon(
+                    "PATCH",
+                    &format!("{SUBSETS}('Pick')"),
+                    json!({ "Elements@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('S{i}')")] }),
+                );
+            }
+        });
+        for (k, node) in n[1..].iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..12 {
+                    let body =
+                        if (j + k) % 2 == 0 { json!({ "Name": "Pick" }) } else { json!({ "Elements@odata.bind": [] }) };
+                    node.ok_soon("PATCH", &format!("{SUBSETS}('Pick')"), body);
+                }
+            });
+        }
+    });
+    converged(&n);
+    let mut got = names(n[0], &format!("{SUBSETS}('Pick')/Elements?$select=Name")).unwrap();
+    got.sort();
+    let mut want: Vec<String> = (0..12).map(|i| format!("S{i}")).chain(["R0".to_string()]).collect();
+    want.sort();
+    assert_eq!(got, want, "the subset's elements");
+    drop(n);
+    t.end();
+}
+
+/// Hazard: elements added to one private subset through every node at once
+/// (as for a public one: each change adds to the list the catalog holds):
+/// every element added is in the subset on every node.
+#[test]
+fn elements_added_to_a_private_subset_through_every_node_at_once_are_all_kept() {
+    const PRIVATE: &str = "/Dimensions('Region')/Hierarchies('Region')/PrivateSubsets";
+    let t = three(1);
+    let n = t.refs();
+    for i in 0..18 {
+        n[0].ok("POST", ELEMENTS, json!({ "Name": format!("S{i}"), "Type": "Numeric" }));
+    }
+    n[0].ok(
+        "POST",
+        PRIVATE,
+        json!({ "Name": "Mine", "Elements@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R0')"] }),
+    );
+    caught_up(&n);
+    std::thread::scope(|sc| {
+        for (i, node) in n.iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..6 {
+                    let e = format!("S{}", i * 6 + j);
+                    node.ok_soon(
+                        "PATCH",
+                        &format!("{PRIVATE}('Mine')"),
+                        json!({ "Elements@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('{e}')")] }),
+                    );
+                }
+            });
+        }
+    });
+    caught_up(&n);
+    let mut want: Vec<String> = (0..18).map(|i| format!("S{i}")).chain(["R0".to_string()]).collect();
+    want.sort();
+    for x in &n {
+        let mut got = names(x, &format!("{PRIVATE}('Mine')/Elements?$select=Name")).unwrap();
+        got.sort();
+        assert_eq!(got, want, "the private subset's elements on {}", x.http);
+    }
     drop(n);
     t.end();
 }
@@ -2930,7 +3020,6 @@ fn a_view_made_again_while_run_on_every_node() {
 /// (prolog through one, epilog through another; a change keeps the parts
 /// it does not name): neither change is lost on any node.
 #[test]
-#[ignore = "finding: a process PATCH sends the whole process as the asking node has it (SetProcess): a part changed at once through another node is put back"]
 fn two_parts_of_a_process_changed_through_two_nodes_at_once_are_both_kept() {
     let t = three(1);
     let n = t.refs();
@@ -2951,6 +3040,52 @@ fn two_parts_of_a_process_changed_through_two_nodes_at_once_are_both_kept() {
             line.contains(&format!("x = {round};")) && line.contains(&format!("y = {round};")),
             "round {round}: a change of the process was lost: {line}"
         );
+    }
+    drop(n);
+    t.end();
+}
+
+/// Hazard: a chore's frequency changed through one node while a task is
+/// added and it is activated or deactivated through two others, at once (a
+/// change keeps the settings it does not name and the tasks it does not
+/// add): no change is lost on any node.
+#[test]
+fn three_changes_of_a_chore_through_three_nodes_at_once_are_all_kept() {
+    let t = three(1);
+    let n = t.refs();
+    n[0].ok("POST", "/Processes", json!({ "Name": "Job", "PrologProcedure": "x = 0;" }));
+    n[0].ok(
+        "POST",
+        "/Chores",
+        json!({ "Name": "Daily", "StartTime": "2026-01-01T08:00:00Z", "Frequency": "P1DT00H00M00S", "Active": false,
+            "ExecutionMode": "SingleCommit", "Tasks": [{ "Process@odata.bind": "Processes('Job')" }] }),
+    );
+    caught_up(&n);
+    for round in 1..=6usize {
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                n[0].ok_soon("PATCH", "/Chores('Daily')", json!({ "Frequency": format!("P0DT0{round}H00M00S") }))
+            });
+            sc.spawn(|| {
+                n[1].ok_soon(
+                    "PATCH",
+                    "/Chores('Daily')",
+                    json!({ "Tasks": [{ "Process@odata.bind": "Processes('Job')" }] }),
+                )
+            });
+            sc.spawn(|| {
+                let action = if round % 2 == 1 { "tm1.Activate" } else { "tm1.Deactivate" };
+                n[2].ok_soon("POST", &format!("/Chores('Daily')/{action}"), json!({}))
+            });
+        });
+        caught_up(&n);
+        for x in &n {
+            let m = x.db().model();
+            let c = m.chore("Daily").unwrap();
+            assert_eq!(c.frequency_secs, round as u64 * 3600, "round {round}: the frequency on {}", x.http);
+            assert_eq!(c.tasks.len(), round + 1, "round {round}: the tasks on {}", x.http);
+            assert_eq!(c.active, round % 2 == 1, "round {round}: whether active on {}", x.http);
+        }
     }
     drop(n);
     t.end();

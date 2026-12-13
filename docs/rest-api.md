@@ -161,7 +161,7 @@ POST Cubes('}ElementAttributes_Period')/tm1.Update
 | `GET .../Hierarchies('h')/Subsets`, `.../Subsets('s')` | `Name`, `UniqueName`, `Expression` (null for static subsets), `Attributes` |
 | `POST .../Hierarchies('h')/Subsets` | Dynamic: `{"Name", "Expression": "<MDX set>"}`; static: `{"Name", "Elements@odata.bind": ["Dimensions('d')/Hierarchies('h')/Elements('e')", ...]}` |
 | `GET .../Subsets('s')/Elements` | Members of the subset, in order (dynamic subsets are evaluated) |
-| `PATCH .../Subsets('s')` | `Expression` replaces the definition; `Elements@odata.bind` adds to a static subset's elements (as in TM1). Answers with the subset |
+| `PATCH .../Subsets('s')` | `Expression` replaces the definition; `Elements@odata.bind` adds to a static subset's elements (as in TM1), to the list as it is when the change lands: elements added at once by others, through any node of a cluster, stay. Answers with the subset |
 | `DELETE .../Subsets('s')` | Deletes the subset |
 | `DELETE .../Subsets('s')/Elements('e')`, `.../Elements('e')/$ref` | Takes the element out of the subset (every time it is listed; `404` when it is not), never out of its dimension. `DELETE .../Subsets('s')/Elements/$ref` takes them all out. A subset of an expression lists its members from then on |
 | `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets |
@@ -508,7 +508,7 @@ the reference server, so a process reads it as a file.
 | --- | --- |
 | `GET Processes` | Processes by name (`$select`, `$filter`, `$top`, `$skip`, `$count`) |
 | `POST Processes` | Create: `Name`, `PrologProcedure`, `MetadataProcedure`, `DataProcedure`, `EpilogProcedure`, `HasSecurityAccess`, `DataSource`, `Parameters`, `Variables`. A duplicate name is `400`. |
-| `GET` / `PATCH` / `DELETE Processes('p')` | Definition / change (only the given properties) / delete |
+| `GET` / `PATCH` / `DELETE Processes('p')` | Definition / change (only the given properties, put into the process as it is when the change lands: properties changed at once by others, through any node of a cluster, stay) / delete |
 | `POST Processes('p')/tm1.ExecuteWithReturn` | Run: `{"Parameters": [{"Name", "Value"}]}`. Returns `201` with `ProcessExecuteStatusCode`; with `$expand=ErrorLogFile`, also the error log's `Filename` when there is one. |
 | `GET Processes('p')?$expand=ErrorLogs($select=Timestamp;$top=1)` | The process with the error logs of its runs |
 | `POST Processes('p')/tm1.Execute` | Run, `204` |
@@ -524,7 +524,7 @@ the reference server, so a process reads it as a file.
 * **Parameters.** A parameter without `Type` takes the type of its `Value`.
 * **Administrator only.** All process requests need administrator rights.
 
-| `GET` / `POST Chores`, `GET` / `PATCH` / `DELETE Chores('c')` | Chores: `Name`, `StartTime`, `DSTSensitive`, `Active`, `ExecutionMode`, `Frequency`, `Tasks` (`Step`, `Process@odata.bind`, `Parameters`); `$expand=Tasks($expand=Process)` |
+| `GET` / `POST Chores`, `GET` / `PATCH` / `DELETE Chores('c')` | Chores: `Name`, `StartTime`, `DSTSensitive`, `Active`, `ExecutionMode`, `Frequency`, `Tasks` (`Step`, `Process@odata.bind`, `Parameters`); `$expand=Tasks($expand=Process)`. A `PATCH`, `tm1.Activate`, `tm1.Deactivate` and `tm1.SetServerLocalStartTime` change only what they give (tasks given are appended), on the chore as it is when the change lands |
 | `GET Chores('c')/Tasks`, `Chores('c')/Tasks(n)` | A chore's tasks |
 | `POST Chores('c')/tm1.Execute` / `tm1.Activate` / `tm1.Deactivate` / `tm1.SetServerLocalStartTime` | Run now (`204`, or `500` when a task failed) / schedule / stop scheduling / set the start |
 | `POST Processes('p')/tm1.Debug` | Start a debugging run, paused (`201`, the context) |

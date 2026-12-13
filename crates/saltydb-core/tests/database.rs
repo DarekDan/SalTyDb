@@ -2118,3 +2118,101 @@ fn transactions_waiting_for_each_other_are_a_deadlock_one_of_them_ends() {
     first.unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "found at once, not after the lock wait");
 }
+
+/// Elements added to a subset, and parts of a process or chore changed, are
+/// applied to the object as it is when the change lands (what others put
+/// there meanwhile stays), and read back the same from the log; elements
+/// are not added to a dynamic subset, nor elements that are not there.
+#[test]
+fn changes_that_name_parts_keep_the_rest_as_it_is_when_they_land() {
+    use saltydb_core::ti::{ChorePatch, ChoreTask, Process, ProcessPatch};
+    let dir = tempfile::tempdir().unwrap();
+    let check = |db: &Database| {
+        let m = db.model();
+        let d = m.dimension("Region").unwrap();
+        let h = d.default_hierarchy().unwrap();
+        assert_eq!(h.subset("Pick").unwrap().elements, ["North", "South", "Total"]);
+        assert_eq!(m.private_subset("Admin", "Region", "Region", "Mine").unwrap().elements, ["Total", "North"]);
+        let p = m.process("Two").unwrap();
+        assert_eq!((p.prolog.as_str(), p.epilog.as_str(), p.data.as_str()), ("x = 2;", "y = 2;", "z = 0;"));
+        let c = m.chore("Daily").unwrap();
+        assert_eq!((c.active, c.frequency_secs, c.tasks.len()), (true, 60, 2));
+    };
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        build_sales(&db);
+        let sub = |name: &str, elements: &[&str]| Op::AddSubsetElements {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: name.into(),
+            elements: elements.iter().map(|e| e.to_string()).collect(),
+        };
+        db.execute(vec![Op::CreateSubset {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Pick".into(),
+            expression: None,
+            elements: vec!["North".into()],
+        }])
+        .unwrap();
+        db.execute(vec![sub("Pick", &["South"])]).unwrap();
+        db.execute(vec![sub("Pick", &["Total"])]).unwrap();
+        assert!(db.execute(vec![sub("Pick", &["Nowhere"])]).is_err(), "an element that is not there");
+        db.execute(vec![Op::CreateSubset {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Dyn".into(),
+            expression: Some("{[Region].[North]}".into()),
+            elements: Vec::new(),
+        }])
+        .unwrap();
+        assert!(db.execute(vec![sub("Dyn", &["South"])]).is_err(), "a dynamic subset");
+        assert!(db.execute(vec![sub("Gone", &["South"])]).is_err(), "a subset that is not there");
+        db.execute(vec![Op::CreatePrivateSubset {
+            user: "Admin".into(),
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Mine".into(),
+            expression: None,
+            elements: vec!["Total".into()],
+        }])
+        .unwrap();
+        db.execute(vec![Op::AddPrivateSubsetElements {
+            user: "Admin".into(),
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Mine".into(),
+            elements: vec!["North".into()],
+        }])
+        .unwrap();
+        let mut p = Process::new("Two");
+        (p.prolog, p.data, p.epilog) = ("x = 0;".into(), "z = 0;".into(), "y = 0;".into());
+        db.execute(vec![Op::SetProcess { process: p }]).unwrap();
+        let patch = |prolog: Option<&str>, epilog: Option<&str>| Op::PatchProcess {
+            name: "two".into(),
+            patch: ProcessPatch {
+                prolog: prolog.map(String::from),
+                epilog: epilog.map(String::from),
+                ..Default::default()
+            },
+        };
+        db.execute(vec![patch(Some("x = 2;"), None)]).unwrap();
+        db.execute(vec![patch(None, Some("y = 2;"))]).unwrap();
+        assert!(db.execute(vec![Op::PatchProcess { name: "None".into(), patch: ProcessPatch::default() }]).is_err());
+        let mut c = saltydb_core::ti::Chore::new("Daily", 0);
+        c.tasks.push(ChoreTask { process: "Two".into(), parameters: Vec::new() });
+        db.execute(vec![Op::SetChore { chore: c }]).unwrap();
+        let chore = |patch: ChorePatch| Op::PatchChore { name: "Daily".into(), patch };
+        db.execute(vec![chore(ChorePatch { active: Some(true), ..Default::default() })]).unwrap();
+        db.execute(vec![chore(ChorePatch { frequency_secs: Some(60), ..Default::default() })]).unwrap();
+        let task = |process: &str| ChoreTask { process: process.into(), parameters: Vec::new() };
+        db.execute(vec![chore(ChorePatch { add_tasks: vec![task("Two")], ..Default::default() })]).unwrap();
+        assert!(
+            db.execute(vec![chore(ChorePatch { add_tasks: vec![task("Nothing")], ..Default::default() })]).is_err(),
+            "a task of a process that is not there"
+        );
+        check(&db);
+    }
+    let db = Database::open(cfg(dir.path())).unwrap();
+    check(&db);
+}

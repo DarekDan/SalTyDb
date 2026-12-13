@@ -231,7 +231,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     if !updated.name.eq_ignore_ascii_case(&p.name) {
                         return Err(bad_request("A process cannot be renamed."));
                     }
-                    db.execute(vec![Op::SetProcess { process: updated.clone() }])?;
+                    db.execute(vec![Op::PatchProcess { name: p.name.clone(), patch: patch_of(&v, &updated) }])?;
                     let mut out = render(&updated);
                     prepend_context_map(&mut out, format!("{prefix}$metadata#Processes/$entity"));
                     Ok(Reply::json(200, Value::Object(out)))
@@ -697,6 +697,24 @@ fn parse(v: &Value, base: Option<&Process>) -> R<Process> {
         p.variables = list.iter().map(parse_variable).collect::<R<_>>()?;
     }
     Ok(p)
+}
+
+/// The parts of `updated` (`parse` of `v` over the process patched) that
+/// `v` gives: the change sent, applied to the process as the catalog holds
+/// it when it lands. (The whole process as this node had it put back parts
+/// changed meanwhile through other nodes.)
+fn patch_of(v: &Value, updated: &Process) -> ti::ProcessPatch {
+    let text = |k: &str, t: &String| v.get(k).and_then(Value::as_str).map(|_| t.clone());
+    ti::ProcessPatch {
+        has_security_access: v.get("HasSecurityAccess").and_then(Value::as_bool).map(|_| updated.has_security_access),
+        prolog: text("PrologProcedure", &updated.prolog),
+        metadata: text("MetadataProcedure", &updated.metadata),
+        data: text("DataProcedure", &updated.data),
+        epilog: text("EpilogProcedure", &updated.epilog),
+        data_source: v.get("DataSource").map(|_| updated.data_source.clone()),
+        parameters: v.get("Parameters").and_then(Value::as_array).map(|_| updated.parameters.clone()),
+        variables: v.get("Variables").and_then(Value::as_array).map(|_| updated.variables.clone()),
+    }
 }
 
 /// An unbound process definition (`ExecuteProcessWithReturn`); its name may

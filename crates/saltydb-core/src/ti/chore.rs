@@ -28,6 +28,43 @@ pub struct Chore {
     pub tasks: Vec<ChoreTask>,
 }
 
+/// The settings of a chore a change gives, and tasks it appends (`None`:
+/// kept as they are when the change lands, so settings changed meanwhile
+/// by others stay).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChorePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_sensitive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiple_commit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_secs: Option<u64>,
+    /// Appended to the chore's tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_tasks: Vec<ChoreTask>,
+}
+
+impl ChorePatch {
+    /// The given settings put into `c`, the tasks appended.
+    pub fn apply(&self, c: &mut Chore) {
+        fn put<T: Clone>(to: &mut T, from: &Option<T>) {
+            if let Some(v) = from {
+                *to = v.clone();
+            }
+        }
+        put(&mut c.start_ms, &self.start_ms);
+        put(&mut c.dst_sensitive, &self.dst_sensitive);
+        put(&mut c.active, &self.active);
+        put(&mut c.multiple_commit, &self.multiple_commit);
+        put(&mut c.frequency_secs, &self.frequency_secs);
+        c.tasks.extend(self.add_tasks.iter().cloned());
+    }
+}
+
 impl Chore {
     pub fn new(name: &str, start_ms: i64) -> Chore {
         Chore {

@@ -3004,6 +3004,7 @@ fn the_catalog_leader_killed_while_elements_are_added_and_written() {
 fn the_shard_leader_killed_while_elements_are_added_and_written() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 3, 10);
+    // (The shard's leader, whether or not it leads the catalog too.)
     let (_, victim) = fleet.leaders_of("K1");
     let made = elements_while(&fleet, &fleet.others(victim), "X", "K1", 1500, || {
         std::thread::sleep(Duration::from_millis(300));

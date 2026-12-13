@@ -447,7 +447,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     return Err(Error::not_found("Cube", cube.clone()));
                 }
             }
-            Op::CreatePrivateSubset { user, dimension, .. } | Op::DeletePrivateSubset { user, dimension, .. } => {
+            Op::CreatePrivateSubset { user, dimension, .. }
+            | Op::DeletePrivateSubset { user, dimension, .. }
+            | Op::AddPrivateSubsetElements { user, dimension, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {
                     return Err(denied("63", "ObjectSecurityNoAdminRights"));
                 }

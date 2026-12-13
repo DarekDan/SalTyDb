@@ -6,5 +6,5 @@
 pub mod chore;
 pub mod process;
 
-pub use chore::{Chore, ChoreTask};
-pub use process::{DataSource, ParamValue, Parameter, Process, SourceValue, VarKind, Variable};
+pub use chore::{Chore, ChorePatch, ChoreTask};
+pub use process::{DataSource, ParamValue, Parameter, Process, ProcessPatch, SourceValue, VarKind, Variable};

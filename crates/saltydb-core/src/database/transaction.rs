@@ -1644,6 +1644,9 @@ pub(super) fn audit_of(op: &Op) -> Option<(&'static str, String, String)> {
         Op::DeleteSubset { dimension, hierarchy, name } => {
             ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset deleted".into())
         }
+        Op::AddSubsetElements { dimension, hierarchy, name, .. } => {
+            ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset saved".into())
+        }
         Op::CreateCube { name, .. } => ("Cube", name.clone(), "Cube created".into()),
         Op::DeleteCube { name } => ("Cube", name.clone(), "Cube deleted".into()),
         Op::SetRules { cube, rules } => {
@@ -1652,8 +1655,10 @@ pub(super) fn audit_of(op: &Op) -> Option<(&'static str, String, String)> {
         Op::CreateView { cube, view } => ("View", format!("{cube}:{}", view.name), "View saved".into()),
         Op::DeleteView { cube, name } => ("View", format!("{cube}:{name}"), "View deleted".into()),
         Op::SetProcess { process } => ("Process", process.name.clone(), "Process saved".into()),
+        Op::PatchProcess { name, .. } => ("Process", name.clone(), "Process saved".into()),
         Op::DeleteProcess { name } => ("Process", name.clone(), "Process deleted".into()),
         Op::SetChore { chore } => ("Chore", chore.name.clone(), "Chore saved".into()),
+        Op::PatchChore { name, .. } => ("Chore", name.clone(), "Chore saved".into()),
         Op::DeleteChore { name } => ("Chore", name.clone(), "Chore deleted".into()),
         Op::CreateUser { name, .. } => ("User", name.clone(), "User created".into()),
         Op::UpdateUser { name, password_hash, .. } => (
