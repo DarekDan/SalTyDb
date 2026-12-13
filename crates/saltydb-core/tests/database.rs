@@ -2146,6 +2146,7 @@ fn changes_that_name_parts_keep_the_rest_as_it_is_when_they_land() {
             hierarchy: "Region".into(),
             name: name.into(),
             elements: elements.iter().map(|e| e.to_string()).collect(),
+            at: None,
         };
         db.execute(vec![Op::CreateSubset {
             dimension: "Region".into(),
@@ -2255,12 +2256,14 @@ fn removals_from_subsets_and_view_changes_keep_the_rest_as_it_is_when_they_land(
             hierarchy: "Region".into(),
             name: name.into(),
             elements: elements.map(names),
+            at: None,
         };
         let add = |name: &str, elements: &[&str]| Op::AddSubsetElements {
             dimension: "Region".into(),
             hierarchy: "Region".into(),
             name: name.into(),
             elements: names(elements),
+            at: None,
         };
         db.execute(vec![create("Pick", None, &["North", "Total", "north"])]).unwrap();
         // (Added after the removal was asked for, before it lands: kept.)
@@ -2341,6 +2344,126 @@ fn removals_from_subsets_and_view_changes_keep_the_rest_as_it_is_when_they_land(
         assert!(db.execute(vec![patch("None", ViewPatch::default())]).is_err(), "a view that is not there");
         let mdx = "SELECT {[Measure].[Units]} ON 0 FROM [Sales]";
         db.execute(vec![patch("Q", ViewPatch { mdx: Some(mdx.into()), ..Default::default() })]).unwrap();
+        check(&db);
+    }
+    let db = Database::open(cfg(dir.path())).unwrap();
+    check(&db);
+}
+
+/// Elements put into a static subset at a place (as a process's
+/// `SubsetElementInsert` does) and one listing taken out at a place (its
+/// `SubsetElementDelete`) land on the list as it is then: a place past the
+/// end is the end, and the listing taken out is the one at the place or,
+/// where the list changed, the nearest one (none left: nothing). A view's
+/// data source settings change alone, and a change that leaves out the
+/// view's elements that are no more takes it where one naming them is
+/// refused. All read back the same from the log.
+#[test]
+fn subset_changes_at_a_place_and_view_source_settings_land_on_the_object_as_it_is() {
+    use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind, ViewPatch};
+    let dir = tempfile::tempdir().unwrap();
+    let check = |db: &Database| {
+        let m = db.model();
+        let h = m.dimension("Region").unwrap().default_hierarchy().unwrap();
+        assert_eq!(h.subset("Pick").unwrap().elements, ["South", "North"]);
+        let c = m.cube("Sales").unwrap();
+        let ViewKind::Native(n) = &m.view(c, "V").unwrap().kind else { panic!("a native view") };
+        let x = n.extract;
+        assert_eq!(
+            (x.skip_zeroes, x.skip_calcs, x.skip_rule_values, x.skip_consolidated_strings),
+            (false, true, true, true)
+        );
+        assert!(n.suppress_empty_rows);
+        assert_eq!(n.rows[0].subset, SubsetRef::Elements(vec!["North".into()]));
+    };
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        build_sales(&db);
+        let names = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let add = |elements: &[&str], at: Option<usize>| Op::AddSubsetElements {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Pick".into(),
+            elements: names(elements),
+            at,
+        };
+        let remove = |elements: Option<&[&str]>, at: Option<usize>| Op::RemoveSubsetElements {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Pick".into(),
+            elements: elements.map(names),
+            at,
+        };
+        let pick = |db: &Database| {
+            let m = db.model();
+            m.dimension("Region").unwrap().default_hierarchy().unwrap().subset("Pick").unwrap().elements.clone()
+        };
+        db.execute(vec![Op::CreateSubset {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Pick".into(),
+            expression: None,
+            elements: names(&["North", "South"]),
+        }])
+        .unwrap();
+        db.execute(vec![add(&["Total"], Some(1))]).unwrap();
+        assert_eq!(pick(&db), ["North", "Total", "South"]);
+        db.execute(vec![add(&["North"], Some(99))]).unwrap();
+        db.execute(vec![add(&["South"], Some(0))]).unwrap();
+        assert_eq!(pick(&db), ["South", "North", "Total", "South", "North"]);
+        db.execute(vec![remove(Some(&["North"]), Some(4))]).unwrap();
+        assert_eq!(pick(&db), ["South", "North", "Total", "South"]);
+        // (Listed at 0 and 3: the one nearer 2 goes.)
+        db.execute(vec![remove(Some(&["south"]), Some(2))]).unwrap();
+        assert_eq!(pick(&db), ["South", "North", "Total"]);
+        db.execute(vec![remove(Some(&["Total"]), Some(0))]).unwrap();
+        // (Taken out meanwhile: nothing to take.)
+        db.execute(vec![remove(Some(&["Total"]), Some(0))]).unwrap();
+        assert_eq!(pick(&db), ["South", "North"]);
+        assert!(db.execute(vec![remove(Some(&["South", "North"]), Some(0))]).is_err(), "two at one place");
+        assert!(db.execute(vec![remove(None, Some(0))]).is_err(), "all at one place");
+        assert!(db.execute(vec![add(&["Nowhere"], Some(0))]).is_err(), "an element that is not there");
+        db.execute(vec![crate::add("Region", "Temp", ElementType::Numeric)]).unwrap();
+        let axis = |d: &str, subset: SubsetRef| ViewAxis { dimension: d.into(), hierarchy: d.into(), subset };
+        let native = NativeView {
+            columns: vec![axis("Month", SubsetRef::Expression("{[Month].[Month].Members}".into()))],
+            rows: vec![axis("Region", SubsetRef::Elements(names(&["North", "Temp"])))],
+            titles: Vec::new(),
+            suppress_empty_columns: false,
+            suppress_empty_rows: false,
+            format_string: String::new(),
+            extract: Default::default(),
+        };
+        db.execute(vec![
+            Op::CreateView { cube: "Sales".into(), view: View { name: "V".into(), kind: ViewKind::Native(native) } },
+            Op::CreateView {
+                cube: "Sales".into(),
+                view: View {
+                    name: "Q".into(),
+                    kind: ViewKind::Mdx { mdx: "SELECT {[Measure].[Sales]} ON 0 FROM [Sales]".into() },
+                },
+            },
+        ])
+        .unwrap();
+        let patch = |name: &str, patch: ViewPatch| Op::PatchView { cube: "Sales".into(), name: name.into(), patch };
+        db.execute(vec![patch("V", ViewPatch { skip_zeroes: Some(false), ..Default::default() })]).unwrap();
+        db.execute(vec![patch("V", ViewPatch { skip_rule_values: Some(true), ..Default::default() })]).unwrap();
+        db.execute(vec![patch("V", ViewPatch { skip_consolidated_strings: Some(true), ..Default::default() })])
+            .unwrap();
+        db.execute(vec![patch("V", ViewPatch { skip_calcs: Some(true), ..Default::default() })]).unwrap();
+        assert!(
+            db.execute(vec![patch("Q", ViewPatch { skip_zeroes: Some(false), ..Default::default() })]).is_err(),
+            "source settings of an MDX view"
+        );
+        db.execute(vec![Op::DeleteElement {
+            dimension: "Region".into(),
+            hierarchy: String::new(),
+            name: "Temp".into(),
+        }])
+        .unwrap();
+        let rows = || ViewPatch { suppress_empty_rows: Some(true), ..Default::default() };
+        assert!(db.execute(vec![patch("V", rows())]).is_err(), "a view naming an element that is no more");
+        db.execute(vec![patch("V", ViewPatch { drop_missing: true, ..rows() })]).unwrap();
         check(&db);
     }
     let db = Database::open(cfg(dir.path())).unwrap();

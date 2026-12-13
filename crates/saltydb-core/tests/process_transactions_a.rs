@@ -1740,3 +1740,92 @@ fn a_cell_written_a_thousand_times_in_one_run() {
     let got = ["n1", "n2", "All Depots"].map(|d| num(&db, "Stock", &[d, "Units"]));
     assert_eq!((got, text(&db, "Stock", &["n1", "Note"])), ([1000.0, 1020.0, 2050.0], "1000".into()));
 }
+
+/// Hazard: a run's subset and view functions made the subset or view again
+/// whole from the run's copy, so a change committed by another writer
+/// while the run went on (an element put into the subset, another part of
+/// the view) was dropped when the run committed. Each is a change of its
+/// own now, made to the object as it is at the commit: both are kept. The
+/// run reads its own changes, and a run that fails leaves the objects as
+/// they were.
+#[test]
+fn subset_and_view_changes_of_a_run_keep_what_others_committed_meanwhile() {
+    use saltydb_core::view::{SubsetRef, ViewAxis, ViewKind, ViewPatch};
+    let db = open();
+    let subset = |name: &str, elements: &[&str]| Op::CreateSubset {
+        dimension: "Depot".into(),
+        hierarchy: "Depot".into(),
+        name: name.into(),
+        expression: None,
+        elements: elements.iter().map(|e| e.to_string()).collect(),
+    };
+    let add = |name: &str, e: &str| Op::AddSubsetElements {
+        dimension: "Depot".into(),
+        hierarchy: "Depot".into(),
+        name: name.into(),
+        elements: vec![e.into()],
+        at: None,
+    };
+    db.execute(vec![subset("Keep", &["s2"]), subset("Listed", &["n1"])]).unwrap();
+    let elements = |name: &str| {
+        let m = db.model();
+        m.dimension("Depot").unwrap().default_hierarchy().unwrap().subset(name).unwrap().elements.clone()
+    };
+    let board = || {
+        let m = db.model();
+        let ViewKind::Native(n) = &m.view(m.cube("Stock").unwrap(), "Board").unwrap().kind else { panic!("native") };
+        n.clone()
+    };
+    let changes = "SubsetElementInsert('Depot', 'Pick', 'n2', 2); SubsetElementDelete('Depot', 'Pick', 1);\n\
+                   SubsetIsAllSet('Depot', 'Keep', 0); SubsetMDXSet('Depot', 'Listed', '');\n\
+                   ViewRowSuppressZeroesSet('Stock', 'Board', 1); ViewExtractSkipCalcsSet('Stock', 'Board', 0);\n\
+                   ViewRowDimensionSet('Stock', 'Board', 'Depot', 1);\n\
+                   ASCIIOutput('seen.txt', NumberToString(SubsetGetSize('Depot', 'Pick')), SubsetGetElementName('Depot', 'Pick', 1), SubsetGetElementName('Depot', 'Pick', 2));";
+    let before = board();
+    let o = run(&db, &prolog(&format!("{changes}\nProcessError;")));
+    assert_eq!(o.status, Status::Aborted, "{:?}", lines(&o));
+    assert_eq!(seen(&db), "2,n2,s1", "what the run read of its own changes");
+    assert_eq!((elements("Pick"), board()), (vec!["n1".to_string(), "s1".to_string()], before), "a run that failed");
+
+    let mut p = prolog(&format!("{changes}\nASCIIOutput('ready.txt', 'x');"));
+    p.epilog = "i = 0;\nWHILE(FileExists('go.txt') = 0 & i < 2000);\n Sleep(5); i = i + 1;\nEND;".into();
+    let (inner, dir) = (db.db.clone(), db.dir.path().to_path_buf());
+    let worker = std::thread::spawn(move || ti::execute_definition(&inner, &p, &[], &env(&dir)).map(|o| o.status));
+    eventually("the run's changes", || db.dir.path().join("ready.txt").exists());
+    // (Committed while the run waits in its Epilog.)
+    let measure = ViewAxis {
+        dimension: "Measure".into(),
+        hierarchy: "Measure".into(),
+        subset: SubsetRef::Expression("{TM1SUBSETALL([Measure].[Measure])}".into()),
+    };
+    let patch = ViewPatch {
+        columns: Some(vec![measure.clone()]),
+        suppress_empty_columns: Some(true),
+        skip_zeroes: Some(false),
+        ..ViewPatch::default()
+    };
+    db.execute(vec![
+        add("Pick", "s2"),
+        add("Keep", "n1"),
+        add("Listed", "s2"),
+        Op::PatchView { cube: "Stock".into(), name: "Board".into(), patch },
+    ])
+    .unwrap();
+    std::fs::write(db.dir.path().join("go.txt"), "go").unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), Status::CompletedSuccessfully);
+    assert_eq!(seen(&db), "2,n2,s1");
+    assert_eq!(elements("Pick"), ["n2", "s1", "s2"], "the run's insert and delete, and the element added meanwhile");
+    assert_eq!(elements("Keep"), ["s2", "n1"], "SubsetIsAllSet(0) of a list");
+    assert_eq!(elements("Listed"), ["n1", "s2"], "SubsetMDXSet('') of a list");
+    let n = board();
+    let depot = |n: &saltydb_core::view::NativeView| n.rows.iter().map(|a| a.dimension.clone()).collect::<Vec<_>>();
+    assert_eq!(depot(&n), ["Depot"], "the run moved Depot to the rows");
+    assert_eq!(n.columns, [measure], "Measure moved to the columns meanwhile");
+    assert!(n.titles.is_empty());
+    let x = n.extract;
+    assert_eq!(
+        (n.suppress_empty_rows, n.suppress_empty_columns, x.skip_calcs, x.skip_zeroes),
+        (true, true, false, false),
+        "the run's settings and those changed meanwhile"
+    );
+}

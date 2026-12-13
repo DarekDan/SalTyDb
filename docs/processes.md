@@ -287,6 +287,15 @@ sandboxes commits the same way. A model change of the run that conflicts with on
 meanwhile (the same element added by both, say) fails the commit by name, and nothing of the run is
 committed.
 
+The subset and view functions change only what they set, as the object is at the commit, so what
+other writers changed meanwhile stays: `SubsetElementInsert` puts its element in at its place in
+the list as it is then (a place past the end: the end), `SubsetElementDelete` takes out the
+listing at its place (where the list has changed, the listing of that element nearest it; none
+left: nothing), `SubsetDeleteAllElements` empties the list, `SubsetIsAllSet` cleared and an empty
+`SubsetMDXSet` leave a list as it is, and the view functions set only the part they name (an axis
+function gives the axis the dimension goes to, whole; the dimension is taken off the others). A
+subset made dynamic, or a dynamic one made a list, is made again whole.
+
 On a cluster the run ends as on one node. Its model changes, writes of attribute and control
 cubes, writes into sandboxes, annotations and holds go to the catalog as one entry, in the order
 the run made them, each write with the names of the elements it named; the catalog stages them on

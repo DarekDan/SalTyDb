@@ -104,9 +104,23 @@ pub struct ViewPatch {
     pub suppress_empty_rows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_string: Option<String>,
+    /// What the view gives as a process's data source (`ViewExtract`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_zeroes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_calcs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_rule_values: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_consolidated_strings: Option<bool>,
     /// The view made an MDX view of this query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mdx: Option<String>,
+    /// A native view's elements that are no more are left out of it (as
+    /// the view functions of a process keep a view) before it is checked;
+    /// otherwise a view naming one is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_missing: bool,
 }
 
 impl ViewPatch {
@@ -118,6 +132,10 @@ impl ViewPatch {
             || self.suppress_empty_columns.is_some()
             || self.suppress_empty_rows.is_some()
             || self.format_string.is_some()
+            || self.skip_zeroes.is_some()
+            || self.skip_calcs.is_some()
+            || self.skip_rule_values.is_some()
+            || self.skip_consolidated_strings.is_some()
     }
 
     /// The given parts put into `v` (parts of a native view into an MDX view,
@@ -160,6 +178,17 @@ impl ViewPatch {
         }
         if let Some(f) = &self.format_string {
             n.format_string = f.clone();
+        }
+        let x = &mut n.extract;
+        for (to, given) in [
+            (&mut x.skip_zeroes, self.skip_zeroes),
+            (&mut x.skip_calcs, self.skip_calcs),
+            (&mut x.skip_rule_values, self.skip_rule_values),
+            (&mut x.skip_consolidated_strings, self.skip_consolidated_strings),
+        ] {
+            if let Some(b) = given {
+                *to = b;
+            }
         }
         if n.columns.is_empty() && n.rows.is_empty() && n.titles.is_empty() {
             return Err(Error::invalid(format!("View '{}' would have no axis", v.name)));

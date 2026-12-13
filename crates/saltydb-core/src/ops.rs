@@ -703,22 +703,31 @@ pub enum Op {
     },
     /// Appends elements to a public static subset, as the subset is when
     /// the change lands (elements others added meanwhile stay; a list made
-    /// where the change was asked for dropped them).
+    /// where the change was asked for dropped them). `at`: put in before
+    /// the listing at that index (0-based) of the list as it is then, at
+    /// the end where the list is shorter.
     AddSubsetElements {
         dimension: String,
         hierarchy: String,
         name: String,
         elements: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<usize>,
     },
     /// Takes elements out of a public static subset (every time each is
     /// listed; `None`: all of them), as the subset is when the change
     /// lands (elements others added meanwhile stay; a list made where the
-    /// change was asked for dropped them).
+    /// change was asked for dropped them). `at`, with one element given:
+    /// only its listing at that index (0-based), or, where the list has
+    /// changed since, its listing nearest that index (none left: nothing
+    /// is taken out).
     RemoveSubsetElements {
         dimension: String,
         hierarchy: String,
         name: String,
         elements: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<usize>,
     },
     DeleteAttribute {
         dimension: String,
