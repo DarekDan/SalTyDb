@@ -200,7 +200,7 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
         _ => out.extend(full),
     }
     for (prop, nested) in expand_items(node, opts)? {
-        if let (Node::Tuple(axis, i), "Members") = (node, prop) {
+        if let (Node::Tuple(axis, i, _), "Members") = (node, prop) {
             if let Some(members) = tuple_members(axis.tuples.at(*i), &nested) {
                 out.insert(prop.to_string(), members);
                 continue;
@@ -506,7 +506,7 @@ pub(super) fn write_items(
             w.write_all(if first { b"{}" } else { b"}" })?;
             continue;
         }
-        if let (Some((ordinal, wanted)), Node::Tuple(axis, at)) = (&tuples, n) {
+        if let (Some((ordinal, wanted)), Node::Tuple(axis, at, _)) = (&tuples, n) {
             match (ordinal, wanted) {
                 (true, Some(_)) => write!(w, "{{\"Ordinal\":{at},\"Members\":")?,
                 (false, Some(_)) => w.write_all(b"{\"Members\":")?,
@@ -745,7 +745,7 @@ fn write_expansions(
         // The members of a tuple, straight from the axis where that covers
         // the request (as `render_entity` does): a long axis written as it
         // is sent made a node and its properties for every member.
-        if let (Node::Tuple(axis, i), "Members") = (node, prop) {
+        if let (Node::Tuple(axis, i, _), "Members") = (node, prop) {
             if let Some(members) = tuple_members(axis.tuples.at(*i), nested) {
                 write!(w, "{key}:")?;
                 serde_json::to_writer(&mut *w, &members)?;
@@ -1005,6 +1005,11 @@ pub(crate) fn select_expand_context(t: &str, opts: &QueryOptions, depth: usize) 
     let declared = declared_props(t);
     if !declared.is_empty() {
         items.sort_by_key(|s| declared.iter().position(|d| d.eq_ignore_ascii_case(s)).unwrap_or(usize::MAX));
+    }
+    // Every property selected: `*` in the context, as on the reference
+    // server (`Elements(*)`).
+    if opts.select.as_ref().is_some_and(|s| s.iter().any(|x| x == "*")) {
+        items.insert(0, "*".into());
     }
     let mut navs = Vec::new();
     if let Ok(expands) = expand_items_for(t, opts) {

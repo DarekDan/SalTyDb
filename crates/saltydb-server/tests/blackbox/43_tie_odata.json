@@ -1753,7 +1753,7 @@
       "method": "GET",
       "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements?$select=Name&$top=1&$count=false",
       "tie": true,
-      "knownGap": "$count=false counts on the reference server",
+      "knownGap": "$count=false counts on the reference server; not here (a deliberate deviation)",
       "expect": {
         "status": 200,
         "body": {
@@ -1825,7 +1825,7 @@
       "method": "GET",
       "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Elements?$select=*&$filter=Name eq 'fig'",
       "tie": true,
-      "knownGap": "$select=* shows the caption only of the attributes, and * in the context, on the reference server",
+      "knownGap": "$select=* shows the caption only of the attributes on the reference server; every attribute here (a deliberate deviation)",
       "expect": {
         "status": 200,
         "body": {
@@ -2182,7 +2182,7 @@
       "method": "GET",
       "path": "/api/v1/Dimensions('zzTieP')/Hierarchies('zzTieP')/Members?$select=Name&$filter=Element/Type eq 'Consolidated'",
       "tie": true,
-      "knownGap": "A filter of members by their Element finds none on the reference server",
+      "knownGap": "A filter of members by their Element finds none on the reference server; refused here (a deliberate deviation)",
       "expect": {
         "status": 200,
         "body": {
@@ -2650,7 +2650,6 @@
         "Bogus": 1
       },
       "tie": true,
-      "knownGap": "Accepted here, 400 or 404 on the reference server",
       "expect": {
         "status": 400,
         "body": {

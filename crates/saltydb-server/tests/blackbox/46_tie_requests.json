@@ -702,7 +702,6 @@
       "method": "GET",
       "path": "/api/v1/Cellsets('{{cs}}')/Axes(1)/Tuples(3)?$expand=Members($select=Name)",
       "tie": true,
-      "knownGap": "The context of a tuple names no cellset",
       "expect": {
         "status": 200,
         "body": {
