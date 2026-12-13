@@ -139,6 +139,32 @@ fn least_peak<R>(mut f: impl FnMut() -> R) -> (R, usize) {
 
 const MB: f64 = (1 << 20) as f64;
 
+/// A collection is written as it is sent, however short: a list of 1,500
+/// elements was made into a tree of values eight times its text, then
+/// written out beside it.
+#[test]
+fn a_short_collection_is_written_as_it_is_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let path = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$expand=Parents";
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, path, None));
+    assert_eq!(status, 200);
+    let (_, v) = json_of("GET", api, path, None);
+    let value = v["value"].as_array().unwrap();
+    assert_eq!(value.len(), 1500);
+    assert_eq!((&value[1]["Name"], &value[1]["Parents"]), (&json!("Element number 1"), &json!([])), "{}", value[1]);
+    // (Not where an expansion may fail half way: a tree, as before.)
+    let filtered = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$expand=Parents($filter=Name ne 'x')";
+    let (_, tree) = least_peak(|| send("GET", api, filtered, None));
+    println!(
+        "1,500 elements: {:.2} MB sent, peak {:.2} MB (as a tree: {:.2} MB)",
+        bytes as f64 / MB,
+        peak as f64 / MB,
+        tree as f64 / MB
+    );
+    assert!(peak < 2 * bytes && peak < tree / 2, "{peak} bytes held to send {bytes} (as a tree: {tree})");
+}
+
 /// A `$batch` of reads holds each response once: they were copied out of
 /// their replies while the replies were held (all of a stretch of reads
 /// run side by side at once), and put whole into one tree that was then

@@ -25,6 +25,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Rules: the feeders section of a rules text is read (one that does not read still fails the rules) but no longer kept as tokens while the rules are compiled or compared.
 - Server: a reply held in memory and sent uncompressed (or too small to compress) is moved into the response, not copied: a large text or document body and its copy were held together until it was sent.
 - REST: a `$batch` answer is streamed, a response at a time, each response's body moved out of its reply: the bodies were copied out of their replies while those were held (a stretch of reads run side by side all at once), then put into one tree written out as text beside it. A batch of twenty lists of 1,500 elements held 130 MB at most, now 66 MB.
+- REST: collections are written as they are sent whatever their length (not views, the compact format, or an expansion with a `$filter` of its own): one under 50,000 entities was made into a tree of values first, then written out as text beside it. A list of 1,500 elements held 3.8 MB at most to send 0.34 MB, now 0.37 MB.
 
 ## 0.9.0-beta.23
 

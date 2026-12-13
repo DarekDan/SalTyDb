@@ -1995,7 +1995,7 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         out.insert("@odata.count".into(), total.into());
     }
     let shown = total.saturating_sub(opts.skip.unwrap_or(0)).min(opts.top.unwrap_or(usize::MAX));
-    let reply = if written_as_sent(model, &items, shown, opts) {
+    let reply = if written_as_sent(model, &items, shown, opts) || list_written_as_sent(&items, opts) {
         stream_items(model, items, opts, Value::Object(out))?
     } else {
         out.insert("value".into(), Value::Array(render_filtered(model, &items, opts)?));
