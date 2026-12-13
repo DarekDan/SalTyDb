@@ -154,8 +154,9 @@ starts at the position its database holds and is sent the snapshot again. Entrie
 the snapshot meanwhile (a leader elected during the install sends them) are acknowledged only once
 the install is done: those a node stopped half way cuts at its start were never counted toward a
 commit. Until then the node's member of that group takes nothing more (the consensus library
-waits for each append to be acknowledged) and refuses the group's consensus messages at once;
-its leader tries again after a pause. A shard group with no other member to make up a quorum
+waits for each append to be acknowledged) and refuses the group's consensus messages at once
+(told by a flag kept beside the group, read without a lock by every message); its leader tries
+again after a pause. A shard group with no other member to make up a quorum
 with its leader takes no writes until the install is done (seconds to minutes for a large
 shard). A node stopped meanwhile refuses the entries held and stops at once. The parts it took
 as run files before the checkpoint naming them are listed first (`runs.unnamed`, see

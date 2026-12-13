@@ -195,8 +195,9 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             }
         }
     });
+    let held = log_of_group.held_flag();
     cluster.logs.lock().insert((db.name().to_string(), group), log_of_group);
-    cluster.groups.write().insert((db.name().to_string(), group), raft);
+    cluster.groups.write().insert((db.name().to_string(), group), (raft, held));
     Ok(())
 }
 
@@ -238,9 +239,16 @@ async fn watch_log_size(raft: Raft, log: LogStore, after: u64) {
 
 /// The group a consensus message is for, started here if it is not yet (a
 /// node added to a shard group hears from its leader first).
-pub(super) fn raft_for(registry: &Weak<Registry>, cluster: &Cluster, db: &str, group: Group) -> Result<Raft> {
-    if let Some(r) = cluster.raft(db, group) {
-        return Ok(r);
+/// A group's consensus, started here if it is not yet, with its log's flag
+/// of entries held (see `Cluster::refuse_while_held`).
+pub(super) fn raft_for(
+    registry: &Weak<Registry>,
+    cluster: &Cluster,
+    db: &str,
+    group: Group,
+) -> Result<(Raft, Arc<AtomicBool>)> {
+    if let Some(g) = cluster.group(db, group) {
+        return Ok(g);
     }
     let database = cluster.database(registry, db)?;
     // A shard's group is started here only once the database keeps the
@@ -255,7 +263,7 @@ pub(super) fn raft_for(registry: &Weak<Registry>, cluster: &Cluster, db: &str, g
     }
     let this = cluster.this.lock().upgrade().ok_or_else(|| io_err("cluster stopped"))?;
     start_group(&this, &database, group, false)?;
-    cluster.raft(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
+    cluster.group(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
 }
 
 pub(super) fn serve(
@@ -348,8 +356,8 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
     let _permit = admission.as_ref().zip(admitted).map(|(a, read)| a.enter(read));
     Ok(match msg {
         Msg::Append { db, group, req } => {
-            let raft = raft_for(registry, cluster, &db, group)?;
-            cluster.refuse_while_held(&db, group)?;
+            let (raft, held) = raft_for(registry, cluster, &db, group)?;
+            Cluster::refuse_while_held(&held, &db, group)?;
             // Word from the leader only once the consensus has taken the
             // request as its leader's (a heartbeat of an old term, refused
             // with a higher vote, is not): taken as sent when it came, and
@@ -368,16 +376,16 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             }
         }
         Msg::Vote { db, group, req } => {
-            let raft = raft_for(registry, cluster, &db, group)?;
-            cluster.refuse_while_held(&db, group)?;
+            let (raft, held) = raft_for(registry, cluster, &db, group)?;
+            Cluster::refuse_while_held(&held, &db, group)?;
             match cluster.run(async move { raft.vote(req).await })? {
                 Ok(r) => Msg::VoteOk(r),
                 Err(e) => return Err(io_err(e)),
             }
         }
         Msg::Snapshot { db, group, req } => {
-            let raft = raft_for(registry, cluster, &db, group)?;
-            cluster.refuse_while_held(&db, group)?;
+            let (raft, held) = raft_for(registry, cluster, &db, group)?;
+            Cluster::refuse_while_held(&held, &db, group)?;
             match cluster.run(async move { raft.install_snapshot(req).await })? {
                 Ok(r) => Msg::SnapshotOk(r),
                 Err(e) => return Err(io_err(e)),

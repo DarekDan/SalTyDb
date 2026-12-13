@@ -29,6 +29,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
@@ -539,6 +540,8 @@ pub struct LogStore {
     saving: Arc<Mutex<()>>,
     /// What the log may purge for good (see [`Purging`]).
     purging: Arc<Mutex<Purging>>,
+    /// `Purging::holding`, read without its lock.
+    holding: Arc<AtomicBool>,
 }
 
 /// A purge is made durable only up to what the state machine has made
@@ -570,6 +573,9 @@ struct Purging {
     /// The group stops: nothing more is held (the consensus runtime waits
     /// for each append to be told, and its shutdown with it).
     stopped: bool,
+    /// Whether `held` has any (changed with it, under the same lock): read
+    /// without a lock on every consensus message (see `LogStore::held_flag`).
+    holding: Arc<AtomicBool>,
 }
 
 /// Tells the consensus library that entries appended are kept.
@@ -579,6 +585,7 @@ impl Purging {
     /// The purge that waited is recorded: the entries after it are told.
     fn settled(&mut self) {
         self.deferred = None;
+        self.holding.store(false, Ordering::Release);
         for ack in self.held.drain(..) {
             ack(Ok(()));
         }
@@ -587,6 +594,7 @@ impl Purging {
     /// The entries held are told they are not kept (the purge before them
     /// will not be recorded on this run).
     fn refuse_held(&mut self, why: &str) {
+        self.holding.store(false, Ordering::Release);
         for ack in self.held.drain(..) {
             ack(Err(std::io::Error::other(why.to_string())));
         }
@@ -698,8 +706,10 @@ impl LogStore {
         if last_log_id.is_none() {
             last_log_id = last_purged;
         }
+        let holding = Arc::new(AtomicBool::new(false));
         Ok(LogStore {
-            purging: Arc::default(),
+            purging: Arc::new(Mutex::new(Purging { holding: holding.clone(), ..Purging::default() })),
+            holding,
             saving: Arc::new(Mutex::new(())),
             staged: Arc::new(Staged::new(dir.join("staged"))),
             inner: Arc::new(Mutex::new(LogInner {
@@ -859,6 +869,7 @@ impl LogStore {
             ack(Err(std::io::Error::other("the group stops while a snapshot's install is under way")));
         } else {
             purging.held.push(ack);
+            purging.holding.store(true, Ordering::Release);
         }
     }
 
@@ -868,7 +879,14 @@ impl LogStore {
     /// for a large snapshot's install. Consensus messages for the group are
     /// refused meanwhile, not queued behind it (see `serve::handle`).
     pub fn holds_acks(&self) -> bool {
-        !self.purging.lock().held.is_empty()
+        self.holding.load(Ordering::Acquire)
+    }
+
+    /// Whether entries appended wait to be acknowledged (see `holds_acks`),
+    /// as a flag read without a lock: a consensus message (every heartbeat
+    /// and replicated write) looks at it before it is handed to the group.
+    pub fn held_flag(&self) -> Arc<AtomicBool> {
+        self.holding.clone()
     }
 
     /// Tests: a purge taken during a snapshot's install (the install not
@@ -1681,8 +1699,10 @@ mod tests {
         log.purge_as_far_as_safe(id(4)).unwrap();
         let held = append_told(&log, vec![entry(1, 6)]);
         assert!(held.lock().is_empty());
+        assert!(log.holds_acks() && log.held_flag().load(Ordering::Acquire));
         log.applied(5).unwrap();
         assert_eq!(*held.lock(), vec![true]);
+        assert!(!log.holds_acks() && !log.held_flag().load(Ordering::Acquire));
         // A group that stops refuses what it holds, and holds nothing more.
         log.purging.lock().installing = true;
         log.purge_as_far_as_safe(id(30)).unwrap();

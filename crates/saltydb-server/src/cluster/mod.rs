@@ -416,10 +416,13 @@ pub struct Cluster {
     stop: AtomicBool,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
-    groups: RwLock<HashMap<(String, Group), Raft>>,
+    /// The groups started, each with its log's flag of entries held until
+    /// a snapshot's install is done (`LogStore::held_flag`), looked at
+    /// before a consensus message is handed to the group without a lock
+    /// more than this map's (see `refuse_while_held`).
+    groups: RwLock<HashMap<(String, Group), (Raft, Arc<AtomicBool>)>>,
     /// The logs of the groups started (told first when the node stops: see
-    /// `LogStore::stop`; and looked at before a consensus message is
-    /// handed to a group: see `LogStore::holds_acks`).
+    /// `LogStore::stop`).
     logs: Mutex<HashMap<(String, Group), LogStore>>,
     /// Held while a group is started (see `start_group`), and while the
     /// node stops takes the groups (none is started after that).
@@ -1029,6 +1032,12 @@ impl Cluster {
     }
 
     fn raft(&self, db: &str, group: Group) -> Option<Raft> {
+        self.group(db, group).map(|(r, _)| r)
+    }
+
+    /// A group's consensus and its log's flag of entries held (see
+    /// `refuse_while_held`).
+    fn group(&self, db: &str, group: Group) -> Option<(Raft, Arc<AtomicBool>)> {
         self.groups.read().get(&(db.to_string(), group)).cloned()
     }
 
@@ -1038,9 +1047,11 @@ impl Cluster {
     /// message handed to it would wait there, a thread parked with it, as
     /// many as the sender tries again. The sender takes the refusal as a
     /// node it cannot reach and tries again after a pause.
-    fn refuse_while_held(&self, db: &str, group: Group) -> Result<()> {
-        let holds = self.logs.lock().get(&(db.to_string(), group)).is_some_and(LogStore::holds_acks);
-        if holds {
+    ///
+    /// `held` is the group's flag (`LogStore::held_flag`): read without a
+    /// lock, as every heartbeat and replicated write comes this way.
+    fn refuse_while_held(held: &AtomicBool, db: &str, group: Group) -> Result<()> {
+        if held.load(Ordering::Acquire) {
             return Err(io_err(format!(
                 "{} takes no consensus message until a snapshot's install is done",
                 group_name(db, group)
@@ -1480,7 +1491,7 @@ impl Cluster {
             // (A group being started is done first; none is started after.)
             let _starting = self.starting.lock();
             self.stop_logs();
-            self.groups.write().drain().map(|(_, r)| r).collect()
+            self.groups.write().drain().map(|(_, (r, _))| r).collect()
         };
         for r in rafts {
             let _ = self.run(async move { r.shutdown().await });
@@ -2159,6 +2170,9 @@ mod tests {
             let _ = r.client_write(cmd).await;
         });
         wait_for(|| log.holds_acks());
+        // (Told by the flag kept beside the group, read without a lock.)
+        let (_, held) = cluster.group("P", Some(mine)).unwrap();
+        assert!(held.load(Ordering::Acquire));
         // Messages for it are refused at once, however many come (handed
         // to it, the first would wait as long as it does).
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2191,6 +2205,7 @@ mod tests {
             let _starting = cluster.starting.lock();
             cluster.stop_logs();
         }
+        assert!(!held.load(Ordering::Acquire), "a group that refused what it held still refuses messages");
         let name = group_name("P", Some(mine));
         wait_for(|| serve::WATCHED.lock().iter().any(|(n, _)| *n == name));
         assert!(
