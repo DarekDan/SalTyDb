@@ -2972,6 +2972,7 @@ impl Database {
             base_generation: base.generation,
             sandbox_writes,
             model: (*base).clone(),
+            base,
             effects: Vec::new(),
             keep_effects: false,
             ops: Vec::new(),

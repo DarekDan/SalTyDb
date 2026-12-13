@@ -1586,7 +1586,6 @@ ENDIF;
 /// cells; the deleted element's cells are no cells (an element of that
 /// name added later starts empty), and a restart from the log agrees.
 #[test]
-#[ignore = "finding: a run that wrote a cell of an element deleted meanwhile fails whole at its commit (NotFound Element \"#2\")"]
 fn an_element_deleted_under_a_run_that_wrote_its_cells() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_with(config(dir.path(), 3));
@@ -1755,7 +1754,6 @@ CellPutN(7, 'Ledger', 'East', 'P1', 'Units');",
 /// its own run wrote and no others (the first run's cells are not at the
 /// second run's element), live and after a restart from the log.
 #[test]
-#[ignore = "finding: cells a run wrote to an element it added land at the element another run added to the dimension meanwhile"]
 fn two_runs_that_each_add_an_element_and_fill_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_with(config(dir.path(), 3));
@@ -1806,7 +1804,7 @@ CellPutN(2, 'Ledger', 'Shore', 'P1', 'Units');";
 /// pending. The element is there once, with the cells of both runs, and
 /// neither run fails.
 #[test]
-#[ignore = "finding: a run that added an element another run added and committed meanwhile fails whole at its commit (AlreadyExists)"]
+#[ignore = "not a defect: the later of two runs adding the same element fails whole at its commit with AlreadyExists, by name, nothing half-written (docs/processes.md, Commit and rollback)"]
 fn two_runs_that_add_the_same_element_and_fill_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_with(config(dir.path(), 3));

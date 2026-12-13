@@ -1660,7 +1660,13 @@ pub(super) fn validate_writes_as(
         }
         for (d, &c) in dims.iter().zip(&cell.coords) {
             if d.element(c).is_none() {
-                return Err(Error::not_found("Element", format!("#{c}")));
+                // (By its name where the dimension had it: a client is told
+                // which element is gone, not a place in the dimension.)
+                let which = match (c as usize) < d.id_capacity() {
+                    true => format!("{}:{}", d.name(), d.element_name(c)),
+                    false => format!("{}:#{c}", d.name()),
+                };
+                return Err(Error::not_found("Element", which));
             }
         }
         let value = (|| {

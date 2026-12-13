@@ -1345,6 +1345,29 @@ impl Dimension {
         crate::name::with_key(name, |key| self.named_in(h, key))
     }
 
+    /// The element of this dimension that is element `id` of `other`, an
+    /// earlier or later state of it: the same id where that holds the same
+    /// element (name, type and hierarchy), else the element of that name and
+    /// type (a leaf of the dimension, or a consolidation of the same
+    /// hierarchy). `None` when this state has no such element (deleted), or
+    /// `other` has no element `id`. (Ids are places in the dimension's
+    /// pool: two states that each added an element have given the same id
+    /// to different elements.)
+    pub fn element_as_in(&self, other: &Dimension, id: ElementId) -> Option<ElementId> {
+        let then = other.element(id)?;
+        let key = NameKey::new(&then.name);
+        let alike =
+            |e: &ElementEntry| e.etype == then.etype && e.hierarchy == then.hierarchy && NameKey::new(&e.name) == key;
+        if self.element(id).is_some_and(alike) {
+            return Some(id);
+        }
+        let found = match &then.hierarchy {
+            None => self.leaves.get(&key).copied(),
+            Some(h) => self.hierarchies.get(h).and_then(|h| h.by_name.get(&key).copied()),
+        }?;
+        self.element(found).is_some_and(alike).then_some(found)
+    }
+
     #[inline]
     fn named_in<Q>(&self, h: &Hierarchy, key: &Q) -> Option<ElementId>
     where

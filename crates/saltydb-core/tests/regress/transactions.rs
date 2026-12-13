@@ -158,6 +158,99 @@ fn a_cell_of_an_element_deleted_later_is_no_cell() {
     assert_eq!(db.model().cube("C").unwrap().stored_cells(), (1, 0));
 }
 
+/// A transaction adds an element and writes, increments and annotates its
+/// cells; another writer adds an element to the same dimension meanwhile,
+/// which takes the id the transaction's element had. The commit, staged
+/// again on the changed model, leaves every cell and the annotation at the
+/// transaction's element and none at the other, live and from the log.
+/// (They landed at the other element: the addresses were ids of the
+/// transaction's model.)
+#[test]
+fn a_transactions_cells_follow_its_element_past_one_added_meanwhile() {
+    let db = small();
+    let mut tx = db.begin();
+    tx.execute(vec![add("A", "", "d", ElementType::Numeric), edge("A", "", "Tot", "d", 1.0)]).unwrap();
+    tx_put(&mut tx, &["d", "v"], 4.0).unwrap();
+    let model = tx.model();
+    let at = |names: &[&str]| model.resolve(model.cube("C").unwrap(), &specs(names)).unwrap();
+    tx.write_one("C", at(&["d", "w"]), CellValue::Number(2.0), true).unwrap();
+    tx.write_one("C", at(&["d", "s"]), CellValue::String("dee".into()), false).unwrap();
+    let note = saltydb_core::annotation::Annotation {
+        id: "n".into(),
+        cube: "C".into(),
+        coords: at(&["d", "v"]),
+        text: "on d".into(),
+        creator: "u".into(),
+        created_ms: 1,
+        updated_by: None,
+        updated_ms: None,
+        extra: Vec::new(),
+    };
+    tx.execute(vec![Op::SetAnnotation { annotation: note }]).unwrap();
+    db.execute(vec![add("A", "", "e", ElementType::Numeric), edge("A", "", "Tot", "e", 1.0)]).unwrap();
+    assert_eq!(ids(&db, "C", &["e", "v"]), at(&["d", "v"]), "the other element took the transaction's id");
+    tx.commit().unwrap();
+    let check = |db: &Db| {
+        assert_eq!(
+            [num(db, "C", &["d", "v"]), num(db, "C", &["d", "w"]), num(db, "C", &["Tot", "vw"])],
+            [4.0, 2.0, 6.0]
+        );
+        assert_eq!([num(db, "C", &["e", "v"]), num(db, "C", &["e", "w"])], [0.0, 0.0]);
+        assert_eq!((text(db, "C", &["d", "s"]), text(db, "C", &["e", "s"])), ("dee".to_string(), String::new()));
+        let model = db.model();
+        let found = model.annotations().get("n").expect("the annotation").coords.clone();
+        assert_eq!(found, ids(db, "C", &["d", "v"]));
+    };
+    check(&db);
+    let db = db.reopen();
+    check(&db);
+    assert_eq!(db.model().annotations().get("n").unwrap().text, "on d");
+}
+
+/// Cells a transaction wrote to an element another writer deleted
+/// meanwhile are left out at its commit (as the delete would have purged
+/// them had the transaction committed first); its other cells commit, and
+/// an element of that name added later starts empty, live and from the
+/// log. (The commit failed whole, naming the element by its id.)
+#[test]
+fn a_transactions_cells_of_an_element_deleted_meanwhile_are_left_out() {
+    for model_change in [false, true] {
+        let db = small();
+        let mut tx = db.begin();
+        tx_put(&mut tx, &["a", "v"], 1.0).unwrap();
+        tx_put(&mut tx, &["b", "v"], 2.0).unwrap();
+        tx_put(&mut tx, &["b", "w"], 3.0).unwrap();
+        if model_change {
+            tx.execute(vec![add("A", "", "d", ElementType::Numeric)]).unwrap();
+        }
+        db.execute(vec![delete("A", "", "b")]).unwrap();
+        tx.commit().unwrap_or_else(|e| panic!("model change {model_change}: {e}"));
+        let check = |db: &Db| {
+            assert_eq!([num(db, "C", &["a", "v"]), num(db, "C", &["Tot", "vw"])], [1.0, 1.0], "{model_change}");
+            assert_eq!(db.model().cube("C").unwrap().stored_cells(), (1, 0), "{model_change}");
+        };
+        check(&db);
+        let db = db.reopen();
+        check(&db);
+        db.execute(vec![add("A", "", "b", ElementType::Numeric)]).unwrap();
+        assert_eq!(num(&db, "C", &["b", "v"]), 0.0);
+    }
+}
+
+/// A write that names an element that is gone is refused with the
+/// element's name and dimension, not its place in the dimension.
+#[test]
+fn a_write_to_a_deleted_element_names_it() {
+    let db = small();
+    let at = ids(&db, "C", &["b", "v"]);
+    db.execute(vec![delete("A", "", "b")]).unwrap();
+    let e = refused(db.execute(vec![Op::WriteCells {
+        cube: "C".into(),
+        cells: vec![saltydb_core::CellWrite { coords: at, value: CellValue::Number(1.0) }],
+    }]));
+    assert!(e.to_string().contains("'A:b'"), "{e}");
+}
+
 /// Increments from many threads all land: 8 x 50 x 1.
 #[test]
 fn increments_from_many_threads_all_land() {

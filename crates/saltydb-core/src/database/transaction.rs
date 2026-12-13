@@ -25,6 +25,10 @@ pub struct Transaction<'a> {
     /// `Database::sandbox_writes` when the transaction began.
     pub(super) sandbox_writes: u64,
     pub(super) model: Model,
+    /// The model the transaction began on: where its operations are staged
+    /// again from to learn which element each cell address meant, when the
+    /// commit stages them on a model others have changed meanwhile.
+    pub(super) base: Arc<Model>,
     /// What the staged operations do to the cells, once the transaction
     /// has staged something other than cell writes (`keep_effects`). A
     /// transaction of cell writes only keeps none: they are worked out
@@ -835,13 +839,41 @@ impl Transaction<'_> {
         self.materialize(None);
         self.explicit_clears();
         let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
-        let restage = |current: &Model, ops: &[Op], now: u64| -> Result<(Model, Vec<Effect>)> {
+        // The cell addresses of the operations are element ids of the model
+        // they were staged on. Ids are places in a dimension's pool: an
+        // element this transaction added and one another writer added
+        // meanwhile may have the same id, and an element deleted meanwhile
+        // has none. Each address is followed to the element it meant, by
+        // name, on the model the operations are staged on again (see
+        // `follow`); a cell of an element that is gone is left out, as the
+        // delete would have purged it had the transaction committed first.
+        // (Worked out only when the operations are staged again.)
+        let mut then: Option<Vec<Then>> = None;
+        let restage = |current: &Model, ops: &[Op], then: Option<&[Then]>, now: u64| -> Result<Restaged> {
             let mut model = current.clone();
             let mut effects = Vec::new();
-            for op in ops {
-                stage(&mut model, op, &mut effects, cache_limit, now)?;
+            let mut followed = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                let dims = match then.map_or(&Then::Plain, |then| &then[i]) {
+                    Then::Plain => None,
+                    Then::Dims(dims) => Some(dims),
+                    Then::Lost => {
+                        return Err(Error::invalid(
+                            "the transaction's cell addresses could not be followed onto the model as others \
+                             changed it: nothing of it is committed",
+                        ))
+                    }
+                };
+                match dims.map_or(Followed::Same, |dims| follow(op, dims, &model)) {
+                    Followed::Same => stage(&mut model, op, &mut effects, cache_limit, now)?,
+                    Followed::Changed(op) => {
+                        stage(&mut model, &op, &mut effects, cache_limit, now)?;
+                        followed.push((i, Some(*op)));
+                    }
+                    Followed::Gone => followed.push((i, None)),
+                }
             }
-            Ok((model, effects))
+            Ok((model, effects, followed))
         };
         // Other model changes were committed meanwhile: this transaction's
         // operations are applied again on top of them, before the gate is
@@ -854,14 +886,15 @@ impl Transaction<'_> {
         // when they were staged are staged again if a sandbox was written
         // since (the count is read before the copy is made).
         let copies = self.ops.iter().any(super::stage::copies_sandbox_contents);
-        let mut ahead: Option<(u64, u64, Model, Vec<Effect>)> = None;
+        let mut ahead: Option<(u64, u64, Restaged)> = None;
         {
             let writes = db.sandbox_writes();
             let current = db.model();
             let stale = copies && writes != self.sandbox_writes;
             if !(current.generation == self.base_generation && self.keep_effects) || stale {
-                let (model, effects) = restage(&current, &self.ops, self.now)?;
-                ahead = Some((current.generation, writes, model, effects));
+                let moved = current.generation != self.base_generation;
+                let then = moved.then(|| then.get_or_insert_with(|| self.staged_dimensions(cache_limit)).as_slice());
+                ahead = Some((current.generation, writes, restage(&current, &self.ops, then, self.now)?));
             }
         }
         let gate = crate::cancel::write(&db.gate, || "the database's writers to end".into());
@@ -870,15 +903,28 @@ impl Transaction<'_> {
         // (Under the gate, no sandbox is written.)
         let writes = db.sandbox_writes();
         let fresh = |staged_at: u64| !copies || staged_at == writes;
-        let (mut model, effects) = match ahead {
-            Some((generation, at, model, effects)) if generation == current.generation && fresh(at) => (model, effects),
+        let (mut model, effects, followed) = match ahead {
+            Some((generation, at, restaged)) if generation == current.generation && fresh(at) => restaged,
             None if current.generation == self.base_generation && self.keep_effects && fresh(self.sandbox_writes) => {
-                (std::mem::take(&mut self.model), std::mem::take(&mut self.effects))
+                (std::mem::take(&mut self.model), std::mem::take(&mut self.effects), Vec::new())
             }
             // (The model moved again while that was done: under the gate,
             // where it moves no more.)
-            _ => restage(&current, &self.ops, self.now)?,
+            _ => {
+                let moved = current.generation != self.base_generation;
+                let then = moved.then(|| then.get_or_insert_with(|| self.staged_dimensions(cache_limit)).as_slice());
+                restage(&current, &self.ops, then, self.now)?
+            }
         };
+        // Logged as staged: with the addresses followed to their elements.
+        for (i, op) in followed.into_iter().rev() {
+            match op {
+                Some(op) => self.ops[i] = op,
+                None => {
+                    self.ops.remove(i);
+                }
+            }
+        }
         // Written here, under the gate; made durable after the gate is
         // released, so the writers held off by a model change wait for its
         // record to be written, not for the disk. (Shard records are tagged
@@ -944,7 +990,143 @@ impl Transaction<'_> {
 /// (counted for the tests).
 pub(super) static RESTAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A model staged again, what it does to the cells, and the operations
+/// whose cell addresses were followed to other ids (by their place among
+/// the operations; `None`: left out, every element it addressed is gone).
+type Restaged = (Model, Vec<Effect>, Vec<(usize, Option<Op>)>);
+
+/// What an operation's cell addresses meant when it was staged.
+enum Then {
+    /// It has none.
+    Plain,
+    /// Ids of these dimensions of its cube (in the cube's order).
+    Dims(Vec<Arc<Dimension>>),
+    /// Not known: the transaction's operations could not be staged again
+    /// on the model it began on.
+    Lost,
+}
+
+/// An operation whose cell addresses were followed onto another model.
+enum Followed {
+    /// Every address means the same ids there.
+    Same,
+    /// With the ids there (cells of elements that are gone left out).
+    Changed(Box<Op>),
+    /// It addresses an element that is gone, and nothing else is left.
+    Gone,
+}
+
+/// The cube and cell addresses of an operation that carries them.
+fn addresses(op: &Op) -> Option<&str> {
+    match op {
+        Op::WriteCells { cube, .. } | Op::IncrementCells { cube, .. } | Op::SandboxWrite { cube, .. } => Some(cube),
+        Op::SetAnnotation { annotation } => Some(&annotation.cube),
+        _ => None,
+    }
+}
+
+/// Follows an operation's cell addresses, ids of `then` (its cube's
+/// dimensions as they were when it was staged), to the elements they
+/// meant in `now` (see [`Dimension::element_as_in`]). A cell of an element
+/// `now` does not have is left out; an annotation of one is gone. Ids
+/// `then` did not have stay as they are (staging says what is wrong).
+fn follow(op: &Op, then: &[Arc<Dimension>], now: &Model) -> Followed {
+    let Some(cube) = addresses(op) else { return Followed::Same };
+    let Some(dims) = now.cube(cube).ok().and_then(|c| now.cube_dimensions(c).ok()) else { return Followed::Same };
+    if dims.len() != then.len() {
+        return Followed::Same;
+    }
+    let moved: Vec<usize> = (0..dims.len()).filter(|&i| !Arc::ptr_eq(&dims[i], &then[i])).collect();
+    if moved.is_empty() {
+        return Followed::Same;
+    }
+    // (Each id once: a load writes the same elements again and again.)
+    let mut seen: Vec<HashMap<ElementId, Option<ElementId>>> = vec![HashMap::new(); moved.len()];
+    // `None`: an element is gone; else the address there, if it differs.
+    let mut map = |coords: &[ElementId]| -> Option<Option<Vec<ElementId>>> {
+        let mut out: Option<Vec<ElementId>> = None;
+        for (k, &i) in moved.iter().enumerate() {
+            let Some(&id) = coords.get(i) else { continue };
+            if then[i].element(id).is_none() {
+                continue;
+            }
+            let now_id = *seen[k].entry(id).or_insert_with(|| dims[i].element_as_in(&then[i], id));
+            let now_id = now_id?;
+            if now_id != id {
+                out.get_or_insert_with(|| coords.to_vec())[i] = now_id;
+            }
+        }
+        Some(out)
+    };
+    if let Op::SetAnnotation { annotation } = op {
+        return match map(&annotation.coords) {
+            None => Followed::Gone,
+            Some(None) => Followed::Same,
+            Some(Some(coords)) => {
+                let mut annotation = annotation.clone();
+                annotation.coords = coords;
+                Followed::Changed(Box::new(Op::SetAnnotation { annotation }))
+            }
+        };
+    }
+    let cells = match op {
+        Op::WriteCells { cells, .. } | Op::IncrementCells { cells, .. } | Op::SandboxWrite { cells, .. } => cells,
+        _ => return Followed::Same,
+    };
+    // Copied from the first cell that changes.
+    let mut out: Option<Vec<CellWrite>> = None;
+    for (at, cell) in cells.iter().enumerate() {
+        let to = match map(&cell.coords) {
+            Some(None) => {
+                if let Some(out) = out.as_mut() {
+                    out.push(cell.clone());
+                }
+                continue;
+            }
+            Some(Some(coords)) => Some(CellWrite { coords, value: cell.value.clone() }),
+            None => None,
+        };
+        let out = out.get_or_insert_with(|| cells[..at].to_vec());
+        out.extend(to);
+    }
+    let Some(cells) = out else { return Followed::Same };
+    if cells.is_empty() {
+        return Followed::Gone;
+    }
+    Followed::Changed(Box::new(match op {
+        Op::SandboxWrite { owner, name, cube, .. } => {
+            Op::SandboxWrite { owner: owner.clone(), name: name.clone(), cube: cube.clone(), cells }
+        }
+        _ => op.with_cells(cube.to_string(), cells),
+    }))
+}
+
 impl Transaction<'_> {
+    /// Per staged operation, the dimensions its cell addresses are ids of:
+    /// its cube's, on the model the transaction began on with the
+    /// operations before it staged (all but the cell writes, which change
+    /// no dimension). If one of those cannot be staged there again, the
+    /// operations after it are `Lost`.
+    fn staged_dimensions(&self, cache_limit: usize) -> Vec<Then> {
+        let mut then = (*self.base).clone();
+        let mut lost = false;
+        let mut out = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            out.push(match addresses(op) {
+                None => Then::Plain,
+                Some(_) if lost => Then::Lost,
+                Some(cube) => match then.cube(cube).and_then(|c| then.cube_dimensions(c)) {
+                    Ok(dims) => Then::Dims(dims),
+                    Err(_) => Then::Lost,
+                },
+            });
+            if addresses(op).is_none() && !lost {
+                lost = stage(&mut then, op, &mut Vec::new(), cache_limit, self.now).is_err();
+            }
+        }
+        out
+    }
+
     /// Whether the cells this transaction wrote stand in `current` as they
     /// were staged: the model is the one it began with, or it has changed
     /// only in what these cells do not depend on. Their cubes, those cubes'

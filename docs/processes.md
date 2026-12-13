@@ -275,6 +275,15 @@ the run commits, so concurrent increments (from any node of a cluster) are never
 changes (cell writes, consolidations and rules over them included), and commits them as one log
 record. Readers see nothing of it before it commits.
 
+When other model changes were committed while the run went on, its changes are staged again on
+the model as it is at its commit, and each cell it wrote (and each annotation) goes to the element
+it named: an element the run added stays the run's even where another writer added one to the same
+dimension meanwhile. Cells of an element another writer deleted meanwhile are left out, as the
+delete would have purged them had the run committed first; the run's other changes commit (an
+element of that name added later starts empty). A model change of the run that conflicts with one
+committed meanwhile (the same element added by both, say) fails the commit by name, and nothing of
+the run is committed.
+
 | How the run ends | Its changes |
 | --- | --- |
 | Normally, with messages or minor errors | Committed |
