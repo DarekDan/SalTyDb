@@ -1487,7 +1487,10 @@ fn passwords_everyone_tries_first_are_refused_where_asked() {
     assert!(a.text.contains("HasMinorErrors") || a.text.contains("MinorErrors"), "{}", a.text);
 
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| {
+        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.password_minimum_length = 8;
+    });
     let a =
         send(&base, "POST", "Users", &[("Authorization", &admin)], json!({ "Name": "ann", "Password": "password123" }));
     assert_eq!(a.status, 201, "{}", a.text);
@@ -2110,17 +2113,22 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     for (name, groups) in
         [("boss", json!(["Groups('ADMIN')"])), ("keeper", json!(["Groups('SecurityAdmin')"])), ("kim", json!([]))]
     {
-        let a = call(&admin, "POST", "Users", json!({ "Name": name, "Password": "pw", "Groups@odata.bind": groups }));
+        let a = call(
+            &admin,
+            "POST",
+            "Users",
+            json!({ "Name": name, "Password": "a-long-password", "Groups@odata.bind": groups }),
+        );
         assert_eq!(a.status, 201, "{}", a.text);
     }
-    let keeper = auth("keeper", "pw");
+    let keeper = auth("keeper", "a-long-password");
     let refused =
         |a: Answer, what: &str| assert!(a.status == 403 || a.status == 400, "{what}: {} {}", a.status, a.text);
     // What it may: users and groups that are no administrators'.
     assert_eq!(call(&keeper, "POST", "Groups", json!({ "Name": "Stevedores" })).status, 201);
     let a = call(&keeper, "PATCH", "Users('kim')", json!({ "Groups@odata.bind": ["Groups('Stevedores')"] }));
     assert!(a.status < 300, "{} {}", a.status, a.text);
-    assert!(call(&keeper, "PATCH", "Users('kim')", json!({ "Password": "another" })).status < 300);
+    assert!(call(&keeper, "PATCH", "Users('kim')", json!({ "Password": "another-long-one" })).status < 300);
     assert_eq!(call(&keeper, "POST", "Users('kim')/saltydb.CreateApiToken", json!({ "Name": "t" })).status, 201);
     // What it may not.
     for (who, groups) in [
@@ -2130,7 +2138,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     ] {
         refused(call(&keeper, "PATCH", &format!("Users('{who}')"), json!({ "Groups@odata.bind": groups })), who);
     }
-    refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Password": "mine now" })), "password");
+    refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Password": "mine now, all of it" })), "password");
     refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Enabled": false })), "disable");
     refused(call(&keeper, "POST", "Users('boss')/saltydb.CreateApiToken", json!({ "Name": "t" })), "token");
     refused(call(&keeper, "DELETE", "Users('boss')", Value::Null), "delete");
@@ -2144,7 +2152,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
         "membership as a cell",
     );
     // Nothing of it took: boss signs in as before, keeper is no administrator.
-    assert_eq!(call(&auth("boss", "pw"), "POST", "Dimensions", json!({ "Name": "d1" })).status, 201);
+    assert_eq!(call(&auth("boss", "a-long-password"), "POST", "Dimensions", json!({ "Name": "d1" })).status, 201);
     refused(call(&keeper, "POST", "Dimensions", json!({ "Name": "d2" })), "model change");
     // An administrator still may all of it.
     assert!(call(&admin, "PATCH", "Users('kim')", json!({ "Groups@odata.bind": ["Groups('ADMIN')"] })).status < 300);
@@ -2152,7 +2160,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     // The configured administrator is made at its first sign-in while there
     // is no administrator, not again once there are others: deleted (by
     // kim, an administrator now), its configured password signs nobody in.
-    let kim = auth("kim", "another");
+    let kim = auth("kim", "another-long-one");
     assert_eq!(call(&kim, "DELETE", "Users('Admin')", Value::Null).status, 204);
     assert_eq!(call(&admin, "GET", "Dimensions", Value::Null).status, 401);
     assert_eq!(call(&kim, "GET", "Users('Admin')", Value::Null).status, 404);
@@ -2172,11 +2180,17 @@ fn sessions_follow_what_their_user_may_do_now() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let as_admin =
         |method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", &admin)], body);
-    let made =
-        as_admin("POST", "Users", json!({ "Name": "bo", "Password": "pw", "Groups@odata.bind": ["Groups('ADMIN')"] }));
+    let made = as_admin(
+        "POST",
+        "Users",
+        json!({ "Name": "bo", "Password": "a-long-password", "Groups@odata.bind": ["Groups('ADMIN')"] }),
+    );
     assert_eq!(made.status, 201, "{}", made.text);
     // bo signs in once; from then on the session's cookie alone.
-    let signed_in = http::get(&format!("{base}/Dimensions")).header("Authorization", &auth("bo", "pw")).call().unwrap();
+    let signed_in = http::get(&format!("{base}/Dimensions"))
+        .header("Authorization", &auth("bo", "a-long-password"))
+        .call()
+        .unwrap();
     let cookie = signed_in.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
     assert!(signed_in.header("Set-Cookie").unwrap().contains("SameSite=Strict"));
     let with_session = |method: &str, path: &str, body: Value| send(&base, method, path, &[("Cookie", &cookie)], body);
@@ -2198,7 +2212,10 @@ fn sessions_follow_what_their_user_may_do_now() {
     assert_eq!(as_admin("PATCH", "Users('bo')", json!({ "Enabled": true })).status, 200);
     assert_eq!(with_session("GET", "Dimensions('d1')", Value::Null).status, 401);
     // Deleted: the same for a session opened since.
-    let again = http::get(&format!("{base}/Dimensions")).header("Authorization", &auth("bo", "pw")).call().unwrap();
+    let again = http::get(&format!("{base}/Dimensions"))
+        .header("Authorization", &auth("bo", "a-long-password"))
+        .call()
+        .unwrap();
     let cookie = again.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
     let with_session = |path: &str| send(&base, "GET", path, &[("Cookie", &cookie)], Value::Null);
     assert_eq!(with_session("Dimensions('d1')").status, 200);
@@ -2217,13 +2234,16 @@ fn async_results_and_documents_are_not_everyones() {
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
-    let (admin, other) = (auth("Admin", ADMIN_PASSWORD), auth("ada", "pw"));
+    let (admin, other) = (auth("Admin", ADMIN_PASSWORD), auth("ada", "a-long-password"));
     let as_user = |who: &str, method: &str, path: &str, extra: &[(&str, &str)], body: Value| {
         let mut headers = vec![("Authorization", who)];
         headers.extend_from_slice(extra);
         send(&base, method, path, &headers, body)
     };
-    assert_eq!(as_user(&admin, "POST", "Users", &[], json!({ "Name": "ada", "Password": "pw" })).status, 201);
+    assert_eq!(
+        as_user(&admin, "POST", "Users", &[], json!({ "Name": "ada", "Password": "a-long-password" })).status,
+        201
+    );
     let started = as_user(&admin, "GET", "Users", &[("Prefer", "respond-async")], Value::Null);
     assert_eq!(started.status, 202, "{}", started.text);
     let location = started.location.expect("location");

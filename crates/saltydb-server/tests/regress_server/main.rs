@@ -52,6 +52,8 @@ pub fn serve_with(tune: impl FnOnce(&mut DatabaseConfig)) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let served = saltydb_server::testkit::serve_database("db", dir.path(), |c| {
         c.security.admin_password = ADMIN_PASSWORD.into();
+        // (The users these tests make have short passwords.)
+        c.security.password_minimum_length = 0;
         tune(c);
     });
     Server { base: served.api(), registry: served.registry, dir, agent: http::agent() }
@@ -69,6 +71,8 @@ pub fn serve_secured() -> Server {
 pub fn database(dir: &Path, name: &str) -> DatabaseConfig {
     let mut c = DatabaseConfig::in_dir(name, dir.join(name));
     c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+    // (The users these tests make have short passwords.)
+    c.security.password_minimum_length = 0;
     c
 }
 
