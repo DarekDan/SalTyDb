@@ -165,8 +165,10 @@ cubes that exceed one machine.
 * **Reads** are served by a node's own replica of the shard once it has applied every write that
   node has seen committed (the writes it forwarded, and what leaders answered it: an answer of
   another node carries the log positions of the shards it was read of; a two-phase commit it ran
-  gives the position of its commit on each shard, or, when a commit got no answer and the shard's
-  leader finishes it, the replica serves once it no longer holds the transaction prepared; for 2 s
+  gives the position of its commit on each shard, or, when a commit got no answer, the node's
+  next read of the shard sends the commit to its leader again and is answered once it is made,
+  from the replica or the leader, and none is answered while it cannot be made (the leader's own
+  copy had the transaction only once its resolver finished it, seconds later); for 2 s
   after such a commit its reads of those shards go to the leaders all the same, which spares the
   replica the wait and is not what keeps them current) and everything its leader had committed as of the leader's
   last message to it (a replica out of touch for over a second, such as one just restarted,

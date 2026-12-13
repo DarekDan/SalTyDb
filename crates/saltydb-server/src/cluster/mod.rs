@@ -1882,6 +1882,12 @@ impl Remote for Cluster {
         )
     }
 
+    fn follow_catalog(&self, database: &str) {
+        if let Ok(db) = self.database(&self.registry_hint(), database) {
+            self.catch_up_catalog(&db);
+        }
+    }
+
     fn membership_applied(&self, _database: &str, membership: &ClusterMembership) {
         if *self.membership.read() != *membership {
             self.apply_membership(membership);

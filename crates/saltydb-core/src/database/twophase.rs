@@ -548,7 +548,7 @@ mod tests {
         seen: Mutex<Vec<String>>,
         /// Positions the shards answer a prepare and a commit with (`None`:
         /// the commit gets no answer).
-        shard_lsns: (u64, Option<u64>),
+        shard_lsns: (u64, Mutex<Option<u64>>),
         /// The database stands for a replica of the shards whose last word
         /// from their leaders was before the transaction.
         replica: bool,
@@ -567,9 +567,11 @@ mod tests {
             self.seen.lock().push(what.to_string());
             if shard.is_some() {
                 let lsn = match what {
-                    "commit" => {
-                        self.shard_lsns.1.ok_or_else(|| Error::Cluster { sent: true, message: "no answer".into() })?
-                    }
+                    "commit" => self
+                        .shard_lsns
+                        .1
+                        .lock()
+                        .ok_or_else(|| Error::Cluster { sent: true, message: "no answer".into() })?,
                     _ => self.shard_lsns.0,
                 };
                 return Ok(RemoteExecuted { lsn, catalog_lsn: 0 });
@@ -631,7 +633,7 @@ mod tests {
             db: Mutex::new(Arc::downgrade(&db)),
             made,
             seen: Mutex::new(Vec::new()),
-            shard_lsns: (1, Some(1)),
+            shard_lsns: (1, Mutex::new(Some(1))),
             replica: false,
         });
         db.set_remote(remote.clone());
@@ -691,7 +693,7 @@ mod tests {
                 db: Mutex::new(Arc::downgrade(&db)),
                 made: true,
                 seen: Mutex::new(Vec::new()),
-                shard_lsns: (900, answered.then_some(1000)),
+                shard_lsns: (900, Mutex::new(answered.then_some(1000))),
                 replica: true,
             });
             db.set_remote(remote.clone());
@@ -709,5 +711,56 @@ mod tests {
                 assert!(db.shards.unfinished.lock().is_empty());
             }
         }
+    }
+    /// The leader's reads of a shard whose commit of this node's two-phase
+    /// transaction got no answer: the commit is sent again first, and the
+    /// read answered once it is made; while it cannot be, no read of the
+    /// shard is answered. (The leader's copy read as before the transaction
+    /// until its resolver came to the transaction, seconds later.)
+    #[test]
+    fn a_leaders_read_after_a_commit_without_answer_finishes_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Unanswered", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let mut ops = Vec::new();
+        for name in ["A", "B"] {
+            ops.push(Op::CreateDimension { name: name.into() });
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: "e".into(),
+                element_type: crate::ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
+        db.execute(ops).unwrap();
+        let shard = db.model().cube("X").unwrap().shard();
+        let remote = Arc::new(AnswerLost {
+            db: Mutex::new(Arc::downgrade(&db)),
+            made: true,
+            seen: Mutex::new(Vec::new()),
+            shard_lsns: (900, Mutex::new(None)),
+            replica: false,
+        });
+        db.set_remote(remote.clone());
+        db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
+        let commits = || remote.seen.lock().iter().filter(|s| *s == "commit").count();
+        assert_eq!(commits(), 1);
+        let model = db.model();
+        let cube = model.cube("X").unwrap();
+        // Still not answered: no read of the shard here, nor from another node.
+        assert!(!db.serves_reads(cube), "the leader read before the commit was made");
+        assert!(db.read_cells(&model, cube, vec![vec![0, 0]]).is_err());
+        assert_eq!(commits(), 3, "the commit was not sent again");
+        // Answered: made, then read.
+        *remote.shard_lsns.1.lock() = Some(1000);
+        assert!(db.serves_reads(cube));
+        assert_eq!(commits(), 4);
+        assert!(db.shards.unfinished.lock().is_empty());
+        assert_eq!(db.seen_lsn(shard), 1000);
+        // (Once: nothing is sent again after.)
+        assert!(db.serves_reads(cube));
+        assert_eq!(commits(), 4);
     }
 }
