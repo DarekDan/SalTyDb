@@ -1638,6 +1638,7 @@ fn provider_key(kid: &str) -> (jsonwebtoken::EncodingKey, Value) {
 }
 
 fn signed(key: &jsonwebtoken::EncodingKey, kid: &str, claims: Value) -> String {
+    saltydb_server::jwt::install();
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
     header.kid = Some(kid.into());
     format!("Bearer {}", jsonwebtoken::encode(&header, &claims, key).unwrap())
@@ -1781,9 +1782,10 @@ fn bearer_tokens_of_unknown_users() {
     assert_eq!(who(&token("Admin")).status, 401);
     // Signed with the key's name left out where there is one key: taken;
     // signed with a shared secret, or an algorithm not listed: not.
+    saltydb_server::jwt::install();
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     header.kid = Some("k1".into());
-    let secret = jsonwebtoken::EncodingKey::from_secret(b"published, so no secret at all");
+    let secret = jsonwebtoken::EncodingKey::from_secret(b"published, so no secret at all").unwrap();
     let forged = format!("Bearer {}", jsonwebtoken::encode(&header, &claims("finn"), &secret).unwrap());
     assert_eq!(who(&forged).status, 401);
 

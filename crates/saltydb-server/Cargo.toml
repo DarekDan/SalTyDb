@@ -24,13 +24,15 @@ mimalloc.workspace = true
 serde_json.workspace = true
 ciborium.workspace = true
 crc32fast.workspace = true
-openraft = { version = "0.9.25", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
+openraft = { version = "0.9.26", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
 argon2 = "0.6"
 # (Already built for TLS: its SHA-256 hashes application tokens.)
 ring = "0.17"
 subtle = "2"
 base64.workspace = true
-jsonwebtoken = "9"
+# (Its cryptography is the server's own provider over ring, jwt.rs: none of
+# the crate's, and no PEM reading.)
+jsonwebtoken = { version = "12", default-features = false }
 ureq = { workspace = true, features = ["rustls-no-provider"] }
 # The operating system's certificates, for the connections the server makes.
 rustls-native-certs = "0.8"
@@ -61,6 +63,8 @@ zmij = "1"
 saltydb-server = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 tower.workspace = true
+# (PEM keys, for the tests of bearer tokens.)
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] }
 # (With gzip, for the tests of compressed responses.)
 ureq = { workspace = true, features = ["rustls-no-provider", "gzip"] }
 
