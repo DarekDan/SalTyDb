@@ -342,3 +342,86 @@ fn message_log_entries_are_filtered_as_they_are_read() {
     );
     assert!(peak < 1 << 20 && filtered < 4 << 20, "{peak} {filtered}");
 }
+
+/// What the process holds once nothing changes it for a while.
+fn settled() -> usize {
+    let mut before = LIVE.load(Ordering::Relaxed);
+    let mut still = 0;
+    for _ in 0..100 {
+        if still == 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = LIVE.load(Ordering::Relaxed);
+        still = if now == before { still + 1 } else { 0 };
+        before = now;
+    }
+    before
+}
+
+/// A request answered later keeps its result as the bytes it sends, and
+/// sends them from where they are: a JSON result was kept as its tree,
+/// several times its text (counted against the results' memory bound by
+/// its text), and each fetch wrote it out, then copied that into the
+/// message it is sent in.
+#[test]
+fn an_asynchronous_result_is_kept_as_its_bytes() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (An expansion with a filter of its own is answered as a tree of
+    // values, never written as it is sent.)
+    let path = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$expand=Parents($filter=Name ne 'x')";
+    let (_, direct) = json_of("GET", api, path, None);
+    let before = settled();
+    let headers = [("Prefer", "respond-async"), ("Accept-Encoding", "identity")];
+    let r = http::send("GET", &format!("{api}/{path}"), &headers, None).unwrap();
+    assert_eq!(r.status().as_u16(), 202);
+    let location = r.headers().get("Location").unwrap().to_str().unwrap().to_string();
+    let id = location.split("_async('").nth(1).unwrap().trim_end_matches("')").to_string();
+    let at = format!("_async('{id}')");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let bytes = loop {
+        let (status, n) = send("GET", api, &at, None);
+        if status != 202 {
+            assert_eq!(status, 200);
+            break n;
+        }
+        assert!(std::time::Instant::now() < deadline, "the result never came");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let kept = settled().saturating_sub(before);
+    let ((status, again), fetch) = least_peak(|| send("GET", api, &at, None));
+    assert_eq!((status, again), (200, bytes));
+    // The message holds the answer given at once.
+    let r = http::send("GET", &format!("{api}/{at}"), &[("Accept-Encoding", "identity")], None).unwrap();
+    let mut message = Vec::new();
+    r.into_body().into_reader().read_to_end(&mut message).unwrap();
+    let start = message.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&message[..start]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains(&format!("Content-Length: {}\r\n", message.len() - start)), "{head}");
+    assert_eq!(serde_json::from_slice::<Value>(&message[start..]).unwrap(), direct);
+    // The answer itself, and without metadata, its entity tags taken out.
+    let answer = |url: &str, accept: &str| {
+        let r = http::send("GET", &format!("{api}/{url}"), &[("Accept", accept)], None).unwrap();
+        let etag = r.headers().get("ETag").map(|v| v.to_str().unwrap().to_string());
+        let mut body = Vec::new();
+        r.into_body().into_reader().read_to_end(&mut body).unwrap();
+        (etag, String::from_utf8(body).unwrap())
+    };
+    let (etag, json) = answer(&at, "application/json");
+    assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), direct);
+    let none = "application/json;odata.metadata=none";
+    let (plain_etag, plain) = answer(&at, none);
+    assert_eq!((plain_etag, &plain), (None, &answer(path, none).1));
+    assert!(etag.is_some() && json.contains("@odata.etag") && !plain.contains("@odata.etag"), "{etag:?} {plain}");
+    assert_eq!(send("DELETE", api, &at, None).0, 204);
+    println!(
+        "a result of {:.2} MB: {:.2} MB kept, a fetch's peak {:.2} MB",
+        bytes as f64 / MB,
+        kept as f64 / MB,
+        fetch as f64 / MB
+    );
+    assert!(kept < bytes * 5 / 4, "{kept} bytes kept for a result of {bytes}");
+    assert!(fetch < bytes / 2, "{fetch} bytes held to send a kept result of {bytes}");
+}
