@@ -112,8 +112,29 @@ const SYMS: &[&str] = &[
     "+", "-", "*", "/", "\\", "^", "&", "|", "%", "~", "<", ">",
 ];
 
+/// The tokens of a rules text as they are read. Past `FEEDERS` at the
+/// start of a statement nothing is kept: the parser stops there and so do
+/// the comparisons of rules texts, but the rest is still read, so a
+/// feeders section that does not lex still fails the text.
+struct Tokens {
+    t: Vec<(usize, Tok)>,
+    at_start: bool,
+    feeders: bool,
+}
+
+impl Tokens {
+    fn push(&mut self, line: usize, tok: Tok) {
+        if self.feeders {
+            return;
+        }
+        self.feeders = self.at_start && matches!(&tok, Tok::Ident(w) if w.eq_ignore_ascii_case("FEEDERS"));
+        self.at_start = matches!(tok, Tok::Sym(";"));
+        self.t.push((line, tok));
+    }
+}
+
 fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
-    let mut out = Vec::new();
+    let mut out = Tokens { t: Vec::new(), at_start: true, feeders: false };
     let b = src.as_bytes();
     let mut i = 0;
     let mut line = 1;
@@ -158,7 +179,7 @@ fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
                 s.push_str(&src[i..i + w]);
                 i += w;
             }
-            out.push((line, Tok::Str(s)));
+            out.push(line, Tok::Str(s));
             continue;
         }
         if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
@@ -178,7 +199,7 @@ fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
             let n = src[start..i]
                 .parse()
                 .map_err(|_| RuleError { line, message: format!("invalid number '{}'", &src[start..i]) })?;
-            out.push((line, Tok::Num(n)));
+            out.push(line, Tok::Num(n));
             continue;
         }
         if c == b'!' {
@@ -196,7 +217,7 @@ fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
             while i < b.len() && !BANG_END.contains(&b[i]) {
                 i += 1;
             }
-            out.push((line, Tok::Bang(src[start..i].trim_end().to_string())));
+            out.push(line, Tok::Bang(src[start..i].trim_end().to_string()));
             continue;
         }
         if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
@@ -204,18 +225,18 @@ fn lex(src: &str) -> std::result::Result<Vec<(usize, Tok)>, RuleError> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' || b[i] >= 0x80) {
                 i += 1;
             }
-            out.push((line, Tok::Ident(src[start..i].to_string())));
+            out.push(line, Tok::Ident(src[start..i].to_string()));
             continue;
         }
         match SYMS.iter().find(|s| src[i..].starts_with(**s)) {
             Some(s) => {
-                out.push((line, Tok::Sym(s)));
+                out.push(line, Tok::Sym(s));
                 i += s.len();
             }
             None => return Err(RuleError { line, message: format!("unexpected character '{}'", c as char) }),
         }
     }
-    Ok(out)
+    Ok(out.t)
 }
 
 fn utf8_width(first: u8) -> usize {
@@ -683,6 +704,23 @@ pub fn declares_undefvals(src: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The feeders section is read but not kept: no token past `FEEDERS`
+    /// (at the start of a statement) is held, and one that does not lex
+    /// still fails the text.
+    #[test]
+    fn the_feeders_section_is_not_kept_as_tokens() {
+        let feeders: String = (0..1000).map(|i| format!("['a{i}'] => ['b{i}'];\n")).collect();
+        let text = format!("SKIPCHECK;\n['a'] = N: ['b'] * 2;\nFEEDERS;\n{feeders}");
+        let t = lex(&text).unwrap();
+        assert_eq!(t.len(), 15, "{:?}", t.last());
+        assert!(matches!(&t[14].1, Tok::Ident(w) if w == "FEEDERS"));
+        assert_eq!(parse(&text).unwrap().len(), 1);
+        // A word FEEDERS inside a statement is not the section.
+        assert!(lex("['a'] = FEEDERS + 1;").unwrap().len() > 6);
+        assert!(parse(&format!("{text}['x'] => 'unterminated")).is_err());
+        assert!(parse(&format!("{text}['x'] => $;")).is_err());
+    }
 
     #[test]
     fn a_statement_for_leaves_and_totals_is_two_parts() {
