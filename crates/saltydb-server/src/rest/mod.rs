@@ -1492,10 +1492,21 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
             }
             return reply;
         }
-        let v = match &reply.body {
-            Body::Json(v) => Some(v.clone()),
-            Body::Stream(_) => serde_json::from_slice(&with_plain(true, || reply.body_bytes())).ok(),
-            _ => None,
+        // (The tree taken, not copied: peak memory audit 15.)
+        let v = match std::mem::replace(&mut reply.body, Body::Empty) {
+            Body::Json(v) => Some(v),
+            Body::Stream(f) => match serde_json::from_slice(&with_plain(true, || Body::Stream(f.clone()).into_bytes()))
+            {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    reply.body = Body::Stream(f);
+                    None
+                }
+            },
+            body => {
+                reply.body = body;
+                None
+            }
         };
         if let Some(mut v) = v {
             strip_etags(&mut v);
@@ -1530,23 +1541,6 @@ fn dispatch_secured(db: &mut dyn Backend, svc: &Services, req: &Request) -> Repl
 /// array inside it), and the response is `{"@odata.context", "value"}`.
 /// Of an element's attributes the format carries the caption alone.
 fn compact_body(v: Value) -> Value {
-    fn compact(v: Value) -> Value {
-        match v {
-            Value::Object(m) => Value::Array(
-                m.into_iter()
-                    .filter(|(k, _)| !k.contains('@'))
-                    .map(|(k, v)| match (k.as_str(), v) {
-                        ("Attributes", Value::Object(mut a)) => {
-                            Value::Array(vec![a.remove("Caption").unwrap_or(Value::Null)])
-                        }
-                        (_, v) => compact(v),
-                    })
-                    .collect(),
-            ),
-            Value::Array(a) => Value::Array(a.into_iter().map(compact).collect()),
-            other => other,
-        }
-    }
     let Value::Object(mut m) = v else { return v };
     let mut out = Map::new();
     if let Some(ctx) = m.shift_remove("@odata.context") {
@@ -1555,11 +1549,31 @@ fn compact_body(v: Value) -> Value {
     // A collection is `{"value": [...]}` and nothing else.
     let collection = m.keys().filter(|k| !k.contains('@')).eq(["value"]) && m.get("value").is_some_and(Value::is_array);
     let value = match collection {
-        true => compact(m.remove("value").unwrap_or_default()),
-        false => compact(Value::Object(m)),
+        true => compact_value(m.remove("value").unwrap_or_default()),
+        false => compact_value(Value::Object(m)),
     };
     out.insert("value".into(), value);
     Value::Object(out)
+}
+
+/// An entity (or a collection, or a value) in the compact format (see
+/// `compact_body`).
+pub(super) fn compact_value(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Array(
+            m.into_iter()
+                .filter(|(k, _)| !k.contains('@'))
+                .map(|(k, v)| match (k.as_str(), v) {
+                    ("Attributes", Value::Object(mut a)) => {
+                        Value::Array(vec![a.remove("Caption").unwrap_or(Value::Null)])
+                    }
+                    (_, v) => compact_value(v),
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(compact_value).collect()),
+        other => other,
+    }
 }
 
 pub(crate) fn strip_etags(v: &mut Value) {

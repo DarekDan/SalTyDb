@@ -425,3 +425,46 @@ fn an_asynchronous_result_is_kept_as_its_bytes() {
     assert!(kept < bytes * 5 / 4, "{kept} bytes kept for a result of {bytes}");
     assert!(fetch < bytes / 2, "{fetch} bytes held to send a kept result of {bytes}");
 }
+
+/// The compact form of a value as the compact format gives it: an entity
+/// is the array of its values without annotations, its attributes the
+/// caption alone.
+fn compact(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Array(
+            m.into_iter()
+                .filter(|(k, _)| !k.contains('@'))
+                .map(|(k, v)| match (k.as_str(), v) {
+                    ("Attributes", Value::Object(mut a)) => json!([a.remove("Caption").unwrap_or(Value::Null)]),
+                    (_, v) => compact(v),
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(compact).collect()),
+        other => other,
+    }
+}
+
+/// A long collection in the compact format is written entity by entity as
+/// it is sent: it was written whole into memory, read back as a tree, and
+/// that made compact.
+#[test]
+fn a_long_compact_collection_is_written_as_it_is_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let alias = saltydb_server::compat::SCHEMA_ALIAS;
+    let elements = "Dimensions('D')/Hierarchies('D')/Elements";
+    for query in ["", "?$skip=3&$top=4000&$select=Name,Level,Attributes", "?$count=true&$select=Name,Index"] {
+        let path = format!("{elements}{}", if query.is_empty() { "?" } else { query });
+        let ((status, bytes), peak) =
+            least_peak(|| send("GET", api, &format!("{path}&$format=application/json;{alias}.compact=v0"), None));
+        assert_eq!(status, 200);
+        let (_, v) = json_of("GET", api, &format!("{path}&$format=application/json;{alias}.compact=v0"), None);
+        let (_, plain) = json_of("GET", api, &format!("{path}&$format=application/json;odata.metadata=none"), None);
+        let expected = json!({ "@odata.context": plain["@odata.context"], "value": compact(plain["value"].clone()) });
+        assert_eq!(v, expected, "{query}");
+        println!("{query:?}: {:.2} MB sent, peak {:.2} MB", bytes as f64 / MB, peak as f64 / MB);
+        // (Beside the list of the hierarchy's elements the request is answered from.)
+        assert!(peak < bytes + ELEMENTS * 200, "{query:?}: {peak} bytes held to send {bytes}");
+    }
+}

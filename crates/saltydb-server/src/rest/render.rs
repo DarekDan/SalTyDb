@@ -436,12 +436,44 @@ pub(super) const DIRECT_ELEMENTS: usize = 2_000;
 
 /// A large collection's response, written entity by entity as it is sent.
 pub(super) fn stream_items(model: &Arc<Model>, items: Vec<Node>, opts: &QueryOptions, head: Value) -> R<Reply> {
+    if compact_format() {
+        return stream_compact_items(model, items, opts, head);
+    }
     let head = serde_json::to_vec(&head).map_err(|e| Reply::error(500, "500", e.to_string()))?;
     let (model, opts) = (model.clone(), opts.clone());
     let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
         w.write_all(&head[..head.len() - 1])?;
         w.write_all(b",\"value\":[")?;
         write_items(w, &model, &items, &opts)?;
+        w.write_all(b"]}")
+    };
+    Ok(Reply::new(200, Body::Stream(Arc::new(write))))
+}
+
+/// A large collection's response in the compact format (`{"@odata.context",
+/// "value"}`, see `compact_body`), written entity by entity as it is
+/// sent: each is made into its compact form alone. (The collection was
+/// written whole into memory, read back as a tree and that made compact:
+/// peak memory audit 15.)
+fn stream_compact_items(model: &Arc<Model>, items: Vec<Node>, opts: &QueryOptions, head: Value) -> R<Reply> {
+    let context = head.get("@odata.context").cloned();
+    let head = serde_json::to_vec(&json!({ "@odata.context": context }))
+        .map_err(|e| Reply::error(500, "500", e.to_string()))?;
+    let head = if context.is_some() { head } else { b"{}".to_vec() };
+    COMPACT_WRITTEN.with(|c| c.set(true));
+    let (model, opts) = (model.clone(), opts.clone());
+    let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
+        w.write_all(&head[..head.len() - 1])?;
+        w.write_all(if head.len() > 2 { b",\"value\":[" } else { b"\"value\":[" })?;
+        let shown = items.iter().skip(opts.skip.unwrap_or(0)).take(opts.top.unwrap_or(usize::MAX));
+        for (i, n) in shown.enumerate() {
+            if i > 0 {
+                w.write_all(b",")?;
+            }
+            let mut v = render_entity(&model, n, &opts).map_err(|r| std::io::Error::other(r.status.to_string()))?;
+            strip_etags(&mut v);
+            serde_json::to_writer(&mut *w, &compact_value(v))?;
+        }
         w.write_all(b"]}")
     };
     Ok(Reply::new(200, Body::Stream(Arc::new(write))))
