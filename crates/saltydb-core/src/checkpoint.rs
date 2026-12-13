@@ -118,6 +118,8 @@ pub(crate) struct RunFiles<'a> {
     used: std::cell::RefCell<std::collections::HashSet<u64>>,
     filters: std::cell::RefCell<std::collections::HashSet<u64>>,
     written: std::cell::Cell<u64>,
+    /// New files are listed as named by no checkpoint (none is there).
+    note: bool,
 }
 
 fn run_file_path(dir: &Path, id: u64) -> PathBuf {
@@ -290,6 +292,9 @@ pub(crate) fn next_run_id(dir: &Path) -> u64 {
 impl<'a> RunFiles<'a> {
     pub(crate) fn new(dir: &Path, next: &'a std::sync::atomic::AtomicU64) -> Self {
         RunFiles {
+            // (With a checkpoint there, files it does not name are removed
+            // by the next one; with none, they stop the open: listed.)
+            note: list_checkpoints(dir).map_or(true, |c| c.is_empty()),
             dir: runs_dir(dir),
             next,
             used: Default::default(),
@@ -312,6 +317,15 @@ impl<'a> RunFiles<'a> {
             .collect()
     }
 
+    /// A file about to be written, listed where no checkpoint is there
+    /// (see `UNNAMED`).
+    fn note(&self, path: &Path) -> Result<()> {
+        match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) if self.note => note_unnamed(&self.dir, &[name.to_string()]),
+            _ => Ok(()),
+        }
+    }
+
     /// Bytes written to new run files.
     pub(crate) fn written(&self) -> u64 {
         self.written.get()
@@ -325,6 +339,7 @@ impl<'a> RunFiles<'a> {
             id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             fs::create_dir_all(&self.dir)?;
             let path = run_file_path(&self.dir, id);
+            self.note(&path)?;
             let tmp = path.with_extension("sdrun.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
@@ -352,6 +367,7 @@ impl<'a> RunFiles<'a> {
             id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             fs::create_dir_all(&self.dir)?;
             let path = filter_file_path(&self.dir, id);
+            self.note(&path)?;
             let tmp = path.with_extension("sdflt.tmp");
             {
                 let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
@@ -1234,15 +1250,104 @@ pub(crate) fn adopt_snapshot(
     }
     fs::create_dir_all(runs)?;
     let mut ids = std::collections::HashMap::new();
+    let mut taken = Vec::with_capacity(layout.parts.len());
     for (i, (filter, id, _)) in layout.parts.iter().enumerate() {
         let new = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = if *filter { filter_file_path(runs, new) } else { run_file_path(runs, new) };
-        link_or_copy(&part_path(parts, i), &path)?;
+        taken.push((part_path(parts, i), path));
         ids.insert(*id, new);
+    }
+    // (Listed before any is there: see `note_unnamed`.)
+    let names: Vec<String> =
+        taken.iter().filter_map(|(_, p)| p.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect();
+    note_unnamed(runs, &names)?;
+    for (from, to) in &taken {
+        link_or_copy(from, to)?;
     }
     sync_dir(runs);
     sync_dir(parts);
     Ok((layout, ids))
+}
+
+/// The list of the run and filter files that no checkpoint names yet
+/// (beside the directory of run files), where none names them at all: the
+/// parts a snapshot's install takes, and the run files the first
+/// checkpoint or a snapshot built before it writes. A node stopped before
+/// a checkpoint names them held run files with no checkpoint, which the
+/// open takes for a checkpoint that was lost, and did not open.
+const UNNAMED: &str = "runs.unnamed";
+
+/// Lists files (names in the directory of run files `runs`) as written
+/// and named by no checkpoint, on disk before they are written.
+fn note_unnamed(runs: &Path, names: &[String]) -> Result<()> {
+    let marker = runs.with_file_name(UNNAMED);
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(&marker)?;
+    let mut list = String::new();
+    for name in names {
+        list.push_str(name);
+        list.push('\n');
+    }
+    f.write_all(list.as_bytes())?;
+    f.sync_all()?;
+    if let Some(dir) = marker.parent() {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+/// A checkpoint is written: the files listed are named by it, or no
+/// longer used (it removes those).
+pub(crate) fn named(dir: &Path) {
+    if fs::remove_file(dir.join(UNNAMED)).is_ok() {
+        sync_dir(dir);
+    }
+}
+
+/// At open: the files listed as named by no checkpoint (see `UNNAMED`).
+/// With no checkpoint at all nothing needs them (the logs hold what the
+/// database has; an install that did not get to its checkpoint is not
+/// part of it, and its snapshot is sent again), and they are removed.
+/// With a checkpoint, those it does not name are removed by the next one.
+/// Gives the names of the files removed (a file still open elsewhere can
+/// stay listed in its directory until it is closed).
+pub(crate) fn remove_unnamed(dir: &Path, has_checkpoint: bool) -> Result<Vec<String>> {
+    let marker = dir.join(UNNAMED);
+    let Ok(list) = fs::read_to_string(&marker) else { return Ok(Vec::new()) };
+    let mut removed = Vec::new();
+    if !has_checkpoint {
+        let runs = runs_dir(dir);
+        for name in list.lines().filter(|n| run_file_id(Path::new(n)).is_some() && !n.contains(['/', '\\'])) {
+            match fs::remove_file(runs.join(name)) {
+                Ok(()) => removed.push(name.to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        sync_dir(&runs);
+        tracing::warn!(dir = %dir.display(), files = removed.len(), "removed run files no checkpoint named (written before the first checkpoint, or by a snapshot install that did not finish)");
+    }
+    fs::remove_file(&marker)?;
+    sync_dir(dir);
+    Ok(removed)
+}
+
+/// The catalog LSN a shard's snapshot was taken at (see
+/// `CheckpointData::catalog_lsn`; 0 for one that does not say).
+pub(crate) fn snapshot_catalog_lsn(manifest: &Path) -> Result<u64> {
+    let layout = snapshot_layout(manifest)?
+        .ok_or_else(|| Error::Stored(format!("snapshot {}: not a shard snapshot", manifest.display())))?;
+    let mut r = snapshot_image(manifest, &layout)?;
+    let mut magic = [0u8; 12];
+    r.read_exact(&mut magic).map_err(|_| Error::Stored("not an image".into()))?;
+    if &magic[..8] != MAGIC {
+        return Err(Error::Stored("not an image".into()));
+    }
+    let (kind, buf) = read_frame(&mut r)?;
+    if kind != HEADER {
+        return Err(Error::Stored("image: no header".into()));
+    }
+    let head: Head = ciborium::from_reader(&buf[..]).map_err(|e| Error::Stored(format!("image decode: {e}")))?;
+    Ok(head.catalog_lsn)
 }
 
 /// The image of the snapshot at `path`, to read.
@@ -1325,6 +1430,9 @@ pub(crate) struct CheckpointData {
     pub attribute_cubes: Vec<CubeSnapshot>,
     /// Last LSN of each shard log covered by the checkpoint.
     pub shard_lsns: Vec<(u32, u64)>,
+    /// A shard's snapshot: the catalog LSN the node it was taken on had
+    /// applied (its cubes are those of that catalog). 0 elsewhere.
+    pub catalog_lsn: u64,
 }
 
 /// The header frame as written: what is small of the model.
@@ -1338,6 +1446,12 @@ struct HeadOut<'a> {
     reservations: &'a [crate::reservation::Reservation],
     cubes: &'a [CubeSnapshot],
     attribute_cubes: &'a [CubeSnapshot],
+    #[serde(skip_serializing_if = "is_zero")]
+    catalog_lsn: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The header frame as read (the fields of `HeadOut`).
@@ -1351,6 +1465,8 @@ struct Head {
     reservations: Vec<crate::reservation::Reservation>,
     cubes: Vec<CubeSnapshot>,
     attribute_cubes: Vec<CubeSnapshot>,
+    #[serde(default)]
+    catalog_lsn: u64,
 }
 
 /// A catalog frame as written: a piece of the model.
@@ -1406,6 +1522,7 @@ fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> R
         reservations: &d.reservations,
         cubes: &d.cubes,
         attribute_cubes: &d.attribute_cubes,
+        catalog_lsn: d.catalog_lsn,
     };
     frame(w, HEADER, &head)?;
     *frames += 1;
@@ -1477,6 +1594,7 @@ impl Assembling {
                 cubes: head.cubes,
                 attribute_cubes: head.attribute_cubes,
                 shard_lsns: head.shard_lsns,
+                catalog_lsn: head.catalog_lsn,
             },
             dimension: None,
             sandbox: None,

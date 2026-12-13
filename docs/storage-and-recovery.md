@@ -141,6 +141,19 @@ maps them as the runs of its stores, and keeps the manifest and the parts as its
 snapshot; nothing holds a whole snapshot in memory. It then continues its database log after the snapshot position and writes a
 database checkpoint (which refers to the same run files), so the installed state is durable.
 
+A shard's snapshot records the catalog position of the node it was taken on, and a replica
+installs it once its own catalog has reached that position, as a shard's log entry waits for
+the catalog position it was validated against: the snapshot's cubes are taken by name and
+incarnation, so a cube made, made again or moved while the replica was behind is there when its
+cells arrive. (A cube move waiting in the catalog for the shard's copy to catch up does not wait
+for such a snapshot: the snapshot holds the copy.)
+
+An install can be stopped at any point. The consensus log is purged up to the snapshot only
+once the install is done (the purge is taken in memory meanwhile), so a node stopped half way
+starts at the position its database holds and is sent the snapshot again. The parts it took as
+run files before the checkpoint naming them are listed first (`runs.unnamed`, see
+[Recovery](#recovery)).
+
 **Clocks.** The times in the audit log, the event log and the transaction log are each server's system
 clock's: keep every machine's clock synchronized with a time service. A server logs a warning when
 its clock is set by 5 s or more while it runs; on a cluster each node also asks the others their time
@@ -271,7 +284,11 @@ the file: the logs before it were deleted when it was written, so an older check
 would open the database without its data, and the next checkpoint would overwrite the damaged
 one. The same holds when the checkpoint is missing while run files remain, or when a log starts
 after LSN 1 with no checkpoint before it. Restore the data folder from a backup; to start from
-what is left anyway, move the damaged file aside.
+what is left anyway, move the damaged file aside. Run files written while the folder has no
+checkpoint at all (by the first checkpoint, by a cluster snapshot built before it, or taken from
+a snapshot being installed) are listed in `runs.unnamed` before they are written; a database
+stopped before a checkpoint names them removes the listed files at the next open and starts from
+its logs (nothing it holds was only in them), and the list goes with the next checkpoint.
 
 A write that a crash cut short leaves a frame at the end of the newest log segment that is not
 whole: recovery cuts the segment back to its last whole record. That is only done at the end.

@@ -606,6 +606,10 @@ impl Database {
         // an older one, or to none, opened the database empty, and the next
         // checkpoint then overwrote the damaged one (robustness X1).
         let checkpoints = checkpoint::list_checkpoints(&dir)?;
+        // (Run files written with no checkpoint in the folder, which none
+        // named before the stop: removed, the logs hold what the database
+        // has; see `checkpoint::remove_unnamed`.)
+        let undone = checkpoint::remove_unnamed(&dir, !checkpoints.is_empty())?;
         if let Some((lsn, path)) = checkpoints.last() {
             match restore_checkpoint(path, cache_limit, &shards) {
                 Ok((m, positions)) => {
@@ -622,7 +626,10 @@ impl Database {
                     )))
                 }
             }
-        } else if checkpoint::runs_dir(&dir).read_dir().is_ok_and(|mut d| d.next().is_some()) {
+        } else if checkpoint::runs_dir(&dir)
+            .read_dir()
+            .is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| !undone.iter().any(|n| e.file_name() == n.as_str()))))
+        {
             // (Run files with no checkpoint to name them: the checkpoint was
             // removed, not never written.)
             return Err(Error::Log(format!(
@@ -1146,6 +1153,7 @@ impl Database {
             cubes: Vec::new(),
             attribute_cubes: attribute_definitions(&model),
             shard_lsns: Vec::new(),
+            catalog_lsn: 0,
         };
         let cubes: Vec<&Arc<Cube>> = model.cubes().filter(|c| c.attribute_dimension().is_none()).collect();
         // Control cubes travel with the catalog; user cubes' cells with their shards.
@@ -1177,6 +1185,8 @@ impl Database {
         // is written after, without the lock.
         let gate = crate::cancel::write(&self.gate, || "the database's writers to end".into());
         let lsn = self.applied_lsn(Some(shard));
+        // (Under the gate: the model published is that of this LSN.)
+        let catalog_lsn = self.wal.last_lsn();
         let model = self.model();
         let cubes: Vec<Arc<Cube>> =
             model.cubes().filter(|c| c.attribute_dimension().is_none() && c.shard() == shard).cloned().collect();
@@ -1206,6 +1216,7 @@ impl Database {
             cubes: cubes.iter().map(|c| cube_definition(&model, c)).collect(),
             attribute_cubes: Vec::new(),
             shard_lsns: vec![(shard, lsn)],
+            catalog_lsn,
         };
         let refs: Vec<&CellStore> = stores.iter().collect();
         let files = checkpoint::RunFiles::new(&self.config.storage.data_directory, &self.run_ids);
@@ -1300,7 +1311,29 @@ impl Database {
     /// another node and received as its manifest (at `manifest`) and its
     /// parts (files of the directory `parts`): the parts become run files
     /// here (other names of them), which the stores map as their runs.
+    ///
+    /// Waits first for this node's catalog to reach the catalog LSN the
+    /// snapshot was taken with, as a shard's entry waits for the one it was
+    /// validated against: the image's cubes are taken by name and
+    /// incarnation, and a cube this node's catalog did not have yet (made,
+    /// made again or moved here in what the node missed) lost its cells
+    /// for good, the shard's log going on after the snapshot.
     pub fn install_shard_snapshot(&self, shard: u32, lsn: u64, manifest: &Path, parts: &Path) -> Result<()> {
+        let catalog_lsn = checkpoint::snapshot_catalog_lsn(manifest)?;
+        if catalog_lsn > self.wal.last_lsn() {
+            // A cube move in the catalog meanwhile waits for this shard to
+            // reach the copy's end, which this snapshot holds: it is told
+            // (see `wait_shard_to_apply`).
+            struct Pending<'a>(&'a Shards, u32);
+            impl Drop for Pending<'_> {
+                fn drop(&mut self) {
+                    self.0.installing.lock().remove(&self.1);
+                }
+            }
+            self.shards.installing.lock().insert(shard, (lsn, catalog_lsn));
+            let _pending = Pending(&self.shards, shard);
+            self.wait_catalog_to_apply(catalog_lsn)?;
+        }
         {
             // No checkpoint until the stores hold the runs (it would remove
             // their files).
@@ -1414,7 +1447,7 @@ impl Database {
                 if let Op::MoveCube { staged, pages, .. } = op {
                     if let Some(shard) = self.model().cube(staged).ok().map(|s| s.shard()) {
                         if self.shards.is_local(shard) {
-                            self.wait_shard_to_apply(shard, *pages)?;
+                            self.wait_shard_to_apply(shard, *pages, lsn)?;
                         }
                     }
                 }
@@ -2514,12 +2547,18 @@ impl Database {
     /// Waits, to apply a catalog record that takes cells written through a
     /// shard's log (a cube move), for this node to have applied that log up
     /// to `lsn`: for as long as it takes, as `wait_catalog_to_apply` does
-    /// the other way round.
-    fn wait_shard_to_apply(&self, shard: u32, lsn: u64) -> Result<()> {
+    /// the other way round. Not for a snapshot of that shard that reaches
+    /// `lsn` and waits to be installed until the catalog has passed
+    /// `catalog_lsn` (the record waiting): each would wait for the other.
+    /// The snapshot replaces the cells the record takes, and its cubes are
+    /// those of a catalog that has the record.
+    fn wait_shard_to_apply(&self, shard: u32, lsn: u64, catalog_lsn: u64) -> Result<()> {
         let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to reach LSN {lsn}"));
         let started = std::time::Instant::now();
         let mut told = Duration::ZERO;
-        while self.visible_lsn(shard) < lsn {
+        let snapshot_holds_it =
+            || self.shards.installing.lock().get(&shard).is_some_and(|(s, c)| *s >= lsn && *c >= catalog_lsn);
+        while self.visible_lsn(shard) < lsn && !snapshot_holds_it() {
             if self.shutdown.load(Ordering::Acquire) {
                 return Err(Error::Remote(format!(
                     "shard {shard} did not reach LSN {lsn} before the database shut down"
@@ -3071,6 +3110,7 @@ impl Database {
         let refs: Vec<&CellStore> = stores.iter().map(|(_, s)| s).collect();
         let files = checkpoint::RunFiles::new(dir, &self.run_ids);
         let path = checkpoint::write(dir, &data, &refs, &files)?;
+        checkpoint::named(dir);
         // What this checkpoint cost to write (runs written before stay).
         self.last_image_bytes.store(fs::metadata(&path).map_or(0, |m| m.len()) + files.written(), Ordering::Relaxed);
         drop(stores);
@@ -3204,6 +3244,7 @@ fn image_header(
         cubes: stores.iter().map(|(c, _)| cube_definition(model, c)).collect(),
         attribute_cubes: attribute_definitions(model),
         shard_lsns,
+        catalog_lsn: 0,
     }
 }
 

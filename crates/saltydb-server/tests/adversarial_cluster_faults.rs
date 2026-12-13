@@ -2060,6 +2060,18 @@ impl Fleet {
         wait_until("a purged log", || mark.exists());
     }
 
+    /// Waits until a node has purged the log of a group past entry `index`.
+    #[track_caller]
+    fn purged_past(&self, me: usize, group: &str, index: u64) {
+        let mark = self.folder(me).join("raft").join(group).join("purged");
+        wait_until("a log purged past an entry", || {
+            std::fs::read(&mark)
+                .ok()
+                .and_then(|b| ciborium::from_reader::<openraft::LogId<u64>, _>(&b[..]).ok())
+                .is_some_and(|l| l.index > index)
+        });
+    }
+
     /// Waits until the leader of a cube's shard has purged that shard's
     /// log behind a snapshot.
     #[track_caller]
@@ -2127,13 +2139,11 @@ fn a_snapshot_cut_off_half_way_is_sent_again() {
 /// A follower that is being sent snapshots is stopped a moment after it
 /// started, four times over, each time a little later (in the middle of
 /// receiving or installing one), then left to run: it ends with what the
-/// others hold. (Fails about one run in eight: a stop that falls between
-/// the purge of the node's log and the end of the install leaves the
-/// log purged past what the node holds; its consensus group then stops
-/// with "purge_upto <= committed" at every start and the cells of the
-/// snapshot never arrive.)
+/// others hold. (Failed about one run in eight while the purge of the
+/// node's log was recorded before the install was done: a stop between
+/// the two left the log purged past what the node held, and its group
+/// stopped with "purge_upto <= committed" at every start.)
 #[test]
-#[ignore = "finding: a node stopped while it installs a shard's snapshot starts with its log purged past what it holds: the group panics and the cells never arrive (here: one run in eight)"]
 fn a_follower_stopped_while_it_takes_a_snapshot() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 2, 900);
@@ -2288,10 +2298,10 @@ fn prepared_writes_travel_in_a_shards_snapshot() {
 
 /// A cube is deleted and made again under the same name while a node is
 /// down, and the logs are purged: the node, back by snapshots, holds the
-/// new cube's cells only, none of the cube it knew. (Fails about one run
-/// in three: when the shard's snapshot is installed before the catalog's.)
+/// new cube's cells only, none of the cube it knew. (Failed about one run
+/// in three while a shard's snapshot could be installed before the
+/// catalog's.)
 #[test]
-#[ignore = "finding: a shard snapshot installed before the catalog has the cube drops that cube's cells on the node, for good (here: one run in three)"]
 fn a_cube_made_again_behind_a_snapshot_keeps_none_of_its_old_cells() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 2, 30);
@@ -2320,10 +2330,9 @@ fn a_cube_made_again_behind_a_snapshot_keeps_none_of_its_old_cells() {
 
 /// A follower loses its folder after the leaders have purged their logs:
 /// started empty it is filled from snapshots alone, and is then good for
-/// a majority when another node stops. (Fails about every other run:
-/// when a shard's snapshot is installed before the catalog's.)
+/// a majority when another node stops. (Failed about every other run
+/// while a shard's snapshot could be installed before the catalog's.)
 #[test]
-#[ignore = "finding: a shard snapshot installed before the catalog has the cube drops that cube's cells on the node, for good (here: every other run)"]
 fn a_follower_that_lost_its_folder_is_filled_from_snapshots() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 1, 60);
@@ -2518,9 +2527,9 @@ fn a_cube_moved_while_a_node_is_down_is_whole_on_that_node() {
 /// by an image of the catalog (it never sees the record of the move) and
 /// by a snapshot of the shard the cube went to, and its own copy of the
 /// cube must be the moved cube's cells, not those of the shard the cube
-/// left, nor none. (Fails about one run in six.)
+/// left, nor none. (Failed about one run in six while a shard's snapshot
+/// could be installed before the catalog's.)
 #[test]
-#[ignore = "finding: a node brought back by snapshots after a cube was moved while it was down can end without the cube's cells (here: one run in six)"]
 fn a_cube_moved_while_a_node_is_down_is_whole_on_a_node_brought_back_by_snapshots() {
     moved_while_a_node_is_down(Fleet::snapshotting(3, 3));
 }
@@ -2921,10 +2930,10 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
 /// both are purged, so the node is brought back by two snapshots: the
 /// catalog's (which has the cube) and the shard's (which has its cells).
 /// They come from two leaders, in either order; here the shard's comes
-/// first (the link to the catalog's leader is down a little longer). The
-/// node must end with the cube's cells either way.
+/// first (the link to the catalog's leader is down a little longer): its
+/// install waits for the node's catalog to reach the one it was taken
+/// with. The node must end with the cube's cells either way.
 #[test]
-#[ignore = "finding: a shard snapshot installed before the catalog has the cube drops that cube's cells on the node, for good"]
 fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_comes_first() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 0, 30);
@@ -2950,20 +2959,38 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
     let Some((name, shard, leader)) = made else {
         panic!("no shard is led by another running node than the catalog's leader");
     };
+    // (The node stopped has no more of the shard's log than this.)
+    let held = fleet.n(leader).db().applied_lsn(Some(shard));
     let mut ledger = Ledger::default();
     ledger.fill_again(&fleet, &[cat, leader], &name, 0..20);
     for i in 0..8 {
         a.ok_again("POST", "/Dimensions", dim(&format!("Spare{i}"), &["x"]));
     }
     fleet.purged(cat, "catalog");
-    fleet.purged(leader, &format!("shard-{shard}"));
+    // (Past what the node holds: a purge from before it stopped left the
+    // entries it needs, and the shard's log came first, not a snapshot.)
+    fleet.purged_past(leader, &format!("shard-{shard}"), held);
     drop(a);
     // The node starts without its link to the catalog's leader: the
     // shard's snapshot is the first to arrive.
     fleet.cut(away, cat);
     let back = fleet.start(away);
-    let installed = fleet.folder(away).join("raft").join(format!("shard-{shard}")).join("snapshot.meta");
-    wait_until("the shard's snapshot on the node", || installed.exists());
+    // (Written as the install begins, before the database takes it; the
+    // other once it is installed.) An entry of the shard's log sent to the
+    // node before it stopped can still reach it once it is back (sent
+    // again by the leader's link to it): it waits for the catalog, and
+    // the snapshot after it. Either way the node must end with the cells.
+    let group = fleet.folder(away).join("raft").join(format!("shard-{shard}"));
+    let entry_first = || {
+        back.status().is_some_and(|s| {
+            s["Groups"].as_array().is_some_and(|g| {
+                g.iter().any(|g| g["Shard"] == json!(shard) && g["LastLogIndex"].as_u64() > g["AppliedIndex"].as_u64())
+            })
+        })
+    };
+    wait_until("the shard's snapshot on the node", || {
+        group.join("snapshot.installing").exists() || group.join("snapshot.meta").exists() || entry_first()
+    });
     assert!(back.db().model().cube(&name).is_err(), "the catalog came first: the test did not order the snapshots");
     fleet.mend_all();
     wait_until("the cube on the node", || back.db().model().cube(&name).is_ok());
@@ -2972,13 +2999,13 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
 
 /// A node is stopped while it installs the snapshot of a shard held in
 /// run files (90,000 cells; the node was down while they were written,
-/// and the log behind them is purged). Its consensus log is marked as
-/// purged up to the snapshot as the install begins, and that is when it
-/// is stopped. Started again it must open its database and end with the
-/// shard's cells: the install is done again or carried on, not left half
-/// made.
+/// and the log behind them is purged). It has written no checkpoint yet,
+/// and is stopped once it has run files no checkpoint names: as the
+/// install takes the snapshot's parts as run files (or as it builds a
+/// snapshot of its own, where it caught up from the log). Started again it
+/// must open its database and end with the shard's cells: the install is
+/// done again or carried on, not left half made.
 #[test]
-#[ignore = "finding: a node stopped while it installs a shard's snapshot does not open its database again (run files without a checkpoint), or starts with its log purged past what it holds"]
 fn a_node_stopped_while_it_installs_a_snapshot_of_runs_starts_again() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 0, 300);
@@ -3021,13 +3048,14 @@ fn a_node_stopped_while_it_installs_a_snapshot_of_runs_starts_again() {
         let coords = model.resolve(grid, &["R5".into(), "S5".into()]).unwrap();
         grid.stored_now(&coords, false)
     };
-    // The node starts, and stops when its log is marked as purged.
-    let mark = fleet.folder(2).join("raft").join(format!("shard-{shard}")).join("purged");
-    let before = std::fs::metadata(&mark).and_then(|m| m.modified()).ok();
+    // The node starts, and stops when it has begun to write run files
+    // (the list of those no checkpoint names is written first, and removed
+    // once a checkpoint names them).
+    let mark = fleet.folder(2).join("runs.unnamed");
     fleet.start(2);
     let began = Instant::now();
-    while std::fs::metadata(&mark).and_then(|m| m.modified()).ok() == before {
-        assert!(began.elapsed() < Duration::from_secs(30), "the node was sent no snapshot");
+    while !mark.exists() {
+        assert!(began.elapsed() < Duration::from_secs(30), "the node wrote no run file");
         std::thread::yield_now();
     }
     fleet.slots[2].lock().unwrap().take().unwrap().halt();

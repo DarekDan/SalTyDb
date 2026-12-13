@@ -262,7 +262,11 @@ cellset routing. JSON REST stays the client-facing API.
   log has grown by `SnapshotAfterLogMb` and by the size of the last snapshot (or every
   `SnapshotEveryEntries`, if set); installing one replaces that state, restarts the database log after
   the snapshot index and writes a checkpoint. Cubes that survive a catalog snapshot keep their
-  cells (cells of deleted elements are purged).
+  cells (cells of deleted elements are purged). A shard snapshot carries the catalog position it
+  was taken at and is installed once the replica's catalog has reached it (a cube move waiting
+  for that shard's copy is let through: the snapshot holds the copy). The consensus log is
+  purged up to an installed snapshot only once the install is durable, so a node stopped during
+  one starts where its database is and is sent the snapshot again.
 * Membership changes. The nodes and the shard placement are catalog state
   (`SetClusterMembership`, seeded from the configuration at first start), so every node, a
   joining one included, learns every address and where each shard lives. `POST

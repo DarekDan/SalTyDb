@@ -481,6 +481,9 @@ const SNAPSHOT_PREFIX: &str = "snapshot-";
 const SNAPSHOT_RECEIVING: &str = "snapshot.receiving";
 /// An image being built.
 const SNAPSHOT_BUILDING: &str = "snapshot.building";
+/// The log id of the snapshot being installed, kept from before the
+/// database takes it until it is the current one (see `installed_at`).
+const SNAPSHOT_INSTALLING: &str = "snapshot.installing";
 /// The directories of the parts of shard snapshots (each under a name of
 /// its own: a directory is never renamed, its files may be open).
 const PARTS_PREFIX: &str = "parts-";
@@ -530,6 +533,25 @@ pub struct LogStore {
     /// installed and one that is built here are made current one after the
     /// other, the older never over the newer (see `save_built_snapshot`).
     saving: Arc<Mutex<()>>,
+    /// What the log may purge for good (see [`Purging`]).
+    purging: Arc<Mutex<Purging>>,
+}
+
+/// A purge is made durable only up to what the state machine has made
+/// durable: the consensus library purges the log up to a snapshot it is
+/// installing as soon as it hands the snapshot over, while the install is
+/// still under way. Recorded at once, a node stopped before the install's
+/// checkpoint started with its log purged past what its database held,
+/// and its group stopped for good (`purged > applied`). Such a purge is
+/// taken in memory and recorded once the install is done.
+#[derive(Default)]
+struct Purging {
+    /// A snapshot is being installed.
+    installing: bool,
+    /// How far the state machine has applied (last told).
+    applied: u64,
+    /// A purge taken in memory only.
+    deferred: Option<LogId<NodeId>>,
 }
 
 fn io<E: std::fmt::Display>(e: E) -> std::io::Error {
@@ -638,6 +660,7 @@ impl LogStore {
             last_log_id = last_purged;
         }
         Ok(LogStore {
+            purging: Arc::default(),
             saving: Arc::new(Mutex::new(())),
             staged: Arc::new(Staged::new(dir.join("staged"))),
             inner: Arc::new(Mutex::new(LogInner {
@@ -734,6 +757,92 @@ impl LogStore {
         Ok(())
     }
 
+    /// A purge as the consensus library sees it, recorded for good only
+    /// up to what the state machine has made durable (see [`Purging`]).
+    fn purge_as_far_as_safe(&self, log_id: LogId<NodeId>) -> std::io::Result<()> {
+        let mut purging = self.purging.lock();
+        if !purging.installing && log_id.index <= purging.applied {
+            return self.purge_upto(log_id);
+        }
+        if purging.deferred.is_none_or(|d| d.index < log_id.index) {
+            purging.deferred = Some(log_id);
+        }
+        // In memory: the log reads as purged; its file and the `purged`
+        // file stay as they are, and entries after the purge are appended
+        // after those there (a gap that is closed when the purge is
+        // recorded, or at the next start: `close_a_gap`).
+        let mut inner = self.inner.lock();
+        while inner.tail.front().is_some_and(|e| e.0.log_id.index <= log_id.index) {
+            if let Some((_, n)) = inner.tail.pop_front() {
+                inner.tail_bytes -= n;
+            }
+        }
+        inner.last_purged = Some(log_id);
+        if inner.last_log_id.is_none_or(|l| l.index < log_id.index) {
+            inner.last_log_id = Some(log_id);
+        }
+        tracing::debug!(dir = %inner.dir.display(), index = log_id.index, "a purge waits for the state machine");
+        Ok(())
+    }
+
+    /// The state machine has applied (durably) up to `applied`: a purge
+    /// that waited for it is recorded.
+    fn applied(&self, applied: u64) -> std::io::Result<()> {
+        let mut purging = self.purging.lock();
+        purging.applied = applied;
+        if purging.installing {
+            return Ok(());
+        }
+        match purging.deferred {
+            Some(d) if d.index <= applied => {
+                self.purge_upto(d)?;
+                purging.deferred = None;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// At the start: a log file with a gap in its entries (a purge taken
+    /// in memory during a snapshot's install, and entries appended after
+    /// it, when the node stopped). Where the install was done (the current
+    /// snapshot covers the gap) the purge is recorded; where it was not,
+    /// the database holds what is before the gap and the entries after it
+    /// are cut (the snapshot and they are sent again).
+    fn close_a_gap(&self) -> std::io::Result<()> {
+        let (gap, dir) = {
+            let inner = self.inner.lock();
+            let gap = inner.offsets.windows(2).find(|w| w[1].0 != w[0].0 + 1).map(|w| (w[0].0, w[1].0, w[1].1));
+            (gap, inner.dir.clone())
+        };
+        let Some((before, after, offset)) = gap else { return Ok(()) };
+        let snapshot = current_snapshot(&dir).and_then(|(meta, _, _)| meta.last_log_id);
+        if let Some(s) = snapshot.filter(|s| s.index + 1 >= after) {
+            tracing::warn!(dir = %dir.display(), before, after, snapshot = s.index, "the consensus log holds a gap its snapshot covers: purged up to the snapshot");
+            self.purge_upto(s)?;
+            // (Further gaps, if any.)
+            return self.close_a_gap();
+        }
+        tracing::warn!(dir = %dir.display(), before, after, "the consensus log holds a gap left by a snapshot install that did not finish: the entries after it are cut");
+        let mut inner = self.inner.lock();
+        inner.file.flush()?;
+        set_len(&inner.path, offset)?;
+        let keep = inner.offsets.partition_point(|(i, _, _)| *i <= before);
+        inner.offsets.truncate(keep);
+        inner.end = offset;
+        inner.tail.clear();
+        inner.tail_bytes = 0;
+        let last = inner.offsets.last().map(|(i, _, _)| *i);
+        let purged = inner.last_purged;
+        drop(inner);
+        let last_id = match last {
+            Some(i) => self.log_id_at(i),
+            None => purged,
+        };
+        self.inner.lock().last_log_id = last_id;
+        Ok(())
+    }
+
     /// Appends entries to the file and the in-memory tail.
     fn append_entries(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>) -> std::io::Result<()> {
         let mut inner = self.inner.lock();
@@ -808,6 +917,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = LogStore;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, SErr> {
+        on_disk(|| self.close_a_gap()).map_err(|e| StorageIOError::read_logs(&e))?;
         let inner = self.inner.lock();
         Ok(LogState { last_purged_log_id: inner.last_purged, last_log_id: inner.last_log_id })
     }
@@ -890,7 +1000,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
-        on_disk(|| self.purge_upto(log_id)).map_err(|e| StorageIOError::write_logs(&e).into())
+        on_disk(|| self.purge_as_far_as_safe(log_id)).map_err(|e| StorageIOError::write_logs(&e).into())
     }
 }
 
@@ -1059,6 +1169,18 @@ impl LogStore {
     }
 }
 
+/// The log id of entry `index` where the log has it no more and the
+/// database is there: a snapshot installed (the one being installed, or
+/// the current one) whose purge was not recorded when the node stopped.
+fn installed_at(dir: &Path, index: u64) -> Option<LogId<NodeId>> {
+    let installing = std::fs::read(dir.join(SNAPSHOT_INSTALLING))
+        .ok()
+        .and_then(|b| ciborium::from_reader::<Option<LogId<NodeId>>, _>(&b[..]).ok())
+        .flatten();
+    let current = current_snapshot(dir).and_then(|(meta, _, _)| meta.last_log_id);
+    [installing, current].into_iter().flatten().find(|l| l.index == index)
+}
+
 /// The current snapshot's metadata, image file and directory of parts.
 fn current_snapshot(dir: &Path) -> Option<(SnapshotMeta<NodeId, BasicNode>, PathBuf, PathBuf)> {
     let bytes = std::fs::read(dir.join(SNAPSHOT_META)).ok()?;
@@ -1074,7 +1196,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn applied_state(&mut self) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), SErr> {
         let db = self.db()?;
         let applied = db.applied_lsn(self.group);
-        let log_id = if applied == 0 { None } else { self.log.log_id_at(applied) };
+        let log_id = if applied == 0 {
+            None
+        } else {
+            self.log.log_id_at(applied).or_else(|| installed_at(&self.log.dir(), applied))
+        };
+        self.log.applied(applied).map_err(|e| StorageIOError::write_logs(&e))?;
         Ok((log_id, self.stored_membership()?))
     }
 
@@ -1088,6 +1215,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let entries: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
         let membership_path = self.log.membership_path();
         let staged = self.log.staged.clone();
+        let log = self.log.clone();
         // The database may block (fsync, waiting for the catalog): keep it
         // off the runtime's worker threads.
         tokio::task::spawn_blocking(move || -> Result<Vec<CmdReply>, SErr> {
@@ -1117,6 +1245,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 .map_err(|x| StorageIOError::apply(e.log_id, &x))?;
                 out.push(r);
             }
+            log.applied(db.applied_lsn(group)).map_err(|e| StorageIOError::write_logs(&e))?;
             Ok(out)
         })
         .await
@@ -1151,9 +1280,24 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let meta = meta.clone();
         let staged = self.log.staged.clone();
         let saving = self.log.saving.clone();
+        let log = self.log.clone();
+        // Until the install is done, the log purges nothing for good.
+        log.purging.lock().installing = true;
+        struct Installing(LogStore);
+        impl Drop for Installing {
+            fn drop(&mut self) {
+                self.0.purging.lock().installing = false;
+            }
+        }
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let installing = Installing(log);
             // (No command is still coming where a snapshot was taken.)
             staged.wipe();
+            // The snapshot's log id, for the database's position once it
+            // has taken it and before the snapshot is the current one.
+            let mut buf = Vec::new();
+            ciborium::into_writer(&meta.last_log_id, &mut buf).map_err(io)?;
+            write_atomic(&dir, SNAPSHOT_INSTALLING, &buf, true)?;
             let received = dir.join(SNAPSHOT_RECEIVING);
             let parts = parts.unwrap_or_else(|| new_parts(&dir));
             match group {
@@ -1167,8 +1311,15 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let mut buf = Vec::new();
             ciborium::into_writer(&meta.last_membership, &mut buf).map_err(io)?;
             write_atomic(&dir, MEMBERSHIP_FILE, &buf, true)?;
-            let _saving = saving.lock();
-            save_snapshot(&dir, &meta, &received, &parts).map(|_| ())
+            {
+                let _saving = saving.lock();
+                save_snapshot(&dir, &meta, &received, &parts)?;
+            }
+            let log = &installing.0;
+            log.purging.lock().installing = false;
+            log.applied(db.applied_lsn(group))?;
+            let _ = std::fs::remove_file(dir.join(SNAPSHOT_INSTALLING));
+            Ok(())
         })
         .await
         .map_err(|e| StorageIOError::write_snapshot(None, &io(e)))?
@@ -1304,6 +1455,72 @@ mod tests {
 
     fn indexes(v: &[Entry<TypeConfig>]) -> Vec<(u64, u64)> {
         v.iter().map(|e| (e.log_id.leader_id.term, e.log_id.index)).collect()
+    }
+
+    /// A purge past what the state machine holds (the consensus library
+    /// purges up to a snapshot as soon as it hands it over, while the
+    /// install is under way) is not recorded until the state machine has
+    /// it. A node stopped before that starts with what its log had (the
+    /// entries appended after the purge, behind a gap, cut), and one
+    /// stopped once the snapshot was current starts purged up to it.
+    #[test]
+    fn a_purge_waits_for_the_snapshot_being_installed() {
+        let id = |index: u64| LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
+        let recorded = |dir: &Path| read_kept::<LogId<NodeId>>(&dir.join(PURGED_FILE)).unwrap().map(|l| l.index);
+        // A log of entries 1 to 5, applied up to 3 and purged there; a
+        // snapshot of entry 19 being installed, the log purged up to it and
+        // entries 20 and 21 appended.
+        let stopped = |dir: &Path| {
+            let log = LogStore::open(dir, SyncMode::Never).unwrap();
+            log.append_entries((1..=5).map(|i| entry(1, i))).unwrap();
+            log.applied(3).unwrap();
+            log.purge_as_far_as_safe(id(3)).unwrap();
+            assert_eq!(recorded(dir), Some(3), "a purge of what is applied is recorded at once");
+            log.purging.lock().installing = true;
+            log.purge_as_far_as_safe(id(19)).unwrap();
+            assert_eq!(log.inner.lock().last_purged, Some(id(19)), "the log reads as purged");
+            assert_eq!(recorded(dir), Some(3), "a purge past the state machine is not recorded");
+            log.append_entries([entry(1, 20), entry(1, 21)]).unwrap();
+            log
+        };
+        // Stopped there.
+        let dir = tempfile::tempdir().unwrap();
+        drop(stopped(dir.path()));
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        log.close_a_gap().unwrap();
+        assert_eq!(indexes(&log.read_range(0, 100).unwrap()), vec![(1, 4), (1, 5)]);
+        assert_eq!(log.inner.lock().last_log_id, Some(id(5)));
+        assert_eq!(recorded(dir.path()), Some(3));
+        // The install done: recorded, the entries after it kept.
+        let dir = tempfile::tempdir().unwrap();
+        let log = stopped(dir.path());
+        log.purging.lock().installing = false;
+        log.applied(19).unwrap();
+        assert_eq!(recorded(dir.path()), Some(19));
+        drop(log);
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        log.close_a_gap().unwrap();
+        assert_eq!(indexes(&log.read_range(0, 100).unwrap()), vec![(1, 20), (1, 21)]);
+        // Stopped once the snapshot was the current one, before the purge
+        // was recorded: purged up to it at the start, and the database's
+        // position (entry 19) has its log id.
+        let dir = tempfile::tempdir().unwrap();
+        drop(stopped(dir.path()));
+        let meta = SnapshotMeta {
+            last_log_id: Some(id(19)),
+            last_membership: StoredMembership::default(),
+            snapshot_id: "1-19".into(),
+        };
+        let (data, parts) = (dir.path().join("received"), dir.path().join(format!("{PARTS_PREFIX}a")));
+        std::fs::write(&data, "image").unwrap();
+        std::fs::create_dir_all(&parts).unwrap();
+        save_snapshot(dir.path(), &meta, &data, &parts).unwrap();
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        log.close_a_gap().unwrap();
+        assert_eq!(indexes(&log.read_range(0, 100).unwrap()), vec![(1, 20), (1, 21)]);
+        assert_eq!(recorded(dir.path()), Some(19));
+        assert_eq!(installed_at(dir.path(), 19), Some(id(19)));
+        assert_eq!(installed_at(dir.path(), 18), None);
     }
 
     /// A log folder whose files were changed at random (the log, the vote,

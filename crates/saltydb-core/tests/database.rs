@@ -235,6 +235,40 @@ fn a_lost_checkpoint_stops_the_open_instead_of_opening_empty() {
     assert_eq!(num(&db, "Total", "Year", "Sales"), 13.0);
 }
 
+/// Run files written before the first checkpoint (by it, by a snapshot
+/// built before it, or taken from a snapshot being installed) are listed
+/// as named by no checkpoint before they are written. A database stopped
+/// before the checkpoint that names them opens from its logs, without
+/// them; a run file that is not listed still stops the open (the
+/// checkpoint that named it is missing).
+#[test]
+fn run_files_no_checkpoint_named_yet_do_not_stop_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        build_sales(&db);
+        db.write_cell("Sales", &addr("North", "Jan", "Sales"), 10.0).unwrap();
+        db.shutdown().unwrap();
+    }
+    let runs = dir.path().join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join("run-0000000000000001.sdrun"), b"half written").unwrap();
+    std::fs::write(runs.join("filter-0000000000000002.sdflt"), b"half written").unwrap();
+    std::fs::write(dir.path().join("runs.unnamed"), "run-0000000000000001.sdrun\nfilter-0000000000000002.sdflt\n")
+        .unwrap();
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        assert_eq!(num(&db, "Total", "Year", "Sales"), 10.0);
+        db.shutdown().unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 0, "the files listed are removed");
+    assert!(!dir.path().join("runs.unnamed").exists());
+    // One that is not listed.
+    std::fs::write(runs.join("run-0000000000000003.sdrun"), b"named by a lost checkpoint").unwrap();
+    let Err(e) = Database::open(cfg(dir.path())) else { panic!("a run file nothing lists opened") };
+    assert!(e.to_string().contains("no checkpoint"), "{e}");
+}
+
 #[test]
 fn torn_log_tail_loses_only_last_transaction() {
     let dir = tempfile::tempdir().unwrap();

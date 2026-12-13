@@ -146,6 +146,10 @@ pub(super) struct Shards {
     /// that asks how far the shard is applied must not count the entry
     /// until its cells are there.
     pub(super) applying: Mutex<HashMap<u32, u64>>,
+    /// Per shard, while a snapshot of it waits to be installed here (for
+    /// this node's catalog to reach the one it was taken with): the shard
+    /// LSN and the catalog LSN it was taken at.
+    pub(super) installing: Mutex<HashMap<u32, (u64, u64)>>,
     /// Reads a replica here answered (statistics).
     pub(super) served_by_replica: AtomicU64,
 }
@@ -212,6 +216,7 @@ impl Shards {
             follower_reads: sh.role.as_ref().is_none_or(|r| r.follower_reads),
             seen: Mutex::new(HashMap::new()),
             applying: Mutex::new(HashMap::new()),
+            installing: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),
         }
     }
