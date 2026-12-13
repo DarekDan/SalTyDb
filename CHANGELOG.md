@@ -20,6 +20,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: a request through a node whose catalog is a moment behind the leader's is answered again once it has caught up when it named an element, member, subset or sandbox the node did not know yet (answered `400`), or named as new a view, process, chore, dimension or other object deleted through another node a moment before (answered `400` or `409`); the status is unchanged where the answer stands (before, only a `404` or a failed query was answered again: an edge to an element made through another node a moment before was refused "Could not find element", and a view made again right after its deletion through another node "already exists"); a process or chore run that failed is not answered again, since it may have committed or written files first (before, one whose failure was a `404` was run a second time where the catalog had moved).
 - Clusters: a node that led a shard and gave its replica up to a node added (`AddNode`) reads and writes the shard through the group's new leader, and its member of the group is shut down once the change has committed (started again from its log if the shard is placed back on it). Before, the member left behind still named its own node the leader: every read and write of the shard through that node was sent to it again and again until it answered 503 "no leader", and nothing stopped it. A follower voted out of a shard's group is shut down too, a few election timeouts after the group commits its joint members (it heard nothing more from the group, still took itself for a voter, and called elections without end), as is a member taken up again and then given up a second time (the second change left it running). A node also no longer takes a member the group's committed membership leaves out for the leader, and a request answered "not the leader, none known" tries the group's next member rather than the same hint again.
 
+### Changed
+
+- Libraries: rustls 0.23.49 (still with the ring provider), ureq 3.6.0, openraft 0.9.26 at the least.
+
 ## 0.9.0-beta.23
 
 ### Added

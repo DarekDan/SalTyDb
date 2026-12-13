@@ -24,7 +24,7 @@ mimalloc.workspace = true
 serde_json.workspace = true
 ciborium.workspace = true
 crc32fast.workspace = true
-openraft = { version = "0.9.25", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
+openraft = { version = "0.9.26", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
 argon2 = "0.6"
 # (Already built for TLS: its SHA-256 hashes application tokens.)
 ring = "0.17"
