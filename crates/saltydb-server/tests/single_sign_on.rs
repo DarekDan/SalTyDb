@@ -168,6 +168,7 @@ fn ed(kid: &str) -> Key {
 }
 
 fn token(alg: Algorithm, key: &Key, claims: &Value) -> String {
+    saltydb_server::jwt::install();
     let mut header = jsonwebtoken::Header::new(alg);
     header.kid = Some(key.kid.clone());
     format!("Bearer {}", jsonwebtoken::encode(&header, claims, &key.signing).unwrap())
@@ -753,6 +754,7 @@ fn signature_algorithms() {
         assert_eq!(site.who(&token(*alg, key, &claims)), (200, json!("dana")), "{alg:?}");
     }
     // A key of another kind than the algorithm is no key for it.
+    saltydb_server::jwt::install();
     let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
     header.kid = Some("e1".into());
     let crossed = format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &r.signing).unwrap());
@@ -779,11 +781,12 @@ fn signature_algorithms() {
     assert_eq!(with_all.who(&unsigned).0, 401);
     // The published key used as a shared secret.
     let public = r.jwk["n"].as_str().unwrap();
+    saltydb_server::jwt::install();
     let mut header = jsonwebtoken::Header::new(Algorithm::HS256);
     header.kid = Some("r1".into());
     let confused = format!(
         "Bearer {}",
-        jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(public.as_bytes())).unwrap()
+        jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(public.as_bytes()).unwrap()).unwrap()
     );
     assert_eq!(with_all.who(&confused).0, 401);
     assert_eq!(with_all.who(&token(Algorithm::RS256, &r, &claims)).0, 200);

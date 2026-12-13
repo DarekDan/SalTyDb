@@ -23,6 +23,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ### Changed
 
 - Libraries: rustls 0.23.49 (still with the ring provider), ureq 3.6.0, openraft 0.9.26 at the least.
+- Authentication: jsonwebtoken 12, which leaves its cryptography to a provider of the program's choosing: the server's own (`jwt::PROVIDER`), over ring as for TLS, signs the session tokens and checks an identity provider's bearer tokens (every algorithm as before). The crate's own providers (aws-lc-rs, or the RustCrypto crates) are not built, and its PEM reading is left out.
 
 ## 0.9.0-beta.23
 

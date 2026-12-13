@@ -175,6 +175,7 @@ pub struct SessionInfo {
 
 impl Sessions {
     pub fn new(timeout_minutes: u64) -> Sessions {
+        crate::jwt::install();
         let mut key = [0u8; 32];
         random_bytes(&mut key);
         Sessions {
@@ -190,8 +191,8 @@ impl Sessions {
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
             lifetime: None,
             next: std::sync::atomic::AtomicU64::new(1),
-            encoding: jsonwebtoken::EncodingKey::from_secret(&key),
-            decoding: jsonwebtoken::DecodingKey::from_secret(&key),
+            encoding: jsonwebtoken::EncodingKey::from_secret(&key).expect("a key of 32 bytes"),
+            decoding: jsonwebtoken::DecodingKey::from_secret(&key).expect("a key of 32 bytes"),
         }
     }
 
@@ -1069,6 +1070,7 @@ fn claim<'c>(claims: &'c Value, name: &str) -> Option<&'c Value> {
 
 fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
     let cfg = db.config().security.oauth.clone()?;
+    crate::jwt::install();
     let header = jsonwebtoken::decode_header(token).ok()?;
     // Signed as this server takes tokens to be signed, not as the token
     // says it may be; never with a shared secret (security M9).
