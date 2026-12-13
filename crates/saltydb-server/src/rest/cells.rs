@@ -43,29 +43,35 @@ pub(crate) fn stream_cellset(
     let compact = compact_format() && cell_opts.expand.is_empty();
     let head = match if compact { None } else { cellset_head(model, cs, &rest, &items, &context) } {
         Some(head) => head,
-        None => {
-            let mut head = render_entity(model, &Node::Cellset(cs.clone()), &rest)?;
-            prepend_context(&mut head, context);
-            if compact {
-                strip_etags(&mut head);
-                head = compact_body(head);
-                COMPACT_WRITTEN.with(|c| c.set(true));
-            }
-            serde_json::to_vec(&head).map_err(|e| Reply::error(500, "500", e.to_string()))?
-        }
+        None => Head {
+            start: {
+                let mut head = render_entity(model, &Node::Cellset(cs.clone()), &rest)?;
+                prepend_context(&mut head, context);
+                if compact {
+                    strip_etags(&mut head);
+                    head = compact_body(head);
+                    COMPACT_WRITTEN.with(|c| c.set(true));
+                }
+                let mut start = serde_json::to_vec(&head).map_err(|e| Reply::error(500, "500", e.to_string()))?;
+                start.pop();
+                start
+            },
+            axes: None,
+        },
     };
     let (model, cs) = (model.clone(), cs.clone());
     let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
+        let start = &head.start;
         if compact {
             // The value array, reopened to append the cells.
-            w.write_all(&head[..head.len() - 2])?;
-            w.write_all(if head[head.len() - 3] == b'[' { b"[" } else { b",[" })?;
+            w.write_all(&start[..start.len() - 1])?;
+            w.write_all(if start[start.len() - 2] == b'[' { b"[" } else { b",[" })?;
             write_cells(w, &model, &cs, &cell_opts, pick.as_deref())?;
             return w.write_all(b"]]}");
         }
         // The head object, reopened to append the cells.
-        w.write_all(&head[..head.len() - 1])?;
-        w.write_all(if head.len() > 2 { b"," } else { b"" })?;
+        head.write(w, &model)?;
+        w.write_all(if head.start.len() > 1 || head.axes.is_some() { b"," } else { b"" })?;
         if wants_count(&cell_opts) {
             write!(w, "\"Cells@odata.count\":{total},")?;
         }
@@ -76,18 +82,76 @@ pub(crate) fn stream_cellset(
     Ok(Some(Reply::new(status, Body::Stream(Arc::new(write)))))
 }
 
+/// A cellset's response before its cells: the object opened (`start`,
+/// without its closing brace), then its long axes, written entity by entity
+/// as the response is sent.
+struct Head {
+    start: Vec<u8>,
+    axes: Option<(Vec<Node>, QueryOptions)>,
+}
+
+impl Head {
+    /// The object so far, without its closing brace.
+    fn write(&self, w: &mut dyn std::io::Write, model: &Model) -> std::io::Result<()> {
+        w.write_all(&self.start)?;
+        if let Some((list, axes)) = &self.axes {
+            w.write_all(if self.start.len() > 1 { b",\"Axes\":[" } else { b"\"Axes\":[" })?;
+            write_items(w, model, list, axes)?;
+            w.write_all(b"]")?;
+        }
+        Ok(())
+    }
+}
+
+/// Bytes of the long axes written before a response starts, to know they
+/// can be written (see `cellset_head`).
+const AXES_PROBE_BYTES: usize = 1 << 16;
+
+/// What an axes probe writes: the bytes counted, and an end once enough
+/// were (`Enough`).
+struct Probe(usize);
+
+#[derive(Debug)]
+struct Enough;
+
+impl std::fmt::Display for Enough {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("enough")
+    }
+}
+
+impl std::error::Error for Enough {}
+
+impl std::io::Write for Probe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        if self.0 > AXES_PROBE_BYTES {
+            return Err(std::io::Error::other(Enough));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A cellset without its cells as `render_entity` gives it, with the axes
 /// written entity by entity (a long axis held as JSON values, a property
 /// map behind every tuple and member, was most of such a response: 0.6 s
-/// before the first byte for 200,000 rows). `None` where that does not
-/// apply or fails: the general rendering then answers, or says why not.
+/// before the first byte for 200,000 rows) as the response is sent (they
+/// were written into the head before it started and held until the last
+/// cell was sent: peak memory audit 16). Their first `AXES_PROBE_BYTES`
+/// are written before, to nowhere, to know they can be. `None` where that
+/// does not apply or fails: the general rendering then answers, or says why
+/// not.
 fn cellset_head(
     model: &Model,
     cs: &Arc<Cellset>,
     rest: &QueryOptions,
     items: &[(&'static str, QueryOptions)],
     context: &str,
-) -> Option<Vec<u8>> {
+) -> Option<Head> {
     // The axes as the last of what is expanded beside the cells (they are
     // written after everything else), and all of them.
     let (_, axes) = items.iter().rfind(|(p, _)| !p.eq_ignore_ascii_case("Cells")).filter(|(p, _)| *p == "Axes")?;
@@ -113,12 +177,14 @@ fn cellset_head(
     }
     let mut head = render_entity(model, &node, &others).ok()?;
     prepend_context(&mut head, context.to_string());
-    let mut out = serde_json::to_vec(&head).ok()?;
-    out.pop();
-    out.extend_from_slice(if out.len() > 1 { b",\"Axes\":[" } else { b"\"Axes\":[" });
-    write_items(&mut out, model, &list, axes).ok()?;
-    out.extend_from_slice(b"]}");
-    Some(out)
+    let mut start = serde_json::to_vec(&head).ok()?;
+    start.pop();
+    match write_items(&mut Probe(0), model, &list, axes) {
+        Ok(()) => {}
+        Err(e) if e.get_ref().is_some_and(|e| e.is::<Enough>()) => {}
+        Err(_) => return None,
+    }
+    Some(Head { start, axes: Some((list, axes.clone())) })
 }
 
 /// `GET Cellsets('id')/Cells` for a large cellset, written cell by cell.
@@ -210,7 +276,86 @@ fn write_cells_plain(
     write_cells_picked(w, model, cs, opts, from, to, None)
 }
 
-/// [`write_cells_plain`] for the cells `pick[from..to]` when cells are
+/// The cells of a box of a cellset (`GetPartition`): from one corner to
+/// the other, in the order of their ordinals. The `k`th of them is worked
+/// out when it is written (a list of the ordinals of every cell of the box
+/// was made and held while they were sent).
+pub(super) struct CellBox {
+    /// The box's first cell, on each axis.
+    lo: Vec<usize>,
+    /// How many cells the box spans on each axis.
+    extent: Vec<usize>,
+    /// What a step along each axis adds to an ordinal.
+    stride: Vec<usize>,
+}
+
+impl CellBox {
+    /// The box between the cells at ordinals `a` and `b` of a cellset
+    /// whose axes hold `sizes` tuples (the first axis fastest).
+    pub(super) fn between(sizes: &[usize], a: usize, b: usize) -> CellBox {
+        let coords = |mut o: usize| -> Vec<usize> {
+            sizes
+                .iter()
+                .map(|s| {
+                    let c = o % s;
+                    o /= s;
+                    c
+                })
+                .collect()
+        };
+        let (a, b) = (coords(a), coords(b));
+        let lo: Vec<usize> = a.iter().zip(&b).map(|(x, y)| *x.min(y)).collect();
+        let extent = a.iter().zip(&b).map(|(x, y)| x.max(y) - x.min(y) + 1).collect();
+        let mut stride = Vec::with_capacity(sizes.len());
+        let mut at = 1;
+        for s in sizes {
+            stride.push(at);
+            at *= s;
+        }
+        CellBox { lo, extent, stride }
+    }
+
+    /// How many cells the box holds.
+    pub(super) fn len(&self) -> usize {
+        self.extent.iter().product()
+    }
+
+    /// The ordinal of the box's `k`th cell (the first axis fastest).
+    pub(super) fn ordinal(&self, mut k: usize) -> usize {
+        let mut ordinal = 0;
+        for ((lo, extent), stride) in self.lo.iter().zip(&self.extent).zip(&self.stride) {
+            ordinal += (lo + k % extent) * stride;
+            k /= extent;
+        }
+        ordinal
+    }
+}
+
+/// Which cells are written, where not all of them in order: those a list
+/// names, or those of a box.
+#[derive(Clone, Copy)]
+pub(super) enum Pick<'a> {
+    List(&'a [usize]),
+    Within(&'a CellBox),
+}
+
+impl Pick<'_> {
+    fn len(self) -> usize {
+        match self {
+            Pick::List(p) => p.len(),
+            Pick::Within(b) => b.len(),
+        }
+    }
+
+    fn at(self, k: usize) -> usize {
+        match self {
+            Pick::List(p) => p[k],
+            Pick::Within(b) => b.ordinal(k),
+        }
+    }
+}
+
+/// [`write_cells_plain`] for the picked cells `from..to` when cells are
 /// picked. In the compact format a cell is the array of its values.
 pub(super) fn write_cells_picked(
     w: &mut dyn std::io::Write,
@@ -219,7 +364,7 @@ pub(super) fn write_cells_picked(
     opts: &QueryOptions,
     from: usize,
     to: usize,
-    pick: Option<&[usize]>,
+    pick: Option<Pick<'_>>,
 ) -> std::io::Result<()> {
     let compact = compact_format();
     let explicit = opts.select.as_ref().filter(|sel| !sel.iter().any(|s| s == "*"));
@@ -259,7 +404,7 @@ pub(super) fn write_cells_picked(
         {
             let cells = cs.cells.read();
             for k in at..stop {
-                let i = pick.map_or(k, |p| p[k]);
+                let i = pick.map_or(k, |p| p.at(k));
                 let Some(c) = cells.view(i) else { break };
                 if k > from {
                     buf.push(b',');
@@ -379,7 +524,8 @@ fn write_cells(
     opts: &QueryOptions,
     pick: Option<&[usize]>,
 ) -> std::io::Result<()> {
-    let n = pick.map_or_else(|| cs.cells.read().len(), <[usize]>::len);
+    let pick = pick.map(Pick::List);
+    let n = pick.map_or_else(|| cs.cells.read().len(), Pick::len);
     let skip = opts.skip.unwrap_or(0);
     let end = n.min(skip.saturating_add(opts.top.unwrap_or(usize::MAX)));
     if opts.expand.is_empty() {
@@ -392,9 +538,35 @@ fn write_cells(
         if k > skip {
             w.write_all(b",")?;
         }
-        let i = pick.map_or(k, |p| p[k]);
+        let i = pick.map_or(k, |p| p.at(k));
         let v = render_entity(model, &Node::Cell(cs.clone(), i), opts).map_err(|_| std::io::Error::other("cell"))?;
         serde_json::to_writer(&mut *w, &v)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+
+    /// The cells of a box are those between its corners on every axis, in
+    /// the order of their ordinals (the first axis fastest), whichever
+    /// corner comes first.
+    #[test]
+    fn a_box_gives_the_ordinals_between_its_corners() {
+        let sizes = [4, 3, 5];
+        let coords = |o: usize| [o % 4, o / 4 % 3, o / 12];
+        for (a, b) in [(0, 59), (59, 0), (5, 5), (6, 41), (41, 6), (3, 48), (13, 13 + 12 * 2 + 1)] {
+            let (ca, cb) = (coords(a), coords(b));
+            let within =
+                |o: usize| (0..3).all(|x| coords(o)[x] >= ca[x].min(cb[x]) && coords(o)[x] <= ca[x].max(cb[x]));
+            let expected: Vec<usize> = (0..60).filter(|o| within(*o)).collect();
+            let cells = CellBox::between(&sizes, a, b);
+            assert_eq!(cells.len(), expected.len(), "{a} {b}");
+            assert_eq!((0..cells.len()).map(|k| cells.ordinal(k)).collect::<Vec<_>>(), expected, "{a} {b}");
+        }
+        // What a box holds does not grow with its cells.
+        let large = CellBox::between(&[100_000, 100_000], 0, 100_000 * 100_000 - 1);
+        assert_eq!((large.len(), large.ordinal(100_001)), (10_000_000_000, 100_001));
+    }
 }

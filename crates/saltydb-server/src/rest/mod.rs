@@ -2412,48 +2412,12 @@ fn bound_function(
             if begin >= total || end >= total {
                 return Err(bad_request("GetPartition: Begin and End must be ordinals of cells of the cellset."));
             }
-            let coords = |mut o: usize| -> Vec<usize> {
-                sizes
-                    .iter()
-                    .map(|s| {
-                        let c = o % s;
-                        o /= s;
-                        c
-                    })
-                    .collect()
-            };
-            let (b, e) = (coords(begin), coords(end));
-            let lo: Vec<usize> = b.iter().zip(&e).map(|(x, y)| *x.min(y)).collect();
-            let hi: Vec<usize> = b.iter().zip(&e).map(|(x, y)| *x.max(y)).collect();
-            let mut ordinals = Vec::new();
-            let mut at = lo.clone();
-            'cells: loop {
-                let (mut ordinal, mut stride) = (0, 1);
-                for (c, s) in at.iter().zip(&sizes) {
-                    ordinal += c * stride;
-                    stride *= s;
-                }
-                ordinals.push(ordinal);
-                // The next cell of the box, the first axis fastest.
-                let mut axis = 0;
-                loop {
-                    if axis == at.len() {
-                        break 'cells;
-                    }
-                    if at[axis] < hi[axis] {
-                        at[axis] += 1;
-                        break;
-                    }
-                    at[axis] = lo[axis];
-                    axis += 1;
-                }
-            }
+            let cells = cells::CellBox::between(&sizes, begin, end);
             let ctx =
                 format!("{prefix}$metadata#Cellsets{}/Cells{}", key(&cs.id), select_expand_context("Cell", opts, 0));
             if !opts.expand.is_empty() {
-                let value = ordinals
-                    .iter()
-                    .map(|o| render_entity(model, &Node::Cell(cs.clone(), *o), opts))
+                let value = (0..cells.len())
+                    .map(|k| render_entity(model, &Node::Cell(cs.clone(), cells.ordinal(k)), opts))
                     .collect::<R<Vec<Value>>>()?;
                 return Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })));
             }
@@ -2467,7 +2431,7 @@ fn bound_function(
             let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
                 w.write_all(&head[..head.len() - 1])?;
                 w.write_all(b",\"value\":[")?;
-                write_cells_picked(w, &model, &cs, &opts, 0, ordinals.len(), Some(&ordinals))?;
+                write_cells_picked(w, &model, &cs, &opts, 0, cells.len(), Some(cells::Pick::Within(&cells)))?;
                 w.write_all(b"]}")
             };
             Ok(Reply::new(200, Body::Stream(Arc::new(write))))

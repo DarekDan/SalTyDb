@@ -26,6 +26,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Server: a reply held in memory and sent uncompressed (or too small to compress) is moved into the response, not copied: a large text or document body and its copy were held together until it was sent.
 - REST: a `$batch` answer is streamed, a response at a time, each response's body moved out of its reply: the bodies were copied out of their replies while those were held (a stretch of reads run side by side all at once), then put into one tree written out as text beside it. A batch of twenty lists of 1,500 elements held 130 MB at most, now 66 MB.
 - REST: collections are written as they are sent whatever their length (not views, the compact format, or an expansion with a `$filter` of its own): one under 50,000 entities was made into a tree of values first, then written out as text beside it. A list of 1,500 elements held 3.8 MB at most to send 0.34 MB, now 0.37 MB.
+- REST: `GetPartition` works out each cell of its box as it is written: a list of the ordinals of every cell of the box (eight bytes a cell) was made and held while they were sent. A box of a million cells held 8.3 MB at most, now 0.3 MB.
+- REST: a cellset's long axes (2,000 tuples or more) are written as the response is sent, the first 64 KiB of them written first to nowhere to know they can be: they were written before the response started and held until its last cell was sent. A cellset of 10,000 rows with its tuples' members held 12.2 MB at most, now 1.0 MB.
 
 ## 0.9.0-beta.23
 

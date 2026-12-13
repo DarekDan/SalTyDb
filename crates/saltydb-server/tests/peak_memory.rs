@@ -199,3 +199,62 @@ fn a_batch_holds_each_response_once() {
     );
     assert!(peak < parts * single * 5 / 4, "a batch of {parts} held {peak} bytes, one response {single}");
 }
+
+/// The cells of a box of a cellset (`GetPartition`) are written as they
+/// are worked out: a list of the ordinals of all of them was made first
+/// and held while they were sent (eight bytes a cell).
+#[test]
+fn a_partition_of_a_cellset_holds_no_list_of_its_cells() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0, {[N].[N].Members} ON 1 FROM [C3]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = ELEMENTS * 2 * 100;
+    let alias = saltydb_server::compat::SCHEMA_ALIAS;
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin=0,End={})?$select=Ordinal", cells - 1);
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &path, None));
+    assert_eq!(status, 200);
+    assert!(bytes > cells * 10, "{bytes}");
+    // The last cell, and one in a box between two corners.
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin={},End={})?$select=Ordinal", cells - 1, cells - 2);
+    let (_, v) = json_of("GET", api, &path, None);
+    assert_eq!(v["value"], json!([{ "Ordinal": cells - 2 }, { "Ordinal": cells - 1 }]), "{v}");
+    let path =
+        format!("Cellsets('{id}')/{alias}.GetPartition(Begin={},End={})?$select=Ordinal", 10_001, 2 * 10_000 + 10_003);
+    let (_, v) = json_of("GET", api, &path, None);
+    let ordinals: Vec<u64> = v["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+    assert_eq!(ordinals, [10_001, 10_002, 10_003, 20_001, 20_002, 20_003, 30_001, 30_002, 30_003], "{v}");
+    println!("a partition of {cells} cells: {:.2} MB sent, peak {:.2} MB", bytes as f64 / MB, peak as f64 / MB);
+    assert!(peak < cells * 8 / 2, "{peak} bytes held for {cells} cells");
+}
+
+/// A cellset's long axes are written as the response is sent: they were
+/// written into its head first, held until its last cell was sent.
+#[test]
+fn a_cellsets_long_axes_are_written_as_they_are_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0 FROM [C]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = "Cells($select=Ordinal)";
+    let path = format!("Cellsets('{id}')?$expand=Axes($expand=Tuples($expand=Members)),{cells}");
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &path, None));
+    assert_eq!(status, 200);
+    let (_, plain) = least_peak(|| send("GET", api, &format!("Cellsets('{id}')?$expand={cells}"), None));
+    let (_, v) = json_of("GET", api, &path, None);
+    let tuples = v["Axes"][0]["Tuples"].as_array().unwrap();
+    assert_eq!((tuples.len(), v["Cells"].as_array().unwrap().len()), (ELEMENTS * 2, ELEMENTS * 2));
+    assert_eq!(tuples[3]["Members"][1]["Name"], "m2", "{}", tuples[3]);
+    assert_eq!(tuples[3]["Members"][0]["Name"], "Element number 1", "{}", tuples[3]);
+    println!(
+        "a cellset with its axes: {:.2} MB sent, peak {:.2} MB; without: peak {:.2} MB",
+        bytes as f64 / MB,
+        peak as f64 / MB,
+        plain as f64 / MB
+    );
+    assert!(peak < plain + bytes / 4, "{peak} bytes held to send {bytes} (the cells alone: {plain})");
+}
