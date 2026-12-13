@@ -18,8 +18,8 @@ use saltydb_server::config::Config;
 use saltydb_server::Registry;
 use serde_json::{json, Value};
 
-mod async_requests;
 mod async_jobs;
+mod async_requests;
 mod concurrency;
 mod corruption;
 mod inputs;
