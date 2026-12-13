@@ -2223,6 +2223,32 @@ mod tests {
         assert!(e.to_string().contains("the leader changed"), "{e}");
     }
 
+    /// A peer that stops halfway through a frame, on a connection with a
+    /// read timeout (a handshake), fails the read when the timeout runs
+    /// out: the thread is not held for good.
+    #[test]
+    fn a_frame_stopped_halfway_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // The first half of a message that decodes, then nothing.
+            let msg = Msg::CellsAt { cells: vec![CellValue::Number(1.5); 100], positions: Vec::new() };
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &msg, usize::MAX).unwrap();
+            s.write_all(&frame[..frame.len() / 2]).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let mut s = Wire::Plain(TcpStream::connect(addr).unwrap());
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_msg(&mut s).is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(true));
+        peer.join().unwrap();
+    }
+
     /// Places of cells go as one block of ids, and come back as they went;
     /// blocks that do not divide into places are refused.
     #[test]

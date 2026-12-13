@@ -271,7 +271,10 @@ pub(super) fn read_frame_within(s: &mut Wire, len_bytes: [u8; 4], max: usize) ->
     if len > max {
         return Err(io_err("frame too large"));
     }
-    decode_frame(s, len, || None)
+    // (A read timeout on the connection, as on a handshake, fails the read
+    // as it did when the frame was read whole: a peer that stops halfway
+    // through a frame does not hold the thread for good.)
+    decode_frame(s, len, || Some(io_err("the connection timed out in the middle of a frame")))
 }
 
 /// A frame's body as it arrives, and no further than its length: a
@@ -299,7 +302,8 @@ impl<R: Read, G: FnMut() -> Option<Error>> Read for Body<'_, R, G> {
                     self.left -= k;
                     return Ok(k);
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     if let Some(stop) = (self.give_up)() {
                         self.gave_up = Some(stop);
                         return Err(std::io::Error::other("gave up"));
