@@ -602,6 +602,14 @@ impl Cluster {
                 }
             }
         }
+        // The groups of shards placed elsewhere now: shut down once each
+        // has committed the change (asked again by the group as it applies
+        // the change, whichever comes last).
+        let gone: Vec<(String, Group)> =
+            self.groups.read().keys().filter(|(_, g)| g.is_some_and(|s| !local.contains(&s))).cloned().collect();
+        for (db, group) in gone {
+            self.retire_later(&db, group);
+        }
     }
 
     /// Adds a node to the cluster: it joins the catalog group and takes
@@ -711,7 +719,7 @@ impl Cluster {
     fn change_group_local(&self, database: &str, group: Group, members: &[MemberNode]) -> Result<Routed<()>> {
         let Some(raft) = self.raft(database, group) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(raft.metrics().borrow().current_leader));
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
         let current: BTreeSet<NodeId> = raft.metrics().borrow().membership_config.membership().voter_ids().collect();
         let wanted: BTreeSet<NodeId> = members.iter().map(|n| n.id).collect();
@@ -900,7 +908,11 @@ impl Cluster {
                         Some(io_err(format!("node {node} did not answer in {limit:?}")))
                     }
                     Wait::Leading(db, group, target) => {
-                        let leader = self.raft(db, group).and_then(|r| r.metrics().borrow().current_leader);
+                        // (Where it may be taken for one: a member here
+                        // that led and stepped down still names itself, and
+                        // a request sent on to the new leader was cut off
+                        // and a write answered as not confirmed.)
+                        let leader = self.raft(db, group).and_then(|r| self.raft_leader(&r));
                         leader
                             .filter(|l| *l != target)
                             .map(|_| io_err(format!("node {node} no longer leads {}", group_name(db, group))))
@@ -1066,14 +1078,123 @@ impl Cluster {
         m.current_leader == Some(self.me) && m.state == openraft::ServerState::Leader
     }
 
+    /// The leader this node's member of a group knows of, where it can be
+    /// taken for one: this node only while it leads (a leader that a change
+    /// of members dropped steps down and still names itself, and was asked
+    /// again and again until the request gave up), another only while it is
+    /// a voter of the group's members as last committed here or while the
+    /// change that drops it has yet to commit (it leads until then).
+    fn raft_leader(&self, raft: &Raft) -> Option<NodeId> {
+        let m = raft.metrics();
+        let m = m.borrow();
+        let leader = m.current_leader?;
+        if leader == self.me {
+            return (m.state == openraft::ServerState::Leader).then_some(leader);
+        }
+        let config = &m.membership_config;
+        let committed = config.log_id().is_some() && *config.log_id() <= m.last_applied;
+        (!committed || config.membership().voter_ids().any(|v| v == leader)).then_some(leader)
+    }
+
     /// Best guess of a group's leader.
     fn leader_hint(&self, db: &str, group: Group) -> Option<NodeId> {
         if let Some(r) = self.raft(db, group) {
-            if let Some(l) = r.metrics().borrow().current_leader {
+            if let Some(l) = self.raft_leader(&r) {
                 return Some(l);
             }
         }
-        self.hints.lock().get(&(db.to_string(), group)).copied()
+        // (This node, where it does not lead the group now: a hint kept from
+        // before.)
+        self.hints.lock().get(&(db.to_string(), group)).copied().filter(|h| *h != self.me)
+    }
+
+    /// Whether this node's member of a group has applied a change of members
+    /// that leaves this node out: the members the change ends with, or (not
+    /// where it leads) the joint ones on the way there, whose new half
+    /// leaves it out. (A follower voted out hears no more of the group once
+    /// its leader has the new members: it kept the joint ones, still took
+    /// itself for a voter, and called elections, its term rising, without
+    /// end.)
+    fn removed_from(&self, raft: &Raft) -> bool {
+        self.left_out(raft).is_some()
+    }
+
+    /// How this node's member of a group was left out (see `removed_from`):
+    /// `Some(true)` by the joint members on the way to ones without it.
+    fn left_out(&self, raft: &Raft) -> Option<bool> {
+        let m = raft.metrics();
+        let m = m.borrow();
+        let config = &m.membership_config;
+        if config.log_id().is_none() || *config.log_id() > m.last_applied {
+            return None;
+        }
+        let members = config.membership();
+        let joint = members.get_joint_config();
+        if joint.last().is_some_and(|v| v.contains(&self.me)) {
+            return None;
+        }
+        if !members.nodes().any(|(id, _)| *id == self.me) {
+            return Some(false);
+        }
+        // (A leader on its way out still has the final members to commit.)
+        let voted_out = joint.len() > 1 && joint.iter().any(|v| v.contains(&self.me));
+        (voted_out && m.state != openraft::ServerState::Leader).then_some(true)
+    }
+
+    /// Shuts down this node's member of a shard group once the group has
+    /// committed a change of members that leaves this node out and the
+    /// catalog no longer places the shard here (an added node took the
+    /// replica over). Left running, it named itself the leader where it had
+    /// led (its requests for the shard waited for that leader until they
+    /// gave up), and a member that missed the change kept calling
+    /// elections. Started again as any group is, when the shard is placed
+    /// here again.
+    fn retire_if_removed(&self, db: &str, group: Group) {
+        if group.is_none() || self.members(group).contains(&self.me) {
+            return;
+        }
+        let key = (db.to_string(), group);
+        // (Under the lock groups are started with: the group is not started
+        // again on the same files before this one is down.)
+        let _starting = self.starting.lock();
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(raft) = self.raft(db, group) else { return };
+        if self.members(group).contains(&self.me) || !self.removed_from(&raft) {
+            return;
+        }
+        self.groups.write().remove(&key);
+        self.contact.lock().remove(&key);
+        self.hints.lock().remove(&key);
+        if let Some(log) = self.logs.lock().remove(&key) {
+            log.stop();
+        }
+        tracing::info!(group = %group_name(db, group), "this node left a shard group: its member here is shut down");
+        let _ = self.run(async move { raft.shutdown().await });
+    }
+
+    /// Retires, on a thread of its own, this node's member of a group if it
+    /// was left out (see `retire_if_removed`): asked from the consensus
+    /// runtime, whose threads the shutdown needs.
+    fn retire_later(&self, db: &str, group: Group) {
+        let Some(this) = self.this.lock().upgrade() else { return };
+        let db = db.to_string();
+        // Left out by joint members: given a few election timeouts first,
+        // in which the leader commits the final members (were it to fail
+        // before that, the next leader needs the old members' majority, this
+        // node's vote among them).
+        let joint = self.raft(&db, group).and_then(|r| self.left_out(&r)).unwrap_or(false);
+        let grace = Duration::from_millis(self.config.election_timeout_ms() * 4);
+        let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || {
+            if joint {
+                std::thread::sleep(grace);
+            }
+            this.retire_if_removed(&db, group)
+        });
+        if let Err(e) = started {
+            tracing::warn!(error = %e, "a group this node left is not shut down: its thread could not be started");
+        }
     }
 
     /// Sends a request to a group's leader, following `NotLeader` hints and
@@ -1092,6 +1213,11 @@ impl Cluster {
         // long has lost its majority.)
         let deadline = Instant::now() + ROUTE_TIMEOUT;
         let mut rotate = 0usize;
+        // Whether the next try follows the hinted leader: not after a node
+        // tried answered that it does not lead and knows no other (the hint
+        // may be stale: tried again, it answered the same until the request
+        // gave up), the next member is tried instead.
+        let mut follow = true;
         let mut last_err: Option<Error> = None;
         let _waiting = saltydb_core::cancel::waiting_for(|| {
             format!("the leader of {} ({})", group_name(db, group), remote.kind())
@@ -1102,8 +1228,9 @@ impl Cluster {
             }
             // A hinted leader outside the members is one on its way out of
             // the group: it leads until the change commits.
-            let target = self
-                .leader_hint(db, group)
+            let target = std::mem::replace(&mut follow, true)
+                .then(|| self.leader_hint(db, group))
+                .flatten()
                 .filter(|t| members.contains(t) || self.node_name(*t).is_some())
                 .unwrap_or_else(|| {
                     rotate += 1;
@@ -1137,6 +1264,7 @@ impl Cluster {
                         None => {
                             hints.remove(&(db.to_string(), group));
                             drop(hints);
+                            follow = false;
                             std::thread::sleep(Duration::from_millis(50));
                         }
                     }
@@ -1176,7 +1304,7 @@ impl Cluster {
     ) -> Result<Routed<RemoteExecuted>> {
         let Some(raft) = self.raft(db.name(), group) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(raft.metrics().borrow().current_leader));
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
         // (`accepted`: the cubes count the write as on its way until this
         // returns, with the write applied here or refused; one that was not
@@ -1286,7 +1414,7 @@ impl Cluster {
         let c = model.cube(cube)?;
         let Some(raft) = self.raft(db.name(), Some(c.shard())) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(raft.metrics().borrow().current_leader));
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
         db.own_cube(c, holder, wait, Some(lease))?;
         Ok(Routed::Done(db.applied_lsn(Some(c.shard()))))
@@ -1300,7 +1428,7 @@ impl Cluster {
     fn applied_everywhere_local(&self, database: &str, shard: u32, index: u64) -> Result<Routed<bool>> {
         let Some(raft) = self.raft(database, Some(shard)) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(raft.metrics().borrow().current_leader));
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
         let others: Vec<NodeId> = self.members(Some(shard)).into_iter().filter(|n| *n != self.me).collect();
         let logged = {
@@ -1351,7 +1479,7 @@ impl Cluster {
     ) -> Result<Routed<bool>> {
         let Some(raft) = self.raft(db.name(), Some(shard)) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(raft.metrics().borrow().current_leader));
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
         let model = db.model();
         let c = model.cube(cube)?;
@@ -1397,7 +1525,7 @@ impl Cluster {
         let c = model.cube(cube)?;
         let Some(raft) = self.raft(db.name(), Some(c.shard())) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
-            return Ok(Routed::NotLeader(raft.metrics().borrow().current_leader));
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
         db.release_cube(c, holder);
         Ok(Routed::Done(()))

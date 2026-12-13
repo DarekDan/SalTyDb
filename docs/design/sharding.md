@@ -284,8 +284,16 @@ cellset routing. JSON REST stays the client-facing API.
   it a voter once it has caught up, so quorums hold throughout. `POST /saltydb.RemoveNode
   {"Id"}`: the shards the node held get another replica first, then it leaves every group
   (a leaving leader is still addressed until the change commits) and its process can stop.
-  A node that gave a shard up keeps a stale copy that no read is served from. Consensus
-  groups a node is newly placed in start when their leader first writes to them. Followers may
+  A node that gave a shard up keeps a stale copy that no read is served from; its member of
+  the shard's group is shut down once the group has committed the change and the catalog
+  places the shard elsewhere (a follower voted out, which hears nothing from the group once
+  its leader has the new members, a few election timeouts after the joint members commit;
+  left running, it kept calling elections). It takes no consensus message for the group after
+  that, calls no elections, and is no leader hint (requests for the shard through that node go
+  to the group's new leader), and starts again from its log if the shard is placed back on it. A
+  node that does not lead a group never takes itself for the leader from an old vote, nor a
+  node the group's committed members leave out. Consensus groups a node is newly placed in
+  start when their leader first writes to them. Followers may
   lose unsynced log entries on a crash (`SyncMode: Never`): openraft's loosened log-revert
   handling resends them.
 

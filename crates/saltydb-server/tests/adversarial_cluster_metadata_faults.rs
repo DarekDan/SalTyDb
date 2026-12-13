@@ -3006,6 +3006,8 @@ fn the_shard_leader_killed_while_elements_are_added_and_written() {
     fleet.model(3, 3, 10);
     // (The shard's leader, whether or not it leads the catalog too.)
     let (_, victim) = fleet.leaders_of("K1");
+    let (_, lead) = fleet.leaders_of("K1");
+    let victim = lead;
     let made = elements_while(&fleet, &fleet.others(victim), "X", "K1", 1500, || {
         std::thread::sleep(Duration::from_millis(300));
         fleet.crash(victim);
@@ -4501,7 +4503,6 @@ fn the_cluster_restarted_in_each_order_between_element_changes() {
 /// and added again, cubes made again, rules): the copies it takes over and
 /// its catalog are the others'.
 #[test]
-#[ignore = "finding: after AddNode a node that gave up its replica of a shard answers every read and write of that shard 503 no leader (its stale member names itself leader)"]
 fn a_node_joining_after_many_model_changes_holds_the_same() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 3, 12);
@@ -4517,7 +4518,6 @@ fn a_node_joining_after_many_model_changes_holds_the_same() {
 /// Hazard: a fourth node joins while elements are made and written through
 /// the others.
 #[test]
-#[ignore = "finding: after AddNode a node that gave up its replica of a shard answers every read and write of that shard 503 no leader (its stale member names itself leader)"]
 fn a_node_joining_while_elements_are_made_and_written() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 3, 10);
@@ -4572,7 +4572,6 @@ fn rebalancing_while_elements_are_made_and_written() {
 /// Hazard: a node restarted again and again while runs that change the
 /// model and write three shards go on through the others.
 #[test]
-#[ignore = "finding: after a follower restarts, a model-changing run over three shards on a healthy majority stalls for 15 s"]
 fn a_node_restarted_again_and_again_under_runs_that_change_the_model() {
     let fleet = Fleet::new(3, 3);
     insert_fleet(&fleet);
