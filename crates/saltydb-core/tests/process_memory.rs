@@ -1022,8 +1022,21 @@ fn a_non_empty_grid_holds_a_block_not_every_cell() {
     let peak = non_empty_grid(
         "SELECT NON EMPTY {[C].[C].Members} ON 0, NON EMPTY {[R].[R].Members} ON 1 FROM [Grid] WHERE ([M].[M].[measure 0])",
         1.0,
+        (15, 20),
     );
     assert!(peak < 100 << 20, "{} MB held at most", peak >> 20);
+}
+
+/// A NON EMPTY grid no larger than a block (200 rows by 300 columns, a
+/// hundred by a hundred kept) is read in one block, its kept cells taken
+/// from the cells read with their coordinates and values.
+#[test]
+fn a_non_empty_grid_of_one_block_keeps_the_cells_read() {
+    non_empty_grid(
+        "SELECT NON EMPTY {[C].[C].Members} ON 0, NON EMPTY {[R].[R].Members} ON 1 FROM [Grid] WHERE ([M].[M].[measure 0])",
+        1.0,
+        (2, 3),
+    );
 }
 
 /// The same grid with a calculated member beside each row: its cells are
@@ -1036,15 +1049,16 @@ fn a_non_empty_calculated_grid_does_not_hold_every_cell() {
         "WITH MEMBER [M].[M].[double] AS [M].[M].[measure 0] * 2 \
          SELECT NON EMPTY {[C].[C].Members} ON 0, NON EMPTY {[R].[R].Members} * {[M].[M].[double]} ON 1 FROM [Grid]",
         2.0,
+        (15, 20),
     );
     assert!(peak < 200 << 20, "{} MB held at most", peak >> 20);
 }
 
-/// A grid of 1500 rows by 2000 columns with a hundred rows and columns
-/// holding values, read with this query (the narrowing from the stored
-/// cells off): what it holds at most, its cells checked against what was
-/// stored times `factor`.
-fn non_empty_grid(mdx: &str, factor: f64) -> usize {
+/// A grid of a hundred times `spread` rows by columns with a hundred
+/// rows and columns holding values (each `spread` apart), read with this
+/// query (the narrowing from the stored cells off): what it holds at most,
+/// its cells checked against what was stored times `factor`.
+fn non_empty_grid(mdx: &str, factor: f64, spread: (usize, usize)) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
     let _one = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
@@ -1052,7 +1066,7 @@ fn non_empty_grid(mdx: &str, factor: f64) -> usize {
     c.storage.sync_mode = SyncMode::Never;
     let db = Database::open(c).unwrap();
     let mut ops = Vec::new();
-    for (name, prefix, count) in [("R", "row", 1500), ("C", "column", 2000), ("M", "measure", 1)] {
+    for (name, prefix, count) in [("R", "row", 100 * spread.0), ("C", "column", 100 * spread.1), ("M", "measure", 1)] {
         ops.push(Op::CreateDimension { name: name.into() });
         for i in 0..count {
             ops.push(Op::AddElement {
@@ -1075,8 +1089,8 @@ fn non_empty_grid(mdx: &str, factor: f64) -> usize {
                 .resolve(
                     cube,
                     &[
-                        format!("row {}", i * 15).as_str().into(),
-                        format!("column {}", j * 20).as_str().into(),
+                        format!("row {}", i * spread.0).as_str().into(),
+                        format!("column {}", j * spread.1).as_str().into(),
                         "measure 0".into(),
                     ],
                 )
@@ -1114,8 +1128,8 @@ fn non_empty_grid(mdx: &str, factor: f64) -> usize {
             .resolve(
                 cube,
                 &[
-                    format!("row {}", i * 15).as_str().into(),
-                    format!("column {}", j * 20).as_str().into(),
+                    format!("row {}", i * spread.0).as_str().into(),
+                    format!("column {}", j * spread.1).as_str().into(),
                     "measure 0".into(),
                 ],
             )

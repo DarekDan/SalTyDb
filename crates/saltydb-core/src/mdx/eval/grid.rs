@@ -247,16 +247,20 @@ impl<'a> Evaluator<'a> {
         // cells in a cube over a dimension of a million elements).
         let kinds: Vec<Arc<Dimension>> = self.dims.clone();
         let format_string: Arc<str> = Arc::from("0.00");
-        // Every cell of the grid, read in blocks (axis 0 fastest). Without
-        // NON EMPTY the coordinates of all cells go into one buffer, `n` ids
-        // per cell, and are the cells' as they are. With it, a block's
-        // coordinates are a buffer of its own: what the block keeps of the
-        // axes is noted as it is read, and only its values that are not
-        // empty are kept, by their places, a number in 16 bytes; the kept
-        // cells' coordinates are made again from their tuples. (Every
-        // cell's coordinates and value were held until NON EMPTY had seen
-        // them all: 172 MB at most for a grid of 3 million cells that
-        // kept 10,000, now 71 MB.)
+        // Every cell of the grid, read in blocks (axis 0 fastest). A grid
+        // read in one block (without NON EMPTY, or with it and no larger
+        // than a block) has the coordinates of all its cells in one buffer,
+        // `n` ids per cell, and its values beside them. A larger grid with
+        // NON EMPTY is read sparse: a block's coordinates are a buffer of
+        // its own, what the block keeps of the axes is noted as it is read,
+        // and only its values that are not empty are kept, by their places,
+        // a number in 16 bytes; the kept cells' coordinates are made again
+        // from their tuples. (Every cell's coordinates and value were held
+        // until NON EMPTY had seen them all: 172 MB at most for a grid of 3
+        // million cells that kept 10,000, now 71 MB. A grid of one block
+        // holds no more than a block of a sparse one, and its cells are the
+        // ones read: made again from their tuples, a million cells NON
+        // EMPTY that kept them all took a fifth longer to send.)
         let counts = |v: &CellValue| match v {
             CellValue::Number(x) => *x != 0.0,
             CellValue::String(s) => !s.is_empty(),
@@ -269,8 +273,7 @@ impl<'a> Evaluator<'a> {
         };
         let mut keep: Vec<Option<Vec<bool>>> =
             axes.iter().zip(non_empty).map(|(a, ne)| ne.then(|| vec![false; a.len()])).collect();
-        let sparse = keep.iter().any(Option::is_some);
-        let mut flat: Vec<ElementId> = if sparse { Vec::new() } else { Vec::with_capacity(total * n) };
+        let non_empty_asked = keep.iter().any(Option::is_some);
         let mut all_values: Vec<CellValue> = Vec::new();
         // (Sparse: the numbers that are not zero, and the strings, but not
         // an empty one where a zero reads the same, by their places.)
@@ -285,10 +288,31 @@ impl<'a> Evaluator<'a> {
         // are what the grid holds at most, beside what it keeps).
         let batch = if self.source.is_some_and(|s| s.is_remote(self.model, cube)) {
             PREFETCH_BATCH
-        } else if sparse {
+        } else if non_empty_asked {
             LOCAL_GRID_BATCH / 4
         } else {
             LOCAL_GRID_BATCH
+        };
+        let sparse = non_empty_asked && total > batch;
+        let mut flat: Vec<ElementId> = if sparse { Vec::new() } else { Vec::with_capacity(total * n) };
+        // NON EMPTY: an axis keeps the tuples with a non-empty cell against
+        // the other axes (by its value, as in the general path); the cell
+        // at `idx` counts or not, and `idx` moves on to the next cell.
+        let note = |keep: &mut [Option<Vec<bool>>], idx: &mut [usize], counts: bool| {
+            if counts && keep.iter().enumerate().any(|(k, m)| m.as_ref().is_some_and(|m| !m[idx[k]])) {
+                for (k, m) in keep.iter_mut().enumerate() {
+                    if let Some(m) = m {
+                        m[idx[k]] = true;
+                    }
+                }
+            }
+            for (k, a) in axes.iter().enumerate() {
+                idx[k] += 1;
+                if idx[k] < a.len() {
+                    break;
+                }
+                idx[k] = 0;
+            }
         };
         while done < total {
             crate::cancel::check()?;
@@ -313,33 +337,22 @@ impl<'a> Evaluator<'a> {
                 }
                 continue;
             }
-            // NON EMPTY: an axis keeps the tuples with a non-empty cell
-            // against the other axes (by its value, as in the general path).
             for (i, (v, ids)) in values.into_iter().zip(refs).enumerate() {
-                if keep.iter().enumerate().any(|(k, m)| m.as_ref().is_some_and(|m| !m[idx[k]])) && counts(&v) {
-                    for (k, m) in keep.iter_mut().enumerate() {
-                        if let Some(m) = m {
-                            m[idx[k]] = true;
-                        }
-                    }
-                }
+                note(&mut keep, &mut idx, counts(&v));
                 match v {
                     CellValue::Number(0.0) => {}
                     CellValue::Number(x) => numbers.push((from + i, x)),
                     CellValue::String(s) if s.is_empty() && string_cell(ids) => {}
                     CellValue::String(s) => texts.push((from + i, s)),
                 }
-                for (k, a) in axes.iter().enumerate() {
-                    idx[k] += 1;
-                    if idx[k] < a.len() {
-                        break;
-                    }
-                    idx[k] = 0;
-                }
             }
         }
         if sparse {
             flat = Vec::new();
+        } else if non_empty_asked {
+            for v in &all_values {
+                note(&mut keep, &mut idx, counts(v));
+            }
         }
         // The kept grid, by index arithmetic into the cells read.
         let strides: Vec<usize> = {
@@ -434,9 +447,9 @@ impl<'a> Evaluator<'a> {
         };
         // The cells are made as the columns they are kept in (see
         // `Cells`): a number and a byte each, and their coordinates. Where
-        // nothing was left out, the coordinates read are the cells' as
-        // they are.
-        let whole = !sparse;
+        // the grid was read in one block and nothing was left out, the
+        // coordinates read are the cells' as they are.
+        let whole = !sparse && out_total == total;
         let mut values = vec![0f64; out_total];
         let mut flags = vec![0u8; out_total];
         let mut coords: Vec<ElementId> = if whole { Vec::new() } else { vec![0; out_total * n] };
@@ -448,7 +461,7 @@ impl<'a> Evaluator<'a> {
             let mut beside: Beside = (Vec::new(), Vec::new());
             // (The places kept rise with the cells, so the values kept are
             // walked once.)
-            let first = if whole || values.is_empty() { 0 } else { at_of(from) };
+            let first = if !sparse || values.is_empty() { 0 } else { at_of(from) };
             let mut number = numbers.partition_point(|(at, _)| *at < first);
             let mut text = texts.partition_point(|(at, _)| *at < first);
             for i in 0..values.len() {
@@ -459,6 +472,16 @@ impl<'a> Evaluator<'a> {
                         CellValue::String(s) => Got::Str(s),
                     };
                     cell(&flat[at * n..at * n + n], got)?
+                } else if !sparse {
+                    // (Read in one block: the cell's coordinates and value
+                    // are among those read.)
+                    let at = at_of(from + i);
+                    coords[i * n..i * n + n].copy_from_slice(&flat[at * n..at * n + n]);
+                    let got = match &all_values[at] {
+                        CellValue::Number(x) => Got::Num(*x),
+                        CellValue::String(s) => Got::Str(s),
+                    };
+                    cell(&coords[i * n..i * n + n], got)?
                 } else {
                     let at = at_of(from + i);
                     let ids = &mut coords[i * n..i * n + n];
