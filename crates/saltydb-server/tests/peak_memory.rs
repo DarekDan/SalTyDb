@@ -486,7 +486,7 @@ fn a_page_of_a_filtered_or_ordered_collection_holds_the_page() {
     let all = names(&all);
     assert_eq!(all.len(), ELEMENTS);
     let mut sorted = all.clone();
-    sorted.sort_by(|a, b| b.to_lowercase().cmp(&a.to_lowercase()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.to_lowercase()));
     // Ordered by name, a page from the middle; by level (all alike), the
     // collection's order.
     let ordered = format!("{elements}?$select=Name&$orderby=Name desc&$skip=100&$top=10");
