@@ -963,6 +963,10 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     let path = format!("/Cubes('{on_shard_1}')/tm1.Update");
     nodes[1].ok_again("POST", &path, update("North", 1.0));
     nodes[2].ok_again("POST", &path0, update("North", 1.0));
+    // (Still so as the replicas move: else the test has no leader give its
+    // replica up, and its step-down wait below passes at once.)
+    assert_eq!(shard_of(&nodes[1], 1)["LedHere"], json!(true), "b leads shard 1 still");
+    assert_eq!(shard_of(&nodes[0], 0)["LedHere"], json!(true), "a leads shard 0 still");
 
     // b's member of shard 1 is kept running after it gives the shard up,
     // until let go below: the moments before it is shut down.
