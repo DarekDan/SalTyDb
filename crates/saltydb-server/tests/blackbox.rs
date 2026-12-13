@@ -191,6 +191,11 @@ async fn run_case(
                 c.sharding.threads_per_shard = 2;
                 if let Some(sec) = case.get("security") {
                     c.security = serde_json::from_value(sec.clone()).expect("invalid scenario security config");
+                    // (The scenarios were captured where any length is a
+                    // password, as their short ones are.)
+                    if sec.get("PasswordMinimumLength").is_none() {
+                        c.security.password_minimum_length = 0;
+                    }
                 }
                 c
             })

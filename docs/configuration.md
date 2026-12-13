@@ -170,11 +170,11 @@ Authentication and object security. See [security.md](security.md).
 | --- | --- | --- |
 | `Mode` | `"None"` | `None`: no authentication, every request is an administrator. `Basic`: TM1 native users. `OAuth`: OAuth 2.0 / OIDC bearer tokens. `Mixed`: both. |
 | `AdminUser` | `"Admin"` | Administrator created (in `ADMIN`) on its first Basic login while no such user exists. |
-| `AdminPassword` | `""` | Its initial password. Change it after the first login, and take it out of the file then: it serves only while the database has no administrator, and the server warns at start while it is still there. Empty: `SALTYDB_ADMIN_PASSWORD` in the environment, or the first line of the file `SALTYDB_ADMIN_PASSWORD_FILE` names; an empty password never makes the administrator, and a database with security, no administrator and no password to make one with is refused at start. |
+| `AdminPassword` | `""` | Its initial password, sealed (`sealed:v1:...`, made with `saltydb --seal`): a password in clear text in the file is refused at start, with `AdminPasswordHash` the usual form. Change it after the first login, and take it out of the file then: it serves only while the database has no administrator, and the server warns at start while it is still there. Empty: `SALTYDB_ADMIN_PASSWORD` in the environment, or the first line of the file `SALTYDB_ADMIN_PASSWORD_FILE` names; an empty password never makes the administrator, and a database with security, no administrator and no password to make one with is refused at start. |
 | `AdminPasswordHash` | `""` | The initial password as an Argon2 hash, instead of `AdminPassword`: the file then holds no password. Make it with `saltydb --hash-password` (it reads the password from its input: `echo pw | saltydb --hash-password`, or type it). Not both. |
 | `SessionTimeoutMinutes` | `60` | Idle minutes before a session (`SalTyDBSessionToken`) expires. |
 | `SessionMaxHours` | `0` | Hours a session lasts however busy it is kept; its user then signs in again. `0`: as long as it is used. A credential sent with every request (an application token, an OAuth token) gets a new session. |
-| `PasswordMinimumLength` | `0` | Shortest password accepted (0: any). |
+| `PasswordMinimumLength` | `12` | Shortest password accepted (0: any). It applies to passwords set over REST and by processes; the administrator's first password is the configuration's. |
 | `PasswordChangeNeedsCurrent` | `false` | A user changing their own password gives the current one as `CurrentPassword` beside `Password` (`PATCH ActiveUser` or `PATCH Users('me')`); without it, or with a wrong one, the change is refused (`403`). An administrator setting another user's password gives none. Off by default: clients made for the reference server send the new password alone. |
 | `PasswordDenyCommon` | `false` | Refuse the passwords tried first by anyone guessing (`password`, `123456`, `qwerty123` and their like, in any case of letters), whatever their length. |
 | `MaximumLoginAttempts` | `0` | Failed Basic logins in a row after which an account is disabled (0: never). The only enabled administrator is never disabled. Wrong passwords are slowed down whatever this is (see [security.md](security.md#password-policy)). |
@@ -185,7 +185,7 @@ Authentication and object security. See [security.md](security.md).
 | `OAuth.Algorithms` | `["RS256", "ES256"]` | The signature algorithms a token may be signed with. Symmetric ones (`HS256`, ...) are never taken. |
 | `OAuth.JwksUrl` | | URL of the provider's JSON Web Key Set. |
 | `OAuth.JwksFile` | | Local JWKS file, instead of `JwksUrl`. |
-| `OAuth.UsernameClaim` | `"preferred_username"` | Claim holding the user name (falls back to `sub`). |
+| `OAuth.UsernameClaim` | `"sub"` | Claim holding the user name (falls back to `sub`). The subject is the claim a provider never lets change; a readable name (`preferred_username`, `email`) is one some providers let their users change. |
 | `OAuth.GroupsClaim` | `"groups"` | Claim holding group names; groups that exist in `}Groups` apply. |
 | `OAuth.AutoCreateUsers` | `true` | Create unknown users on their first request. |
 | `OAuth.AdministratorGroupsFromToken` | `false` | Whether a token's group claim may put its user in `ADMIN`, `DataAdmin`, `SecurityAdmin` or `OperationsAdmin`. Off: those memberships are given in the database, by an administrator, and a claim naming one is passed over. Turn it on only when whoever manages groups at the provider may administer this database. |

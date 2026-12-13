@@ -728,7 +728,7 @@ fn signature_algorithms() {
     let jwks = "/realms/harbor/protocol/openid-connect/certs";
     let jwks_url = authority.publish_provider(issuer, jwks, &[r.jwk.clone(), e.jwk.clone(), d.jwk.clone()]);
     let (iat, exp) = times();
-    let claims = json!({ "iss": issuer, "aud": "cubes", "iat": iat, "exp": exp, "preferred_username": "dana" });
+    let claims = json!({ "iss": issuer, "aud": "cubes", "iat": iat, "exp": exp, "sub": "dana" });
     let oauth = |algorithms: &[&str]| OAuthConfig {
         issuer: issuer.into(),
         audience: "cubes".into(),
@@ -867,11 +867,8 @@ fn an_authority_that_is_not_there_yet() {
         &[],
     );
     let (iat, exp) = times();
-    let t = token(
-        Algorithm::RS256,
-        &key,
-        &json!({ "iss": issuer, "aud": "cubes", "iat": iat, "exp": exp, "preferred_username": "dana" }),
-    );
+    let t =
+        token(Algorithm::RS256, &key, &json!({ "iss": issuer, "aud": "cubes", "iat": iat, "exp": exp, "sub": "dana" }));
     assert_eq!(site.who(&t).0, 401, "no keys published");
     // (Passwords are taken all the while.)
     assert_eq!(site.who(&site.admin).0, 200);
@@ -897,7 +894,7 @@ fn a_token_is_taken_between_its_times() {
         OAuthConfig { issuer: issuer.into(), audience: "cubes".into(), jwks_url: Some(jwks_url), ..Default::default() },
         &[],
     );
-    let base = json!({ "iss": issuer, "aud": "cubes", "preferred_username": "dana" });
+    let base = json!({ "iss": issuer, "aud": "cubes", "sub": "dana" });
     let with = |times: Value| {
         let mut c = base.clone();
         for (k, v) in times.as_object().unwrap() {

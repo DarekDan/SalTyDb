@@ -1290,6 +1290,24 @@ fn logs_documents_and_startup_chores() {
     assert_eq!(v["Cells"][0]["Value"], json!(42), "{v}");
 }
 
+/// Without `PasswordMinimumLength` configured a password has 12 characters
+/// at least (a one-letter password was taken).
+#[test]
+fn a_password_has_twelve_characters_unless_configured() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let admin =
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{ADMIN_PASSWORD}")));
+    let user = |name: &str, pw: &str| {
+        send(&base, "POST", "Users", &[("Authorization", admin.as_str())], json!({ "Name": name, "Password": pw }))
+    };
+    let short = user("ann", "eleven-char");
+    assert_eq!(short.status, 400, "{}", short.text);
+    assert!(short.text.contains("at least 12 characters"), "{}", short.text);
+    assert_eq!(user("ann", "twelve-chars").status, 201);
+}
+
 /// Capabilities (`}Capabilities`) take features away from groups;
 /// OperationsAdmin may read the logs; passwords have a minimum length and
 /// failed logins in a row disable an account.
@@ -1649,8 +1667,8 @@ fn in_an_hour() -> u64 {
 
 /// Bearer tokens of an identity provider: verified against its published
 /// keys, its issuer and this audience; the user is made at the first
-/// sign-in, with the token's groups that exist here; and the requests of a
-/// token share one session.
+/// sign-in, with the token's groups that exist here, named by its subject;
+/// and the requests of a token share one session.
 #[test]
 fn bearer_tokens_of_an_identity_provider() {
     use base64::Engine;
@@ -1678,7 +1696,7 @@ fn bearer_tokens_of_an_identity_provider() {
         let a = call(auth, "GET", "ActiveUser?$select=Name&$expand=Groups($select=Name)", Value::Null);
         (a.status, a.json())
     };
-    let claims = |user: &str, groups: Value| json!({ "iss": "https://id.example.test", "aud": "cubes", "exp": in_an_hour(), "preferred_username": user, "groups": groups });
+    let claims = |user: &str, groups: Value| json!({ "iss": "https://id.example.test", "aud": "cubes", "exp": in_an_hour(), "sub": user, "preferred_username": format!("{user} (renamed)"), "groups": groups });
     assert_eq!(call(&admin, "POST", "Groups", json!({ "Name": "tide-watchers" })).status, 201);
 
     // Signed in, and made a user, by the token alone.
@@ -1720,11 +1738,10 @@ fn bearer_tokens_of_an_identity_provider() {
     assert_eq!(who(&signed(&stranger, "k1", claims("dana", json!(["ADMIN"])))).0, 401);
     assert_eq!(who("Bearer not.a.token").0, 401);
     let mut nameless = claims("dana", json!([]));
-    nameless.as_object_mut().unwrap().remove("preferred_username");
-    assert_eq!(who(&signed(&key, "k1", nameless.clone())).0, 401);
-    // (Without the name's claim, the subject is the user.)
-    nameless["sub"] = json!("dana");
-    assert_eq!(who(&signed(&key, "k1", nameless)).1["Name"], json!("dana"));
+    nameless.as_object_mut().unwrap().remove("sub");
+    // (The user is the token's subject by default: a name the provider
+    // lets its users change, `preferred_username`, is not taken for it.)
+    assert_eq!(who(&signed(&key, "k1", nameless)).0, 401);
 
     // A disabled user's token is no sign-in.
     assert_eq!(call(&admin, "PATCH", "Users('dana')", json!({ "Enabled": false })).status, 200);

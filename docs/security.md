@@ -30,8 +30,8 @@ user it was made for (see [Application tokens](#application-tokens)).
 * The configured administrator (`AdminUser`, `AdminPassword` or `AdminPasswordHash`) is created at its first login
   while the database has no administrator, and not again afterwards: once it is renamed,
   replaced or deleted, the configured password signs nobody in. Give it as `AdminPasswordHash`
-  (`saltydb --hash-password`), or in the environment, so that the configuration holds no password;
-  a clear `AdminPassword` left in the file after the first login is warned about at start.
+  (`saltydb --hash-password`), sealed, or in the environment: a clear `AdminPassword` in the
+  configuration file is refused at start, and one left after the first login is warned about.
 * A login with a name that is no user's takes the time of one with a wrong password (nothing
   tells a name that exists from one that does not), and the configured administrator's first
   password is compared in constant time.
@@ -54,7 +54,7 @@ user it was made for (see [Application tokens](#application-tokens)).
 * Passwords are stored as Argon2 hashes. `Password` always reads as `null`. A user changes their own
   password and `FriendlyName` (`PATCH ActiveUser` or their `Users('name')`); whether they are enabled, and
   their groups, are for security administrators.
-* **Bootstrapping:** the first Basic login as `AdminUser` with `AdminPassword` creates that user
+* **Bootstrapping:** the first Basic login as `AdminUser` with the password of `AdminPasswordHash` creates that user
   in the `ADMIN` group. Change the password afterwards (`PATCH Users('Admin')`).
 
 ### OAuth / OIDC
@@ -77,9 +77,9 @@ user it was made for (see [Application tokens](#application-tokens)).
 * A token is signed with one of `Algorithms` (`RS256` and `ES256` unless configured), never
   with a shared secret. A token that does not name its key is taken only when the set has one
   key.
-* The user name comes from `UsernameClaim` (falling back to `sub`). The default,
-  `preferred_username`, is a name some providers let their users change: where they do, use a
-  claim they cannot change. A claim inside another is named by a path with dots
+* The user name comes from `UsernameClaim` (falling back to `sub`). The default, `sub`, is the
+  one claim a provider never lets change; a readable name (`preferred_username`, `email`) is one
+  some providers let their users change: name it only where the provider does not. A claim inside another is named by a path with dots
   (`realm_access.roles`); a claim whose own name has dots, as the namespaced claims of Auth0
   have, is named whole.
 * `AutoCreateUsers` creates unknown users on their first request; they have no password.
@@ -220,10 +220,10 @@ it. `ADMIN` has every feature. The cube appears with the security objects.
 
 ### Password policy
 
-`Security.PasswordMinimumLength` refuses shorter passwords (REST `Users`, `AssignClientPassword`).
-`Security.PasswordDenyCommon` refuses the passwords tried first by anyone guessing, whatever
-their length. Neither is on unless configured; for a deployment under a password standard set
-a minimum of 12 or more and turn the deny list on, or better, sign users in through an
+`Security.PasswordMinimumLength` refuses shorter passwords (REST `Users`, `AssignClientPassword`);
+it is 12 unless configured. `Security.PasswordDenyCommon` refuses the passwords tried first by
+anyone guessing, whatever their length; it is off unless configured. For a deployment under a
+password standard turn the deny list on, or better, sign users in through an
 identity provider (`OAuth` mode), whose policy, expiry and second factor then apply: the
 server keeps no history of passwords and expires none itself.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so

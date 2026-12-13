@@ -707,6 +707,17 @@ impl Config {
     pub fn from_json(text: &str) -> Result<Config> {
         let cfg: Config = serde_json::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
         cfg.validate()?;
+        // A first password written in the file is read by anyone who reads
+        // the file: it is given as a hash, sealed, or in the environment.
+        for db in &cfg.databases {
+            let p = &db.security.admin_password;
+            if !p.is_empty() && !saltydb_core::secrets::is_sealed(p) {
+                return Err(Error::Config(format!(
+                    "database '{}': Security.AdminPassword is in clear text: give AdminPasswordHash instead (make it with `saltydb --hash-password`), seal the password (`saltydb --seal`), or set SALTYDB_ADMIN_PASSWORD in the environment",
+                    db.name
+                )));
+            }
+        }
         Ok(cfg)
     }
 
@@ -1033,7 +1044,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         }
         let secured = Config::from_json(
             r#"{ "Server": { "BindAddress": "0.0.0.0" },
-                 "Databases": [{ "Name": "d", "Security": { "Mode": "Basic", "AdminPassword": "x" } }] }"#,
+                 "Databases": [{ "Name": "d", "Security": { "Mode": "Basic", "AdminPassword": "sealed:v1:x" } }] }"#,
         );
         assert!(secured.is_ok());
         // The configurations the image and the test cluster start with.
@@ -1045,6 +1056,21 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!(cfg.databases.len(), 2);
         assert_eq!(cfg.databases[0].storage.sync_mode, SyncMode::Never);
         assert_eq!(cfg.databases[1].storage.sync_mode, SyncMode::Always);
+    }
+
+    /// The administrator's first password is never written in clear text
+    /// in the file: a hash, a sealed value or the environment; the refusal
+    /// says how to make the hash.
+    #[test]
+    fn a_clear_admin_password_in_the_file_is_refused() {
+        let with = |security: &str| {
+            Config::from_json(&format!(r#"{{ "Databases": [{{ "Name": "d", "Security": {{ {security} }} }}] }}"#))
+        };
+        let refused = with(r#""Mode": "Basic", "AdminPassword": "harbour-key""#).unwrap_err().to_string();
+        assert!(refused.contains("AdminPassword is in clear text"), "{refused}");
+        assert!(refused.contains("saltydb --hash-password"), "{refused}");
+        assert!(with(r#""Mode": "Basic", "AdminPassword": "sealed:v1:abc""#).is_ok());
+        assert!(with(r#""Mode": "Basic", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#).is_ok());
     }
 
     /// A shard's replicas go to different failure domains first.

@@ -216,7 +216,9 @@ pub struct SecurityConfig {
     /// Administrator created on first login when the database has no such
     /// user yet (member of ADMIN).
     pub admin_user: String,
-    /// Its initial password (change it after the first login).
+    /// Its initial password (change it after the first login). Never in
+    /// clear text in the configuration file: sealed there (`saltydb
+    /// --seal`), or from `SALTYDB_ADMIN_PASSWORD`.
     pub admin_password: String,
     /// Its initial password as an Argon2 hash (`saltydb --hash-password`),
     /// instead of `AdminPassword`: the configuration then does not hold
@@ -235,7 +237,8 @@ pub struct SecurityConfig {
     #[serde(rename = "OAuth")]
     pub oauth: Option<OAuthConfig>,
     /// Shortest password accepted (0: any), as the reference server's
-    /// `PasswordMinimumLength`.
+    /// `PasswordMinimumLength`. 12 by default, as password standards ask
+    /// (the reference server's 0 lets one letter be a password).
     pub password_minimum_length: usize,
     /// Refuse the passwords tried first by anyone guessing (`password`,
     /// `123456`, `qwerty` and their like: see
@@ -270,7 +273,7 @@ impl Default for SecurityConfig {
             session_max_hours: 0,
             password_change_needs_current: false,
             oauth: None,
-            password_minimum_length: 0,
+            password_minimum_length: 12,
             password_deny_common: false,
             maximum_login_attempts: 0,
             hide_unknown_members: false,
@@ -294,6 +297,9 @@ pub struct OAuthConfig {
     /// Or a local JWKS file.
     pub jwks_file: Option<std::path::PathBuf>,
     /// Claim holding the user name (the token's `sub` where it has none).
+    /// `sub` by default: the subject is the one a provider never lets
+    /// change, where a name a user can change would sign them in as
+    /// another user.
     /// A claim inside another is named by a path with dots
     /// (`realm_access.roles`).
     pub username_claim: String,
@@ -323,7 +329,7 @@ impl Default for OAuthConfig {
             audience: String::new(),
             jwks_url: None,
             jwks_file: None,
-            username_claim: "preferred_username".into(),
+            username_claim: "sub".into(),
             groups_claim: "groups".into(),
             auto_create_users: true,
             algorithms: vec!["RS256".into(), "ES256".into()],
