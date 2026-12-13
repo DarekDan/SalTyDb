@@ -52,6 +52,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - REST: a cellset's long axes (2,000 tuples or more) are written as the response is sent, the first 64 KiB of them written first to nowhere to know they can be: they were written before the response started and held until its last cell was sent. A cellset of 10,000 rows with its tuples' members held 12.2 MB at most, now 1.0 MB.
 - Logs: `AuditLogEntries` and `MessageLogEntries` apply `$filter`, `$skip` and `$top` as the logs are read, as `TransactionLogEntries` does (with `$orderby` and `$top`, only what can be on the page is kept): every audit entry, and the latest 100,000 lines of the event log, were made into maps and held before any was filtered. A page of an audit log of 30,000 entries holds 0.02 MB at most.
 - Checkpoints: a sandbox cube's cells are written from the batches they were written in where no cell is in two of them (written once, or opened from an image): a list of every cell's latest value was made for each cube first. A sandbox of 300,000 cells took 54 MB at most to write, now 2.6 MB.
+- Processes: a view read as a data source by walking its cells (zeros kept, or consolidated cells given) keeps them by their places as they are read, 16 bytes a number, as the views read from their stored cells do: each was listed with its coordinates until the data procedure started. A view of a million cells with zeros kept held 80 MB at most, now 31 MB.
 
 ### Added
 

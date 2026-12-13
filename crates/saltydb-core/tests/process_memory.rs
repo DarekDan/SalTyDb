@@ -171,6 +171,10 @@ fn memory_of_data_sources() {
     p.variables = vec![var("vR", VarKind::String, 1), var("vC", VarKind::String, 2), var("vN", VarKind::Numeric, 3)];
     p.data = "n = n + 1; t = t + vN;".into();
     measure("view source, counted", &p);
+    // The same with zeros kept: the view's combinations walked.
+    p.prolog = "ViewCreate('Grid', 'zeros'); ViewExtractSkipZeroesSet('Grid', 'zeros', 0); n = 0; t = 0;".into();
+    p.data_source.properties[1].1 = SourceValue::Text("zeros".into());
+    measure("view source, zeros kept (walked)", &p);
 }
 
 /// A rule consolidation read again after every write: what the engine's
