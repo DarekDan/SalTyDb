@@ -326,9 +326,11 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             dim_mut(model, dimension)?.sort(elements, *elements_descending, components, *components_descending);
         }
         Op::ReplaceHierarchy { dimension, hierarchy, elements, edges } => {
-            let d = model.dimension(dimension)?.clone();
-            let h = hier_name(&d, hierarchy);
-            for op in hierarchy_replacement(&d, &h, elements.as_deref(), edges.as_deref())? {
+            // (The edits are worked out before any is staged: a second
+            // hold of the dimension kept across them copied it whole.)
+            let d = model.dimension(dimension)?;
+            let edits = hierarchy_replacement(d, &hier_name(d, hierarchy), elements.as_deref(), edges.as_deref())?;
+            for op in edits {
                 stage(model, &op, effects, cache_limit, now)?;
             }
         }
@@ -834,7 +836,8 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         Op::CreatePrivateView { user, cube, view } => {
             let c = model.cube(cube)?.clone();
             validate_name("View", &view.name)?;
-            if model.private_view(user, &c, &view.name).is_ok() {
+            // (Read back from the log, it replaces: see `CreateView`.)
+            if !model.replaying && model.private_view(user, &c, &view.name).is_ok() {
                 return Err(Error::exists("View", view.name.clone()));
             }
             if let crate::view::ViewKind::Native(n) = &view.kind {
@@ -1082,7 +1085,10 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
         Op::CreateView { cube, view } => {
             let c = model.cube(cube)?.clone();
             validate_name("View", &view.name)?;
-            if model.view(&c, &view.name).is_ok() {
+            // (A record read back from the log was staged when it was
+            // written: one an earlier release wrote replaced the view of
+            // its name, and is read back so.)
+            if !model.replaying && model.view(&c, &view.name).is_ok() {
                 return Err(Error::exists("View", view.name.clone()));
             }
             if let crate::view::ViewKind::Native(n) = &view.kind {

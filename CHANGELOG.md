@@ -8,7 +8,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Changed
 
-- Views: `Op::CreateView` and `Op::CreatePrivateView` create only: a name the views have is refused when the change lands (`ViewCreate`, `ViewCreateByMDX` and `POST .../Views` refused it only on the copy where they were asked, and the change replaced a view of the name made meanwhile, through another node or by another run). A temporary `ViewCreate` and `PublishView` with overwrite delete the view they take the place of first.
+- Views: `Op::CreateView` and `Op::CreatePrivateView` create only: a name the views have is refused when the change lands (`ViewCreate`, `ViewCreateByMDX` and `POST .../Views` refused it only on the copy where they were asked, and the change replaced a view of the name made meanwhile, through another node or by another run). A temporary `ViewCreate` and `PublishView` with overwrite delete the view they take the place of first. A log written by an earlier release, where such a change replaced the view (a private view `PATCH` was sent so), is read back as it was written.
 
 ### Fixed
 
