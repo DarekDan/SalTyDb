@@ -165,10 +165,13 @@ cubes that exceed one machine.
 * **Reads** are served by a node's own replica of the shard once it has applied every write that
   node has seen committed (the writes it forwarded, and what leaders answered it: an answer of
   another node carries the log positions of the shards it was read of; a two-phase commit it ran
-  gives the position of its commit on each shard, or, when a commit got no answer and the shard's
-  leader finishes it, the replica serves once it no longer holds the transaction prepared (the node's
-  note of such a transaction is kept only where its replica serves reads, and goes once the replica
-  applies the transaction's end); for 2 s
+  gives the position of its commit on each shard, or, when a commit got no answer, the node keeps a
+  note of the transaction (on every node, a replica of the shard there or not): its next read of the
+  shard sends the commit to the shard's leader again and is answered once it is made, from the
+  replica or the leader, and none is answered while it cannot be made (the leader's own copy had the
+  transaction only once its resolver finished it, seconds later); the node's resolver sends it again
+  each second too, and the note goes once a commit sent again is made or the node's replica applies
+  the transaction's end, so notes are kept no longer than the shard takes to make the commit); for 2 s
   after such a commit its reads of those shards go to the leaders all the same, which spares the
   replica the wait and is not what keeps them current) and everything its leader had committed as of the leader's
   last message to it (a replica out of touch for over a second, such as one just restarted,
@@ -303,16 +306,18 @@ cellset routing. JSON REST stays the client-facing API.
   left running, it kept calling elections). It takes no consensus message for the group after
   that, calls no elections, and is no leader hint (requests for the shard through that node go
   to the group's new leader), and starts again from its log if the shard is placed back on it.
-  Known limits: a follower voted out that never learns the joint members committed (its leader
-  moved on to the final members without telling it) is not shut down, and a removed node's
-  member of the catalog group is never shut down (its process is meant to stop). Either one
-  calls elections and its own term rises, seen in its `ClusterStatus` only: the other members
-  refuse its votes (their logs are ahead of its log, and their leader's lease holds), so no
-  term of theirs moves and no leader is unseated. Neither serves stale reads of a shard: a
-  replica's reads need contact with its leader in the last second (`leader_committed`), which
-  ends when the leader stops sending to it, and a shard placed elsewhere is read from its
-  group's leader. A removed node still answering requests serves its catalog as it was when
-  it left. A
+  A follower voted out that never learns the change committed (cut off while it was made, or
+  its leader moved on to the final members without telling it) learns it from the catalog,
+  which every node follows: while the catalog places the shard elsewhere, the node asks the
+  members the catalog names for the group's members as they applied them (`GroupVoters`, once
+  every few election timeouts), and shuts its member down once one of them has members that
+  leave it out (members that still count it, the joint ones on the way, keep it running: its
+  vote may be needed). A removed node's member of the catalog's group is shut down the same
+  way once the catalog's members leave the node out (its process is meant to stop; left
+  running, it called elections and its own term rose). A removed node still answering requests
+  serves its catalog as it was when it left. Known limit: a node that missed a change adding a
+  node takes no connection from the node added until its catalog has the change, so it catches
+  up only while another node leads the catalog. A
   node that does not lead a group never takes itself for the leader from an old vote, nor a
   node the group's committed members leave out. Consensus groups a node is newly placed in
   start when their leader first writes to them. Followers may

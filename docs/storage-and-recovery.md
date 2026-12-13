@@ -62,8 +62,14 @@ decision and drops the prepared writes everywhere. Prepared writes are logged, c
 part of shard snapshots, so they survive restarts. If the node running the transaction stops
 midway, the leader of each shard with prepared writes finishes them: after 5 seconds it commits or
 aborts as the catalog decided, and with no decision after 30 seconds it records an abort (the
-first decision stands, so a late commit then fails). Readers may see one shard's part of a
-committed transaction a moment before another's.
+first decision stands, so a late commit then fails). The catalog keeps a decision until every
+shard that held the transaction prepared has acknowledged it (the leader of each shard tells the
+catalog, within a second or so, of the decisions whose transactions its shard no longer holds
+prepared); of the decisions acknowledged it keeps the latest 100,000. A shard that was without a
+quorum for a long time so still finds the decision on what it holds, and no abort is recorded for
+a transaction whose decision may have been let go (one its prepare got no answer from: left
+prepared and reported). Readers may see one shard's part of a committed transaction a moment
+before another's.
 
 ## Cell storage
 

@@ -135,6 +135,12 @@ pub trait Remote: Send + Sync {
     }
     /// Whether this node serves reads of a shard (it leads the shard group).
     fn serves_reads(&self, database: &str, shard: u32) -> bool;
+    /// Brings this node's catalog as far as its leader's (a moment at
+    /// most): a run's cells a shard refused for a model change this node
+    /// had yet to apply are resolved again on it.
+    fn follow_catalog(&self, database: &str) {
+        let _ = database;
+    }
     /// For a replica of a shard here: the shard log position the leader had
     /// committed as of its last message, when that message is recent (a
     /// replica out of touch with its leader does not know what it misses).
@@ -166,6 +172,7 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn leaves(&self, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
         match self.db.remote.read().clone() {
             Some(r) if !self.db.serves_reads(cube) => {
+                self.db.refuse_if_unfinished(cube.shard())?;
                 r.leaf_cells(self.db.name(), cube.shard(), cube.name(), under.to_vec())
             }
             _ => crate::spread::stored_leaves(self.model, cube, under),
@@ -194,6 +201,7 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn leaves_many(&self, cube: &Cube, unders: &[&[ElementId]]) -> Result<Vec<Vec<(Vec<ElementId>, f64)>>> {
         match self.db.remote.read().clone() {
             Some(r) if !self.db.serves_reads(cube) => {
+                self.db.refuse_if_unfinished(cube.shard())?;
                 unders.iter().map(|u| r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())).collect()
             }
             _ => crate::spread::stored_leaves_many(self.model, cube, unders),
@@ -1142,6 +1150,8 @@ impl Database {
             reservations: model.reservations.clone(),
             prepared: Vec::new(),
             decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            decisions_dropped: model.decisions_dropped,
             cluster: model.cluster.clone(),
             annotations: model.annotations.iter().cloned().collect(),
             sandboxes: sandboxes_now(&model),
@@ -1205,6 +1215,8 @@ impl Database {
                 .map(|((t, _), v)| (t.clone(), v.clone()))
                 .collect(),
             decisions: Vec::new(),
+            awaiting: Vec::new(),
+            decisions_dropped: 0,
             cluster: None,
             annotations: Vec::new(),
             sandboxes: Vec::new(),
@@ -2400,6 +2412,7 @@ impl Database {
             let refs: Vec<&[ElementId]> = coords.iter().map(Vec::as_slice).collect();
             return model.read_many(cube, &refs);
         }
+        self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         remote.expect("checked").read_cells(self.name(), cube.shard(), cube.name(), coords)
     }
@@ -2416,6 +2429,7 @@ impl Database {
         let Some(remote) = self.remote.read().clone() else {
             return Err(Error::invalid("no other node to read from"));
         };
+        self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         remote.read_cells_in_sandbox(
             self.name(),
@@ -2440,11 +2454,16 @@ impl Database {
         let Some(r) = self.remote.read().clone() else { return true };
         let shard = cube.shard();
         let decide = || {
+            // A two-phase commit of this node on the shard that got no
+            // answer is finished first: until it is, the shard's leader may
+            // not have it either (it read as before the transaction until
+            // the leader's resolver came to it, seconds later).
+            let finished = self.finish_unfinished(&*r, shard);
             if !self.shards.is_local(shard) {
                 return false;
             }
             if r.serves_reads(self.name(), shard) {
-                return true;
+                return finished;
             }
             // A replica: once it has applied what this node saw written and
             // what its leader had committed at last contact.
@@ -2471,6 +2490,59 @@ impl Database {
             }
             None => decide(),
         }
+    }
+
+    /// Sends again, to the leader of `shard`, the commits of this node's
+    /// two-phase transactions there that got no answer (`CommitTx` of a
+    /// transaction no longer prepared does nothing). `true` when none is
+    /// left: a read of the shard answered after that has them, wherever it
+    /// is served.
+    fn finish_unfinished(&self, remote: &dyn Remote, shard: u32) -> bool {
+        if self.shards.unfinished_of(shard).is_empty() {
+            return true;
+        }
+        // (Not from a shard's worker, which the commit may wait for.)
+        if crate::executor::on_worker() {
+            return false;
+        }
+        let _one = self.shards.finishing.lock();
+        for txid in self.shards.unfinished_of(shard) {
+            match remote.execute(self.name(), Some(shard), vec![Op::CommitTx { txid: txid.clone(), shard }]) {
+                Ok(r) => {
+                    self.shards.saw(shard, r.lsn);
+                    self.shards.finished(shard, &txid);
+                }
+                Err(e) => {
+                    tracing::warn!(%txid, shard, error = %e, "two-phase commit: shard commit still not made");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Sends again the unfinished two-phase commits of every shard (see
+    /// `finish_unfinished`): run by the resolver each round, so that a node
+    /// lets them go once made whether or not a read of the shard comes.
+    pub(super) fn finish_unfinished_everywhere(&self, remote: &dyn Remote) {
+        for shard in self.shards.unfinished_shards() {
+            self.finish_unfinished(remote, shard);
+        }
+    }
+
+    /// Refuses a read of `shard` from another node while a two-phase commit
+    /// of this node there is not known to be made (see
+    /// `finish_unfinished`): its leader may not have it.
+    pub fn refuse_if_unfinished(&self, shard: u32) -> Result<()> {
+        if self.shards.unfinished_of(shard).is_empty() {
+            return Ok(());
+        }
+        Err(Error::Cluster {
+            sent: false,
+            message: format!(
+                "a transaction this node committed is not yet finished on shard {shard} (its commit there got no answer); try again in a moment"
+            ),
+        })
     }
 
     /// Whether the reads of a cube are served here by the leader of its
@@ -3005,7 +3077,45 @@ impl Database {
         if cells.is_empty() {
             return Ok(lsn);
         }
-        let model = self.model();
+        let (catalog_at, model) = (self.last_lsn(), self.model());
+        for (_, group) in Self::cells_on(staged, &model, &cells) {
+            let cubes: Vec<NameKey> =
+                group.iter().filter_map(|o| o.cell_writes().map(|(c, _)| NameKey::new(c))).collect();
+            lsn = match self.execute(group) {
+                Ok(at) => at,
+                // Refused for what the cells meant on a model this node had
+                // not caught up with (another node's model change: a leaf
+                // made a consolidation, an element deleted): the catalog is
+                // caught up and the cells are resolved again on it, once,
+                // and those that no longer stand so are left out, as one
+                // node leaves them out. (The run failed whole.)
+                Err(e) if !matches!(e, Error::Cluster { .. }) => {
+                    if let Some(remote) = self.remote.read().clone() {
+                        remote.follow_catalog(self.name());
+                    }
+                    if self.last_lsn() <= catalog_at {
+                        return Err(e);
+                    }
+                    let refused: Vec<Op> = cells
+                        .iter()
+                        .filter(|o| o.cell_writes().is_some_and(|(c, _)| cubes.contains(&NameKey::new(c))))
+                        .cloned()
+                        .collect();
+                    let mut at = lsn;
+                    for (_, again) in Self::cells_on(staged, &self.model(), &refused) {
+                        at = self.execute(again)?;
+                    }
+                    at
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(lsn)
+    }
+
+    /// Cell writes of data cubes, ids of `staged`, followed onto `model`
+    /// (see [`Self::commit_staged_on_cluster`]), by the shard they go to.
+    fn cells_on(staged: &Model, model: &Model, cells: &[Op]) -> BTreeMap<u32, Vec<Op>> {
         let mut by_shard: BTreeMap<u32, Vec<Op>> = BTreeMap::new();
         for op in cells {
             let Some((cube, cells)) = op.cell_writes() else { continue };
@@ -3032,10 +3142,7 @@ impl Database {
                 by_shard.entry(new.shard()).or_default().push(op.with_cells(new.name().to_string(), writes));
             }
         }
-        for (_, group) in by_shard {
-            lsn = self.execute(group)?;
-        }
-        Ok(lsn)
+        by_shard
     }
 
     /// Starts a multi-step transaction (process runs, OData atomicity groups).
@@ -3283,6 +3390,8 @@ fn image_header(
         reservations: model.reservations.clone(),
         prepared: model.prepared.iter().map(|((t, _), v)| (t.clone(), v.clone())).collect(),
         decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        decisions_dropped: model.decisions_dropped,
         cluster: model.cluster.clone(),
         annotations: model.annotations.iter().cloned().collect(),
         sandboxes,
@@ -3537,7 +3646,7 @@ mod broken_tests {
         });
     }
 
-    /// A transaction that began before the oldest decision kept is not
+    /// A transaction that began before the newest decision let go is not
     /// aborted for want of a decision: its decision may have been let go.
     #[test]
     fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
@@ -3547,15 +3656,15 @@ mod broken_tests {
         let db = Database::open(c).unwrap();
         let hour: u128 = 3_600_000_000_000;
         let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
-        let abort = |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false }]);
+        let abort = |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false, shards: Vec::new() }]);
         // While fewer decisions were made than are kept, none was let go.
-        abort(id(1, 0)).unwrap();
-        let decided: Vec<Op> = (0..twophase::KEEP_DECISIONS)
-            .map(|n| Op::DecideTx { txid: id(100 * hour + n as u128, n), commit: true })
+        abort(id(100 * hour, 0)).unwrap();
+        let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS)
+            .map(|n| Op::DecideTx { txid: id(100 * hour + n as u128, n), commit: true, shards: Vec::new() })
             .collect();
         db.execute(decided).unwrap();
         assert_eq!(db.model().decisions.len(), twophase::KEEP_DECISIONS);
-        // Began long before the oldest kept, and soon after it: not known.
+        // Began long before the newest let go, and soon after it: not known.
         for began in [50 * hour, 100 * hour + hour / 2] {
             let e = abort(id(began, 7)).unwrap_err().to_string();
             assert!(e.contains("whether it was committed is not known"), "{e}");
@@ -3566,6 +3675,65 @@ mod broken_tests {
         // One that is kept stands, and is said as before.
         let kept = id(100 * hour + 5, 5);
         assert!(abort(kept).unwrap_err().to_string().contains("already committed"));
+    }
+
+    /// A decision is kept, however many others are made after it, until
+    /// every shard it names has acknowledged it; then it is let go as the
+    /// oldest, and the others in their order. (Let go after 100,000 others
+    /// whatever a shard still held: robustness X4.)
+    #[test]
+    fn a_decision_is_kept_until_its_shards_acknowledged_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let hour: u128 = 3_600_000_000_000;
+        let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
+        let awaited = id(hour, 0);
+        db.execute(vec![Op::DecideTx { txid: awaited.clone(), commit: true, shards: vec![2, 0] }]).unwrap();
+        let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS + 1)
+            .map(|n| Op::DecideTx { txid: id(hour + n as u128, n), commit: true, shards: Vec::new() })
+            .collect();
+        db.execute(decided).unwrap();
+        // The oldest not awaited went; the awaited one stays.
+        assert_eq!(db.transaction_decision(&awaited), Some(true));
+        assert_eq!(db.transaction_decision(&id(hour + 1, 1)), None);
+        assert_eq!(db.transaction_decision(&id(hour + 2, 2)), Some(true));
+        assert_eq!((db.model().decisions.len(), db.decisions_awaiting()), (twophase::KEEP_DECISIONS + 1, 1));
+        // Acknowledged by one of its shards (and by one it does not name).
+        let ack = |acks: Vec<(String, u32)>| db.execute(vec![Op::AckTx { acks }]).unwrap();
+        ack(vec![(awaited.clone(), 2), (awaited.clone(), 7), (id(hour + 2, 2), 0)]);
+        assert_eq!(db.transaction_decision(&awaited), Some(true));
+        // By the other: let go.
+        ack(vec![(awaited.clone(), 0)]);
+        assert_eq!(db.transaction_decision(&awaited), None);
+        assert_eq!((db.model().decisions.len(), db.decisions_awaiting()), (twophase::KEEP_DECISIONS, 0));
+        assert_eq!(db.transaction_decision(&id(hour + 2, 2)), Some(true));
+        // Kept through a restart: what is awaited, and what was let go.
+        db.execute(vec![Op::DecideTx { txid: id(2 * hour, 9), commit: true, shards: vec![1] }]).unwrap();
+        db.checkpoint().unwrap();
+        let dropped = db.model().decisions_dropped;
+        drop(db);
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        assert_eq!(db.decisions_awaiting(), 1);
+        assert_eq!(db.model().decisions_dropped, dropped);
+        assert!(dropped > 0);
+    }
+
+    /// The acknowledgements a node owes for the shards it leads: of the
+    /// decisions awaiting a shard led here whose copy no longer holds the
+    /// transaction prepared.
+    #[test]
+    fn acknowledgements_are_owed_for_shards_led_that_hold_nothing_prepared() {
+        let mut model = Model::default();
+        twophase::decide(&mut model, "T-1-0", true, &[0, 1, 2]);
+        twophase::decide(&mut model, "T-2-0", false, &[1]);
+        Arc::make_mut(&mut model.prepared)
+            .insert(("T-1-0".into(), 1), checkpoint::PreparedTx { shard: 1, writes: Vec::new(), since_ms: 0 });
+        let due = twophase::acks_due(&model, |s| s != 2);
+        assert_eq!(due, vec![("T-1-0".to_string(), 0), ("T-2-0".to_string(), 1)]);
     }
 
     /// A transaction of cell writes commits as one when the model has
@@ -4274,5 +4442,94 @@ mod cluster_commit_tests {
         );
         assert_eq!(seen, (N + 2, Some("c0".into()), Some(format!("c{}", N - 1))));
         assert!(took[1] < Duration::from_secs(60), "{took:?}");
+    }
+
+    /// The node a run is on, behind another node's model change that the
+    /// shard's leader has applied: the catalog's change is made as the
+    /// run's cells reach the shard, and the node catches up only when told
+    /// to follow the catalog.
+    struct Behind {
+        node: OneNode,
+        change: parking_lot::Mutex<Option<Vec<Op>>>,
+        followed: AtomicBool,
+    }
+
+    impl Remote for Behind {
+        fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+            if shard.is_some() {
+                if let Some(change) = self.change.lock().take() {
+                    self.node.execute(database, None, change)?;
+                }
+            }
+            self.node.execute(database, shard, ops)
+        }
+        fn follow_catalog(&self, _: &str) {
+            self.followed.store(true, Ordering::Release);
+        }
+        fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
+            self.node.lock_cube(d, s, c, h, w, l)
+        }
+        fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
+            self.node.unlock_cube(d, s, c, h)
+        }
+        fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
+            self.node.renew_cube(d, s, c, h, l)
+        }
+        fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
+            self.node.cube_cells(d, s, c, a, b)
+        }
+        fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
+            self.node.cube_cell_count(d, s, c)
+        }
+        fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
+            self.node.shard_applied_everywhere(d, s, i)
+        }
+        fn read_cells(&self, d: &str, s: u32, c: &str, x: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+            self.node.read_cells(d, s, c, x)
+        }
+        fn serves_reads(&self, d: &str, s: u32) -> bool {
+            self.node.serves_reads(d, s)
+        }
+        fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
+            self.node.leader_committed(d, s)
+        }
+        fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
+            self.node.leaf_cells(d, s, c, u)
+        }
+    }
+
+    /// A run without model changes of its own, on a node that has not yet
+    /// applied another node's change of an element it wrote (a leaf made a
+    /// consolidation): the shard refuses the cell, the node follows the
+    /// catalog, and the run commits without that cell, as one node leaves
+    /// it out. (The run failed whole, nothing of it committed.)
+    #[test]
+    fn a_run_on_a_node_behind_the_catalog_drops_the_cells_another_node_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region(dir.path(), true);
+        let behind = Arc::new(Behind {
+            node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) },
+            change: parking_lot::Mutex::new(Some(vec![
+                add("Region", "Upper"),
+                Op::AddEdge {
+                    dimension: "Region".into(),
+                    hierarchy: String::new(),
+                    parent: "North".into(),
+                    child: "Upper".into(),
+                    weight: 1.0,
+                },
+            ])),
+            followed: AtomicBool::new(false),
+        });
+        db.set_remote(behind.clone());
+        let mut t = db.begin();
+        for (region, value) in [("North", 5.0), ("South", 7.0)] {
+            let coords = at(&t, "Sales", &[region, "Units"]);
+            t.write_one("Sales", coords, CellValue::Number(value), false).unwrap();
+        }
+        t.commit().unwrap();
+        assert!(behind.followed.load(Ordering::Acquire), "the node did not follow the catalog");
+        assert_eq!(units(&db, "South"), 7.0);
+        assert_eq!(units(&db, "North"), 0.0, "the cell of the leaf made a consolidation was written");
     }
 }

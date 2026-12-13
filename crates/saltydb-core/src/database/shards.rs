@@ -147,11 +147,19 @@ pub(super) struct Shards {
     /// shard got no answer (its leader finishes it), with the log position of
     /// their prepare. A replica serves no read of the shard until it has
     /// applied the prepare and the transaction is no longer prepared there.
-    /// Kept only where a replica here serves reads (the shard is stored here
-    /// and `follower_reads` is on); let go as the replica applies their
-    /// end (or a snapshot past it), and when it is asked whether it is
-    /// current.
+    /// Every read of the shard through this node sends their commits again
+    /// first (see `Database::finish_unfinished`), and so does the resolver
+    /// each round whether or not a read comes. Let go when a commit sent
+    /// again is made, as the replica here applies their end (or a snapshot
+    /// past it), and when it is asked whether it is current: a node keeps
+    /// them no longer than the shard takes to make the commit.
     pub(super) unfinished: Mutex<HashMap<u32, Vec<(String, u64)>>>,
+    /// Whether `unfinished` holds anything (read without its lock on every
+    /// decision of where a read is served).
+    pub(super) any_unfinished: AtomicBool,
+    /// Held while this node sends the commits of its unfinished two-phase
+    /// transactions again (see `Database::finish_unfinished`).
+    pub(super) finishing: Mutex<()>,
     /// Per shard, while an entry is being applied: the log position before
     /// it. An entry is logged first and its cells written after; a reader
     /// that asks how far the shard is applied must not count the entry
@@ -227,6 +235,8 @@ impl Shards {
             follower_reads: sh.role.as_ref().is_none_or(|r| r.follower_reads),
             seen: Mutex::new(HashMap::new()),
             unfinished: Mutex::new(HashMap::new()),
+            any_unfinished: AtomicBool::new(false),
+            finishing: Mutex::new(()),
             applying: Mutex::new(HashMap::new()),
             installing: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),
@@ -249,13 +259,39 @@ impl Shards {
 
     /// A two-phase transaction this node decided, prepared on `shard` at
     /// `prepared_at`, whose commit there got no answer.
-    /// (Nothing is kept where no replica here serves reads of the shard:
-    /// nothing would let it go.)
+    /// (Kept on every node, a copy of the shard here or not: a read of it
+    /// at its leader, or sent there, may not see the commit either.)
     pub(super) fn saw_unfinished(&self, shard: u32, txid: &str, prepared_at: u64) {
-        if !self.follower_reads || !self.is_local(shard) {
-            return;
-        }
         self.unfinished.lock().entry(shard).or_default().push((txid.to_string(), prepared_at));
+        self.any_unfinished.store(true, Ordering::Release);
+    }
+
+    /// The unfinished two-phase transactions of `shard` (see `unfinished`).
+    pub(super) fn unfinished_of(&self, shard: u32) -> Vec<String> {
+        if !self.any_unfinished.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.unfinished.lock().get(&shard).map_or_else(Vec::new, |txs| txs.iter().map(|(t, _)| t.clone()).collect())
+    }
+
+    /// The shards with unfinished two-phase transactions (see `unfinished`).
+    pub(super) fn unfinished_shards(&self) -> Vec<u32> {
+        if !self.any_unfinished.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.unfinished.lock().keys().copied().collect()
+    }
+
+    /// An unfinished two-phase transaction of `shard` committed there.
+    pub(super) fn finished(&self, shard: u32, txid: &str) {
+        let mut unfinished = self.unfinished.lock();
+        if let Some(txs) = unfinished.get_mut(&shard) {
+            txs.retain(|(t, _)| t != txid);
+            if txs.is_empty() {
+                unfinished.remove(&shard);
+            }
+        }
+        self.any_unfinished.store(!unfinished.is_empty(), Ordering::Release);
     }
 
     /// Lets go the unfinished two-phase transactions of `shard` (see
@@ -269,6 +305,7 @@ impl Shards {
         let done = txs.is_empty();
         if done {
             unfinished.remove(&shard);
+            self.any_unfinished.store(!unfinished.is_empty(), Ordering::Release);
         }
         done
     }

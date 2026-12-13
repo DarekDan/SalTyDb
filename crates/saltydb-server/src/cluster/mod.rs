@@ -232,6 +232,14 @@ enum Msg {
         shard: u32,
         index: u64,
     },
+    /// The voters of a group as the node asked last applied its members
+    /// (`Voters(None)`: its member has not applied the members it has, or
+    /// it has none), to tell a member left out that never heard so.
+    GroupVoters {
+        db: String,
+        group: Group,
+    },
+    Voters(Option<Vec<NodeId>>),
 }
 
 mod frame;
@@ -446,6 +454,9 @@ pub struct Cluster {
     /// (see `hold_retirement`).
     #[cfg(feature = "test-support")]
     retire_held: AtomicBool,
+    /// The groups a thread is retiring this node's member of (see
+    /// `retire_later`).
+    retiring: Mutex<std::collections::HashSet<(String, Group)>>,
 }
 
 /// A follower out of touch with its leader for longer than this serves no
@@ -557,6 +568,7 @@ impl Cluster {
             tls: std::sync::OnceLock::new(),
             #[cfg(feature = "test-support")]
             retire_held: AtomicBool::new(false),
+            retiring: Mutex::new(std::collections::HashSet::new()),
         });
         *cluster.this.lock() = Arc::downgrade(&cluster);
         cluster
@@ -611,8 +623,10 @@ impl Cluster {
         // The groups of shards placed elsewhere now: shut down once each
         // has committed the change (asked again by the group as it applies
         // the change, whichever comes last).
+        // And the catalog's, on a node removed from the cluster.
+        let removed = !m.nodes.iter().any(|n| n.id == self.me);
         let gone: Vec<(String, Group)> =
-            self.groups.read().keys().filter(|(_, g)| g.is_some_and(|s| !local.contains(&s))).cloned().collect();
+            self.groups.read().keys().filter(|(_, g)| g.map_or(removed, |s| !local.contains(&s))).cloned().collect();
         for (db, group) in gone {
             self.retire_later(&db, group);
         }
@@ -811,6 +825,16 @@ impl Cluster {
     #[cfg(feature = "test-support")]
     pub fn hold_group(&self, db: &str, shard: u32, held: bool) -> Result<()> {
         let raft = self.raft(db, Some(shard)).ok_or_else(|| io_err(format!("no member of shard {shard} here")))?;
+        raft.runtime_config().heartbeat(!held);
+        raft.runtime_config().elect(!held);
+        Ok(())
+    }
+
+    /// Holds (or lets go) this node's member of the catalog's group, as
+    /// `hold_group` does a shard's (tests: a catalog led by another node).
+    #[cfg(feature = "test-support")]
+    pub fn hold_catalog(&self, db: &str, held: bool) -> Result<()> {
+        let raft = self.raft(db, None).ok_or_else(|| io_err("no member of the catalog here"))?;
         raft.runtime_config().heartbeat(!held);
         raft.runtime_config().elect(!held);
         Ok(())
@@ -1167,32 +1191,66 @@ impl Cluster {
         (voted_out && m.state != openraft::ServerState::Leader).then_some(true)
     }
 
-    /// Shuts down this node's member of a shard group once the group has
-    /// committed a change of members that leaves this node out and the
-    /// catalog no longer places the shard here (an added node took the
-    /// replica over). Left running, it named itself the leader where it had
-    /// led (its requests for the shard waited for that leader until they
-    /// gave up), and a member that missed the change kept calling
-    /// elections. Started again as any group is, when the shard is placed
-    /// here again.
-    fn retire_if_removed(&self, db: &str, group: Group) {
-        if group.is_none() || self.members(group).contains(&self.me) {
-            return;
+    /// The voters of a group as this node's member last applied its
+    /// members (see `Msg::GroupVoters`).
+    fn committed_voters(&self, db: &str, group: Group) -> Option<Vec<NodeId>> {
+        let raft = self.raft(db, group)?;
+        let m = raft.metrics();
+        let m = m.borrow();
+        let config = &m.membership_config;
+        let applied = config.log_id().is_some() && *config.log_id() <= m.last_applied;
+        applied.then(|| config.membership().voter_ids().collect())
+    }
+
+    /// Whether a member of a group the catalog places it on has applied
+    /// members of the group that leave this node out: what a member here
+    /// that never heard of the change learns from the others (its leader
+    /// went on to the members without it before it had the joint ones
+    /// committed, and sent it nothing more).
+    fn left_out_by_the_others(&self, db: &str, group: Group) -> bool {
+        let msg = Msg::GroupVoters { db: db.to_string(), group };
+        self.members(group).into_iter().filter(|n| *n != self.me).any(|n| {
+            let asked = self.node_name(n).map(|name| self.call(&name, &msg, true, Wait::For(CATALOG_ASK)));
+            matches!(asked, Some(Ok(Msg::Voters(Some(voters)))) if !voters.contains(&self.me))
+        })
+    }
+
+    /// Shuts down this node's member of a group once the catalog no longer
+    /// places the group here (an added node took a shard's replica over;
+    /// for the catalog's group: the node was removed) and the group has
+    /// committed a change of members that leaves this node out, as its
+    /// member here applied it or, where that member never heard of the
+    /// change, as a member the catalog places the group on applied it.
+    /// Left running, it named itself the leader where it had led (its
+    /// requests for the shard waited for that leader until they gave up),
+    /// and a member that missed the change kept calling elections. A
+    /// shard's is started again as any group is, when the shard is placed
+    /// here again. `true` once nothing is left to do (shut down, or the
+    /// group placed here again).
+    fn retire_if_removed(&self, db: &str, group: Group) -> bool {
+        if self.members(group).contains(&self.me) {
+            return true;
         }
         #[cfg(feature = "test-support")]
         while self.retire_held.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        let Some(raft) = self.raft(db, group) else { return true };
+        if !self.removed_from(&raft) && !self.left_out_by_the_others(db, group) {
+            return false;
+        }
         let key = (db.to_string(), group);
         // (Under the lock groups are started with: the group is not started
-        // again on the same files before this one is down.)
+        // again on the same files before this one is down. Members of a
+        // group only move on: left out as found, it stays left out until
+        // the catalog places the group here again.)
         let _starting = self.starting.lock();
         if self.stop.load(Ordering::Acquire) {
-            return;
+            return true;
         }
-        let Some(raft) = self.raft(db, group) else { return };
-        if self.members(group).contains(&self.me) || !self.removed_from(&raft) {
-            return;
+        let Some(raft) = self.raft(db, group) else { return true };
+        if self.members(group).contains(&self.me) {
+            return true;
         }
         self.groups.write().remove(&key);
         self.contact.lock().remove(&key);
@@ -1200,8 +1258,9 @@ impl Cluster {
         if let Some(log) = self.logs.lock().remove(&key) {
             log.stop();
         }
-        tracing::info!(group = %group_name(db, group), "this node left a shard group: its member here is shut down");
+        tracing::info!(group = %group_name(db, group), "this node left a consensus group: its member here is shut down");
         let _ = self.run(async move { raft.shutdown().await });
+        true
     }
 
     /// Retires, on a thread of its own, this node's member of a group if it
@@ -1209,7 +1268,12 @@ impl Cluster {
     /// runtime, whose threads the shutdown needs.
     fn retire_later(&self, db: &str, group: Group) {
         let Some(this) = self.this.lock().upgrade() else { return };
+        // (One thread a group: it asks again until it is done.)
+        if !self.retiring.lock().insert((db.to_string(), group)) {
+            return;
+        }
         let db = db.to_string();
+        let key = (db.clone(), group);
         // Left out by joint members: given a few election timeouts first,
         // in which the leader commits the final members (were it to fail
         // before that, the next leader needs the old members' majority, this
@@ -1220,9 +1284,17 @@ impl Cluster {
             if joint {
                 std::thread::sleep(grace);
             }
-            this.retire_if_removed(&db, group)
+            // Asked again while the catalog places the group elsewhere and
+            // the change of its members is not known here to be made (the
+            // catalog takes the placement first; a member that never hears
+            // of the change learns it from the others).
+            while !this.retire_if_removed(&db, group) && !this.stop.load(Ordering::Acquire) {
+                std::thread::sleep(grace);
+            }
+            this.retiring.lock().remove(&(db, group));
         });
         if let Err(e) = started {
+            self.retiring.lock().remove(&key);
             tracing::warn!(error = %e, "a group this node left is not shut down: its thread could not be started");
         }
     }
@@ -1880,6 +1952,12 @@ impl Remote for Cluster {
                 other => Err(io_err(format!("unexpected reply {other:?}"))),
             },
         )
+    }
+
+    fn follow_catalog(&self, database: &str) {
+        if let Ok(db) = self.database(&self.registry_hint(), database) {
+            self.catch_up_catalog(&db);
+        }
     }
 
     fn membership_applied(&self, _database: &str, membership: &ClusterMembership) {

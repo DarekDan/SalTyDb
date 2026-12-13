@@ -256,7 +256,18 @@ fn execute_query(
                 let revision = t.model().sandbox(&owner, &name)?.revision();
                 Some((owner, name, revision))
             });
-            cluster.execute_mdx(t.name(), cube.shard(), text, opts_mdx, &model, identity, sandbox, db.session_subsets())
+            t.refuse_if_unfinished(cube.shard()).and_then(|()| {
+                cluster.execute_mdx(
+                    t.name(),
+                    cube.shard(),
+                    text,
+                    opts_mdx,
+                    &model,
+                    identity,
+                    sandbox,
+                    db.session_subsets(),
+                )
+            })
         }
         // Materialize the cellset on the shard owning the cube, next to
         // its cells (NUMA-local reads and allocations).

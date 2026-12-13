@@ -187,14 +187,12 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             let state = metrics.borrow().running_state.clone();
             match state {
                 Ok(()) => {
-                    if group.is_some() {
-                        if let Some(c) = stopping.upgrade() {
-                            let now = c.removed_from(&watched);
-                            if now && !left {
-                                c.retire_later(&database, group);
-                            }
-                            left = now;
+                    if let Some(c) = stopping.upgrade() {
+                        let now = c.removed_from(&watched);
+                        if now && !left {
+                            c.retire_later(&database, group);
                         }
+                        left = now;
                     }
                 }
                 Err(openraft::error::Fatal::Stopped) => return,
@@ -278,12 +276,13 @@ pub(super) fn raft_for(
         if !database.holds_shard(s) {
             return Err(io_err(format!("{} is not held here yet", group_name(db, group))));
         }
-        // Nor once the shard is placed elsewhere: a member shut down as it
-        // left the group (`Cluster::retire_if_removed`) is not started again
-        // by a message sent before the change.
-        if !cluster.members(group).contains(&cluster.me) {
-            return Err(io_err(format!("{} is no longer held here", group_name(db, group))));
-        }
+    }
+    // Nor once the group is placed elsewhere (the catalog's: the node was
+    // removed): a member shut down as it left the group
+    // (`Cluster::retire_if_removed`) is not started again by a message sent
+    // before the change.
+    if !cluster.members(group).contains(&cluster.me) {
+        return Err(io_err(format!("{} is no longer held here", group_name(db, group))));
     }
     let this = cluster.this.lock().upgrade().ok_or_else(|| io_err("cluster stopped"))?;
     start_group(&this, &database, group, false)?;
@@ -428,6 +427,7 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             }
         }
         Msg::AppliedHere { db, shard, index } => Msg::Applied(cluster.applied_here(&db, shard, index)),
+        Msg::GroupVoters { db, group } => Msg::Voters(cluster.committed_voters(&db, group)),
         Msg::CatalogPosition { db } => Msg::CatalogAt(cluster.database(registry, &db)?.last_lsn()),
         Msg::Clock => Msg::ClockAt(saltydb_core::time::now_ms()),
         Msg::LockCube { db, cube, holder, wait_ms, lease_ms, catalog } => {

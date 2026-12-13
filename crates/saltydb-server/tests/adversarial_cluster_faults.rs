@@ -2493,6 +2493,69 @@ fn a_node_added_while_another_is_down() {
     ledger.check(&fleet, "K0");
 }
 
+/// A node cut off from the others while a node added takes one of its
+/// replicas over hears nothing of the change of the shard's members (the
+/// group goes on to the members without it before it had the joint ones).
+/// Back in touch, it learns from the catalog that the shard is placed
+/// elsewhere, and from the shard's members that the change is made: its
+/// member of the group is shut down. (It was left running, calling
+/// elections without end.)
+#[test]
+fn a_follower_that_never_heard_it_was_voted_out_shuts_its_member_down() {
+    let fleet = Fleet::new(3, 3);
+    fleet.model(3, 1, 4);
+    fleet.isolate(2);
+    fleet.start(3);
+    let (s, b) = fleet.add_node(0, 3);
+    assert_eq!(s, 204, "{b}");
+    let m = fleet.n(0).registry.cluster().unwrap().membership();
+    let c = m.id_of("c").unwrap();
+    let given_up: Vec<u32> = (0..m.shards.len() as u32).filter(|s| !m.shards[*s as usize].contains(&c)).collect();
+    assert!(!given_up.is_empty(), "c gave no replica up: {m:?}");
+    let term = |shard: u32| -> Value {
+        fleet
+            .n(2)
+            .status()
+            .and_then(|st| {
+                st["Groups"]
+                    .as_array()
+                    .and_then(|g| g.iter().find(|g| g["Shard"] == json!(shard)).map(|g| g["Term"].clone()))
+            })
+            .unwrap_or(Value::Null)
+    };
+    // Cut off, c's member knows nothing of it.
+    for s in &given_up {
+        assert_ne!(term(*s), json!(0), "c's member of shard {s} is not running");
+    }
+    // (The catalog led by a node c knows: c, which missed the change that
+    // added d, takes no connection from d.)
+    let d = fleet.n(3).registry.cluster().unwrap().clone();
+    d.hold_catalog("SalTyDB", true).unwrap();
+    wait_until("a or b to lead the catalog", || fleet.n(0).leads(None) || fleet.n(1).leads(None));
+    fleet.rejoin(2);
+    wait_until("c to learn of the node added", || fleet.n(2).registry.cluster().unwrap().membership().nodes.len() == 4);
+    d.hold_catalog("SalTyDB", false).unwrap();
+    wait_until("c's members of the shards it gave up to shut down", || given_up.iter().all(|s| term(*s) == json!(0)));
+    // The others' terms of those shards stay where they are.
+    let theirs = || -> Vec<Value> {
+        given_up
+            .iter()
+            .flat_map(|s| {
+                [0, 1, 3].map(|i| {
+                    fleet.n(i).status().map_or(Value::Null, |st| {
+                        st["Groups"].as_array().unwrap().iter().find(|g| g["Shard"] == json!(s)).unwrap()["Term"]
+                            .clone()
+                    })
+                })
+            })
+            .collect()
+    };
+    let before = theirs();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(theirs(), before, "a term of the shards c gave up moved");
+    assert!(given_up.iter().all(|s| term(*s) == json!(0)), "c's member started again");
+}
+
 /// A node joins, and the moment the request is answered the node that
 /// led a cube's shard stops: the new node counts for the majority it was
 /// made a voter of, and the three nodes left have every write.

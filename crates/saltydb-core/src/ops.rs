@@ -1044,9 +1044,19 @@ pub enum Op {
         shard: u32,
     },
     /// The catalog's decision on a transaction; the first decision stands.
+    /// It is kept until each of `shards` (those that hold the transaction
+    /// prepared) has acknowledged it (`AckTx`).
     DecideTx {
         txid: String,
         commit: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shards: Vec<u32>,
+    },
+    /// Shards that hold these two-phase transactions prepared no more
+    /// (committed or aborted there): their decisions are no longer kept for
+    /// them.
+    AckTx {
+        acks: Vec<(String, u32)>,
     },
     /// Releases the reservation with exactly this address (the user's, or
     /// else anyone's); with `all`, every reservation of the user (empty: of
