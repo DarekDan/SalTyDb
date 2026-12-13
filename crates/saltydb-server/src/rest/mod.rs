@@ -1859,7 +1859,7 @@ fn delete_listed_element(db: &mut dyn Backend, svc: &Services, model: &Model, se
             SubsetOwner::Private => {
                 Op::RemovePrivateSubsetElements { user: principal().user.clone(), dimension, hierarchy, name, elements }
             }
-            _ => Op::RemoveSubsetElements { dimension, hierarchy, name, elements },
+            _ => Op::RemoveSubsetElements { dimension, hierarchy, name, elements, at: None },
         }])?;
         return Ok(Some(Reply::no_content()));
     }

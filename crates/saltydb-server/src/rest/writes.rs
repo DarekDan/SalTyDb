@@ -906,7 +906,7 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
                         name,
                         elements: added,
                     }],
-                    _ => vec![Op::AddSubsetElements { dimension, hierarchy, name, elements: added }],
+                    _ => vec![Op::AddSubsetElements { dimension, hierarchy, name, elements: added, at: None }],
                 });
             }
             Ok(match owner {

@@ -3016,6 +3016,102 @@ fn parts_of_a_view_changed_through_every_node_at_once_are_all_kept() {
     t.end();
 }
 
+/// Hazard: processes on every node at once take elements out of one static
+/// subset and put others in (`SubsetElementDelete`, `SubsetElementInsert`)
+/// and set different parts of one native view (row and column suppression,
+/// a data source setting): each run's change goes to the object as the
+/// catalog holds it when the run commits (a run that made the subset or
+/// the view again whole from its node's copy dropped what other runs
+/// changed meanwhile). Every run completes and every change is kept, on
+/// every node.
+#[test]
+fn subset_and_view_changes_of_runs_on_every_node_at_once_are_all_kept() {
+    let t = three(1);
+    let n = t.refs();
+    for i in 0..18 {
+        n[0].ok("POST", ELEMENTS, json!({ "Name": format!("S{i}"), "Type": "Numeric" }));
+    }
+    let bind = |i: usize| format!("Dimensions('Region')/Hierarchies('Region')/Elements('S{i}')");
+    n[0].ok("POST", SUBSETS, json!({ "Name": "Pick", "Elements@odata.bind": (0..9).map(bind).collect::<Vec<_>>() }));
+    let axis = |d: &str| json!({ "Subset": { "Hierarchy@odata.bind": format!("Dimensions('{d}')/Hierarchies('{d}')"), "Expression": format!("{{[{d}].[{d}].Members}}") } });
+    n[0].ok(
+        "POST",
+        "/Cubes('K0')/Views",
+        json!({ "Name": "Pane", "Columns": [axis("Measure")], "Rows": [axis("Region")] }),
+    );
+    n[0].ok(
+        "POST",
+        "/Processes",
+        json!({ "Name": "Out", "Parameters": [{ "Name": "pE", "Value": "" }],
+            "PrologProcedure": "SubsetElementDelete('Region', 'Pick', SubsetElementGetIndex('Region', 'Pick', pE, 1));\r\n" }),
+    );
+    n[0].ok(
+        "POST",
+        "/Processes",
+        json!({ "Name": "In", "Parameters": [{ "Name": "pE", "Value": "" }],
+            "PrologProcedure": "SubsetElementInsert('Region', 'Pick', pE, 0);\r\n" }),
+    );
+    n[0].ok(
+        "POST",
+        "/Processes",
+        json!({ "Name": "Part", "Parameters": [{ "Name": "pK", "Value": 0 }, { "Name": "pV", "Value": 0 }],
+            "PrologProcedure": "IF(pK = 0);\r\n ViewRowSuppressZeroesSet('K0', 'Pane', pV);\r\nENDIF;\r\n\
+                IF(pK = 1);\r\n ViewColumnSuppressZeroesSet('K0', 'Pane', pV);\r\nENDIF;\r\n\
+                IF(pK = 2);\r\n ViewExtractSkipCalcsSet('K0', 'Pane', pV);\r\nENDIF;\r\n" }),
+    );
+    caught_up(&n);
+    // (A run is asked again only while the node has no leader to send it to.)
+    let done = |node: &Node, process: &str, params: Value| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (s, done, b) = node.run(process, params.clone());
+            if s != 503 || Instant::now() > deadline {
+                assert!(done, "a run of {process} through {}: {s} {b}", node.http);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    std::thread::scope(|sc| {
+        for (i, node) in n.iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..16 {
+                    if j < 3 {
+                        let (out, added) = (i * 3 + j, 9 + i * 3 + j);
+                        done(node, "Out", json!([{ "Name": "pE", "Value": format!("S{out}") }]));
+                        done(node, "In", json!([{ "Name": "pE", "Value": format!("S{added}") }]));
+                    }
+                    // (Rows and columns end suppressed, the setting off.)
+                    let v = if i == 2 { (j + 1) % 2 } else { j % 2 };
+                    done(node, "Part", json!([{ "Name": "pK", "Value": i }, { "Name": "pV", "Value": v }]));
+                }
+            });
+        }
+    });
+    caught_up(&n);
+    let mut want: Vec<String> = (9..18).map(|i| format!("S{i}")).collect();
+    want.sort();
+    for x in &n {
+        let mut got = names(x, &format!("{SUBSETS}('Pick')/Elements?$select=Name")).unwrap();
+        got.sort();
+        assert_eq!(got, want, "the subset's elements on {}", x.http);
+        let (s, v) = x.call("GET", "/Cubes('K0')/Views('Pane')", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(
+            (&v["SuppressEmptyRows"], &v["SuppressEmptyColumns"]),
+            (&json!(true), &json!(true)),
+            "the view on {}: {v}",
+            x.http
+        );
+        let m = x.db().model();
+        let pane = m.view(m.cube("K0").unwrap(), "Pane").unwrap();
+        let saltydb_core::view::ViewKind::Native(nv) = &pane.kind else { panic!("a native view") };
+        assert!(!nv.extract.skip_calcs, "the view's data source setting on {}", x.http);
+    }
+    drop(n);
+    t.end();
+}
+
 /// Hazard: a subset deleted and made again (another expression) through
 /// one node while every node uses it in queries: once a node has answered
 /// the new definition it never answers an older one again.

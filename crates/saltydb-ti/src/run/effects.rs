@@ -95,13 +95,19 @@ impl<'db> Run<'db, '_> {
         }
     }
 
-    /// Changes a public subset's elements or expression.
+    /// Changes a public subset's elements or expression. A static subset
+    /// stays one change of its list (an element put in at a place, one
+    /// listing or all taken out), made to the list as it is when the run
+    /// commits: changes others made to it meanwhile stay. One made dynamic,
+    /// or a dynamic one made a list, is made again whole.
     pub(super) fn subset_change(&mut self, f: &mut Frame<'_>, op: Builtin, a: &[Val], hier: &str) -> Flow<Val> {
         let s = |i: usize| a.get(i).map(Val::text).unwrap_or_default();
         let n = |i: usize| a.get(i).map_or(0.0, Val::num);
         let model = self.model();
         let (d, h) = hierarchy_of(&model, &s(0), hier).map_err(Signal::Minor)?;
         let sub = h.subset(&s(1)).ok_or_else(|| Signal::Minor(no_subset(&s(1), d, h)))?.clone();
+        let (dimension, hierarchy) = (d.name().to_string(), h.name().to_string());
+        let listed = sub.expression.is_none();
         let (mut expression, mut elements) = (sub.expression.clone(), sub.elements.clone());
         // (A dynamic subset one element is put into or taken out of is a
         // list of those it had, as on the reference server.)
@@ -119,29 +125,56 @@ impl<'db> Run<'db, '_> {
                 // (Place 0: the end. No place: refused, as on the reference
                 // server.)
                 let pos = match n(3) {
-                    0.0 => elements.len(),
-                    p if p >= 1.0 && p as usize <= elements.len() + 1 => p as usize - 1,
+                    0.0 => None,
+                    p if p >= 1.0 && p as usize <= elements.len() + 1 => Some(p as usize - 1),
                     p => return Err(Signal::Fatal(format!("Subset \"{}\" has no position {p}", sub.name))),
                 };
-                elements.insert(pos, name);
+                if listed {
+                    drop(model);
+                    let elements = vec![name];
+                    let at = pos;
+                    return self
+                        .direct(f, vec![Op::AddSubsetElements { dimension, hierarchy, name: sub.name, elements, at }]);
+                }
+                elements.insert(pos.unwrap_or(elements.len()), name);
             }
             Builtin::SubsetElementDelete => {
                 let at = format!("{}:{}", place(d, h), sub.name);
-                match n(2) {
-                    p if p >= 1.0 && p as usize <= elements.len() => elements.remove(p as usize - 1),
+                let i = match n(2) {
+                    p if p >= 1.0 && p as usize <= elements.len() => p as usize - 1,
                     p => {
                         return minor(format!(
                             "Unable to delete element at position \"{p}\" from dimension:subset \"{at}\""
                         ))
                     }
                 };
+                let gone = elements.remove(i);
+                if listed {
+                    drop(model);
+                    let (elements, at) = (Some(vec![gone]), Some(i));
+                    return self.direct(
+                        f,
+                        vec![Op::RemoveSubsetElements { dimension, hierarchy, name: sub.name, elements, at }],
+                    );
+                }
             }
             Builtin::SubsetDeleteAllElements => {
+                if listed {
+                    drop(model);
+                    let (elements, at) = (None, None);
+                    return self.direct(
+                        f,
+                        vec![Op::RemoveSubsetElements { dimension, hierarchy, name: sub.name, elements, at }],
+                    );
+                }
                 expression = None;
                 elements.clear();
             }
-            // (No set: the elements it has, as a list.)
+            // (No set: the elements it has, as a list; a list stays as it is.)
             _ if s(2).trim().is_empty() => {
+                if listed {
+                    return Ok(Val::Num(0.0));
+                }
                 elements = subset_elements(&model, d, &sub);
                 expression = None;
             }
@@ -163,7 +196,7 @@ impl<'db> Run<'db, '_> {
                 elements.clear();
             }
         }
-        let (dimension, hierarchy) = (d.name().to_string(), h.name().to_string());
+        drop(model);
         let replace = vec![
             Op::DeleteSubset { dimension: dimension.clone(), hierarchy: hierarchy.clone(), name: sub.name.clone() },
             Op::CreateSubset { dimension, hierarchy, name: sub.name, expression, elements },
@@ -923,7 +956,7 @@ impl<'db> Run<'db, '_> {
     }
 
     pub(super) fn view_function(&mut self, f: &mut Frame<'_>, op: Builtin, a: &[Val]) -> Flow<Val> {
-        use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind};
+        use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind, ViewPatch};
         let s = |i: usize| a.get(i).map(Val::text).unwrap_or_default();
         let n = |i: usize| a.get(i).map_or(0.0, Val::num);
         let model = self.model();
@@ -962,11 +995,14 @@ impl<'db> Run<'db, '_> {
                 _ => None,
             }
         };
-        let save = |run: &mut Self, f: &mut Frame<'_>, mut nv: NativeView| -> Flow<Val> {
+        // A view changed: only the parts the function sets, put into the
+        // view as it is when the run commits (parts others changed
+        // meanwhile stay; the whole view as the run had it put them back).
+        let save = |run: &mut Self, f: &mut Frame<'_>, mut patch: ViewPatch| -> Flow<Val> {
             // (A view keeps what it had besides the elements deleted since.)
-            nv.without_missing(&run.model());
-            let view = View { name: s(1), kind: ViewKind::Native(nv) };
-            run.direct(f, vec![Op::CreateView { cube: cube.name().to_string(), view }])
+            patch.drop_missing = true;
+            let name = existing.as_deref().map_or_else(|| s(1), |v| v.name.clone());
+            run.direct(f, vec![Op::PatchView { cube: cube.name().to_string(), name, patch }])
         };
         match op {
             Builtin::ViewExists => Ok(Val::Num(f64::from(u8::from(existing.is_some())))),
@@ -1034,26 +1070,25 @@ impl<'db> Run<'db, '_> {
                         cube.name()
                     )));
                 }
-                let kind = ViewKind::Mdx { mdx: s(2) };
                 if !set {
-                    return create(self, f, kind, n(3) != 0.0);
+                    return create(self, f, ViewKind::Mdx { mdx: s(2) }, n(3) != 0.0);
                 }
-                let view = View { name: s(1), kind };
-                self.direct(f, vec![Op::CreateView { cube: cube.name().to_string(), view }])
+                save(self, f, ViewPatch { mdx: Some(s(2)), ..ViewPatch::default() })
             }
             Builtin::ViewSuppressZeroesSet
             | Builtin::ViewColumnSuppressZeroesSet
             | Builtin::ViewRowSuppressZeroesSet => {
-                let Some(mut nv) = native(&existing) else {
+                if native(&existing).is_none() {
                     return Err(missing());
-                };
+                }
+                let mut patch = ViewPatch::default();
                 if op != Builtin::ViewColumnSuppressZeroesSet {
-                    nv.suppress_empty_rows = n(2) != 0.0;
+                    patch.suppress_empty_rows = Some(n(2) != 0.0);
                 }
                 if op != Builtin::ViewRowSuppressZeroesSet {
-                    nv.suppress_empty_columns = n(2) != 0.0;
+                    patch.suppress_empty_columns = Some(n(2) != 0.0);
                 }
-                save(self, f, nv)
+                save(self, f, patch)
             }
             Builtin::ViewZeroOut => {
                 if existing.is_none() {
@@ -1074,15 +1109,18 @@ impl<'db> Run<'db, '_> {
                     return Err(missing());
                 }
                 // (An MDX view gives its cellset: the settings do not apply.)
-                let Some(mut nv) = native(&existing) else { return Ok(Val::Num(0.0)) };
-                let on = n(2) != 0.0;
-                match op {
-                    Builtin::ViewExtractSkipZeroesSet => nv.extract.skip_zeroes = on,
-                    Builtin::ViewExtractSkipCalcsSet => nv.extract.skip_calcs = on,
-                    Builtin::ViewExtractSkipRuleValuesSet => nv.extract.skip_rule_values = on,
-                    _ => nv.extract.skip_consolidated_strings = on,
+                if native(&existing).is_none() {
+                    return Ok(Val::Num(0.0));
                 }
-                save(self, f, nv)
+                let on = Some(n(2) != 0.0);
+                let mut patch = ViewPatch::default();
+                match op {
+                    Builtin::ViewExtractSkipZeroesSet => patch.skip_zeroes = on,
+                    Builtin::ViewExtractSkipCalcsSet => patch.skip_calcs = on,
+                    Builtin::ViewExtractSkipRuleValuesSet => patch.skip_rule_values = on,
+                    _ => patch.skip_consolidated_strings = on,
+                }
+                save(self, f, patch)
             }
             _ => {
                 let Some(mut nv) = native(&existing) else {
@@ -1113,31 +1151,39 @@ impl<'db> Run<'db, '_> {
                     // (One that is not in the cube is passed over.)
                     return Ok(Val::Num(0.0));
                 };
+                // (The axis the entry goes to is given whole; the entry is
+                // taken off the others as the view is then.)
+                let mut patch = ViewPatch::default();
                 match op {
                     Builtin::ViewSubsetAssign => {
                         entry.subset = SubsetRef::Named(s(3));
                         nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected });
+                        patch.titles = Some(nv.titles);
                     }
                     Builtin::ViewColumnDimensionSet => {
                         let i = ((n(3) as usize).max(1) - 1).min(nv.columns.len());
                         nv.columns.insert(i, entry);
+                        patch.columns = Some(nv.columns);
                     }
                     Builtin::ViewRowDimensionSet => {
                         let i = ((n(3) as usize).max(1) - 1).min(nv.rows.len());
                         nv.rows.insert(i, entry);
+                        patch.rows = Some(nv.rows);
                     }
                     Builtin::ViewTitleDimensionSet => {
-                        nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected })
+                        nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected });
+                        patch.titles = Some(nv.titles);
                     }
                     Builtin::ViewTitleElementSet => {
                         let members = axis_members(&model, &entry);
                         let i = (n(3) as usize).max(1) - 1;
                         let sel = members.get(i).cloned();
                         nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected: sel });
+                        patch.titles = Some(nv.titles);
                     }
-                    _ => {}
+                    _ => return Ok(Val::Num(0.0)),
                 }
-                save(self, f, nv)
+                save(self, f, patch)
             }
         }
     }

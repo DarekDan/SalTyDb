@@ -660,13 +660,51 @@ pub struct Subset {
     pub elements: Vec<String>,
 }
 
-/// Appends elements to a static subset (a dynamic one is refused).
-pub fn add_to_static_subset(sub: &mut Subset, elements: &[String]) -> Result<()> {
+/// Puts elements into a static subset (a dynamic one is refused): before
+/// the listing at index `at`, or at the end (`None`, or an index past it).
+pub fn add_to_static_subset(sub: &mut Subset, elements: &[String], at: Option<usize>) -> Result<()> {
     if sub.expression.is_some() {
         return Err(Error::invalid(format!("Subset '{}' is dynamic: elements are added to a static subset", sub.name)));
     }
-    sub.elements.extend(elements.iter().cloned());
+    let at = at.map_or(sub.elements.len(), |i| i.min(sub.elements.len()));
+    sub.elements.splice(at..at, elements.iter().cloned());
     Ok(())
+}
+
+/// The elements a static subset keeps once one listing of `element` is
+/// taken out: the one at index `at`, or the one nearest it (the earlier of
+/// two as near). A listing names it by name or alias, or by its name where
+/// the element is no more. A dynamic subset is refused; one that lists the
+/// element no more (another change took it out meanwhile) keeps what it has.
+pub fn kept_without_one_listing(
+    d: &Dimension,
+    h: &Hierarchy,
+    sub: &Subset,
+    element: &str,
+    at: usize,
+) -> Result<Vec<String>> {
+    if sub.expression.is_some() {
+        return Err(Error::invalid(format!(
+            "Subset '{}' is dynamic: elements are taken out of a static subset",
+            sub.name
+        )));
+    }
+    let id = d.lookup_in(h, element).ok();
+    let names = |listed: &String| {
+        crate::name::names_equal(listed, element) || id.is_some_and(|id| d.lookup_in(h, listed).ok() == Some(id))
+    };
+    let nearest = sub
+        .elements
+        .iter()
+        .enumerate()
+        .filter(|(_, listed)| names(listed))
+        .min_by_key(|(i, _)| (i.abs_diff(at), *i))
+        .map(|(i, _)| i);
+    let mut kept = sub.elements.clone();
+    if let Some(i) = nearest {
+        kept.remove(i);
+    }
+    Ok(kept)
 }
 
 /// The elements a static subset keeps once `elements` (each by name or
@@ -2235,25 +2273,47 @@ impl Dimension {
         Ok(())
     }
 
-    /// Appends elements to a static subset as it is now (a dynamic one is
-    /// refused: its elements are what its expression gives).
-    pub fn add_subset_elements(&mut self, hierarchy: &str, name: &str, elements: &[String]) -> Result<()> {
+    /// Puts elements into a static subset as it is now, before the listing
+    /// at index `at` or at the end (a dynamic one is refused: its elements
+    /// are what its expression gives).
+    pub fn add_subset_elements(
+        &mut self,
+        hierarchy: &str,
+        name: &str,
+        elements: &[String],
+        at: Option<usize>,
+    ) -> Result<()> {
         let hname = self.hierarchy_or_err(hierarchy)?.name().to_string();
         for e in elements {
             self.lookup(&hname, e)?;
         }
         let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
         let sub = h.subsets.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
-        add_to_static_subset(sub, elements)
+        add_to_static_subset(sub, elements, at)
     }
 
     /// Takes elements out of a static subset as it is now (`None`: all of
-    /// them; see `kept_in_static_subset`).
-    pub fn remove_subset_elements(&mut self, hierarchy: &str, name: &str, elements: Option<&[String]>) -> Result<()> {
+    /// them; see `kept_in_static_subset`). `at`, with one element given:
+    /// only one listing of it (see `kept_without_one_listing`).
+    pub fn remove_subset_elements(
+        &mut self,
+        hierarchy: &str,
+        name: &str,
+        elements: Option<&[String]>,
+        at: Option<usize>,
+    ) -> Result<()> {
         let h = self.hierarchy_or_err(hierarchy)?;
         let hname = h.name().to_string();
         let sub = h.subsets.get(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
-        let kept = kept_in_static_subset(self, h, sub, elements)?;
+        let kept = match (at, elements) {
+            (Some(at), Some([one])) => kept_without_one_listing(self, h, sub, one, at)?,
+            (Some(_), _) => {
+                return Err(Error::invalid(format!(
+                    "Subset '{name}': a listing at a place is taken out of one element"
+                )))
+            }
+            (None, _) => kept_in_static_subset(self, h, sub, elements)?,
+        };
         let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
         h.subsets.get_mut(&NameKey::new(name)).expect("checked").elements = kept;
         Ok(())
