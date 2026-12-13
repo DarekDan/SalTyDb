@@ -208,7 +208,7 @@ pub(crate) fn render_entity(model: &Model, node: &Node, opts: &QueryOptions) -> 
         }
         if nested.count_only {
             if let Some(Nav::Many(items)) = node.nav(model, prop) {
-                out.insert(format!("{prop}@odata.count"), filter_items(model, items, &nested, None)?.len().into());
+                out.insert(format!("{prop}@odata.count"), pick_list(model, items, &nested, Some(0), true)?.1.into());
             }
             continue;
         }
@@ -383,9 +383,7 @@ fn member_props(opts: &QueryOptions) -> Option<[bool; 9]> {
 /// filtered count.
 fn render_items(model: &Model, items: Vec<Node>, opts: &QueryOptions) -> R<(Vec<Value>, usize)> {
     // (The count shown is of every match: wanted, the filter goes through them all.)
-    let limit = if wants_count(opts) { None } else { page_end(opts) };
-    let items = filter_items(model, items, opts, limit)?;
-    let total = items.len();
+    let (items, total) = pick_list(model, items, opts, page_end(opts), wants_count(opts))?;
     Ok((render_filtered(model, &items, opts)?, total))
 }
 
@@ -436,12 +434,44 @@ pub(super) const DIRECT_ELEMENTS: usize = 2_000;
 
 /// A large collection's response, written entity by entity as it is sent.
 pub(super) fn stream_items(model: &Arc<Model>, items: Vec<Node>, opts: &QueryOptions, head: Value) -> R<Reply> {
+    if compact_format() {
+        return stream_compact_items(model, items, opts, head);
+    }
     let head = serde_json::to_vec(&head).map_err(|e| Reply::error(500, "500", e.to_string()))?;
     let (model, opts) = (model.clone(), opts.clone());
     let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
         w.write_all(&head[..head.len() - 1])?;
         w.write_all(b",\"value\":[")?;
         write_items(w, &model, &items, &opts)?;
+        w.write_all(b"]}")
+    };
+    Ok(Reply::new(200, Body::Stream(Arc::new(write))))
+}
+
+/// A large collection's response in the compact format (`{"@odata.context",
+/// "value"}`, see `compact_body`), written entity by entity as it is
+/// sent: each is made into its compact form alone. (The collection was
+/// written whole into memory, read back as a tree and that made compact:
+/// peak memory audit 15.)
+fn stream_compact_items(model: &Arc<Model>, items: Vec<Node>, opts: &QueryOptions, head: Value) -> R<Reply> {
+    let context = head.get("@odata.context").cloned();
+    let head = serde_json::to_vec(&json!({ "@odata.context": context }))
+        .map_err(|e| Reply::error(500, "500", e.to_string()))?;
+    let head = if context.is_some() { head } else { b"{}".to_vec() };
+    COMPACT_WRITTEN.with(|c| c.set(true));
+    let (model, opts) = (model.clone(), opts.clone());
+    let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
+        w.write_all(&head[..head.len() - 1])?;
+        w.write_all(if head.len() > 2 { b",\"value\":[" } else { b"\"value\":[" })?;
+        let shown = items.iter().skip(opts.skip.unwrap_or(0)).take(opts.top.unwrap_or(usize::MAX));
+        for (i, n) in shown.enumerate() {
+            if i > 0 {
+                w.write_all(b",")?;
+            }
+            let mut v = render_entity(&model, n, &opts).map_err(|r| std::io::Error::other(r.status.to_string()))?;
+            strip_etags(&mut v);
+            serde_json::to_writer(&mut *w, &compact_value(v))?;
+        }
         w.write_all(b"]}")
     };
     Ok(Reply::new(200, Body::Stream(Arc::new(write))))
@@ -766,10 +796,10 @@ fn write_expansions(
                 serde_json::to_writer(&mut *w, &values)?;
             }
             Some(Nav::Many(list)) => {
-                let limit = if wants_count(nested) { None } else { page_end(nested) };
-                let list = filter_items(model, list, nested, limit).map_err(fail)?;
+                let (list, total) =
+                    pick_list(model, list, nested, page_end(nested), wants_count(nested)).map_err(fail)?;
                 if wants_count(nested) {
-                    write!(w, "{}:{},", serde_json::to_string(&format!("{prop}@odata.count"))?, list.len())?;
+                    write!(w, "{}:{total},", serde_json::to_string(&format!("{prop}@odata.count"))?)?;
                 }
                 write!(w, "{key}:[")?;
                 write_items(w, model, &list, nested)?;
@@ -892,83 +922,121 @@ pub(super) fn page_end(opts: &QueryOptions) -> Option<usize> {
     opts.top.map(|top| opts.skip.unwrap_or(0).saturating_add(top))
 }
 
-/// Applies `$filter` and `$orderby`. With `limit` (see `page_end`) only
-/// that many items from the start are wanted: without an order the filter
-/// stops at the `limit`-th match; with one, every match is keyed but only
-/// the first `limit` are sorted (the others are set apart unsorted).
-pub(super) fn filter_items(model: &Model, items: Vec<Node>, opts: &QueryOptions, limit: Option<usize>) -> R<Vec<Node>> {
+/// Matches an ordered page holds beyond twice its size before the ones
+/// that cannot be on it are let go.
+const PRUNE_SLACK: usize = 1024;
+
+/// `pick_items` of a list: without a filter or an order it is cut to the
+/// page where it is (not moved into another list of the page, which held
+/// a long list twice).
+pub(super) fn pick_list(
+    model: &Model,
+    mut items: Vec<Node>,
+    opts: &QueryOptions,
+    limit: Option<usize>,
+    count_all: bool,
+) -> R<(Vec<Node>, usize)> {
+    if opts.filter.is_none() && opts.orderby.is_empty() {
+        let total = items.len();
+        items.truncate(limit.unwrap_or(usize::MAX));
+        let total = if count_all { total } else { items.len() };
+        return Ok((items, total));
+    }
+    pick_items(model, items, opts, limit, count_all)
+}
+
+/// Applies `$filter` and `$orderby` to `items` as they come: the matches
+/// kept, and how many there are. With `limit` (see `page_end`) only the
+/// first that many are kept: without an order the first that many matches
+/// (the rest are looked at only to be counted, with `count_all`); with
+/// one, those that sort first, ties in the order they came (once twice as
+/// many as can be kept are held, they are set apart and the rest let go).
+/// The count is of every match where `count_all` or no `limit` stopped the
+/// filter, else of those kept. (Every entity of the collection was listed
+/// first, and with an order every match was held with its keys however few
+/// were asked for: peak memory audit 20.)
+pub(super) fn pick_items(
+    model: &Model,
+    items: impl IntoIterator<Item = Node>,
+    opts: &QueryOptions,
+    limit: Option<usize>,
+    count_all: bool,
+) -> R<(Vec<Node>, usize)> {
     let invalid = |_| bad_request("The request is not valid.");
+    let mut items = items.into_iter().peekable();
     // (Cells filtered or ordered by a property the query left out.)
-    if let Some(Node::Cell(cs, _)) = items.first() {
+    if let Some(Node::Cell(cs, _)) = items.peek() {
         if opts.filter.is_some() || !opts.orderby.is_empty() {
             cs.complete_flags(model);
         }
     }
-    let mut out = match &opts.filter {
-        None => items,
-        Some(f) => {
-            // (Without an order the first matches are the page: the rest
-            // need not be looked at.)
-            let enough = if opts.orderby.is_empty() { limit.unwrap_or(usize::MAX) } else { usize::MAX };
-            let mut out = Vec::new();
-            for node in items {
-                if out.len() >= enough {
-                    break;
-                }
+    let keep = limit.unwrap_or(usize::MAX);
+    let matches = |node: Node| -> R<Option<Node>> {
+        match &opts.filter {
+            None => Ok(Some(node)),
+            Some(f) => {
                 let target = FilterNode::new(model, node);
-                if filter::evaluate(f, &target).map_err(invalid)? {
-                    out.push(target.node);
-                }
+                Ok(filter::evaluate(f, &target).map_err(invalid)?.then_some(target.node))
             }
-            out
         }
     };
-    if !opts.orderby.is_empty() {
-        let mut keyed = Vec::with_capacity(out.len());
-        for node in out {
-            let target = FilterNode::new(model, node);
-            let keys = opts
-                .orderby
-                .iter()
-                .map(|(e, _)| filter::evaluate_value(e, &target))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(invalid)?;
-            keyed.push((keys, target.node));
+    let mut matched = 0;
+    if opts.orderby.is_empty() {
+        let mut out = Vec::new();
+        for node in items {
+            // (Without an order the first matches are the page: the rest
+            // need not be looked at unless they are counted.)
+            if !count_all && out.len() >= keep {
+                break;
+            }
+            let Some(node) = matches(node)? else { continue };
+            matched += 1;
+            if out.len() < keep {
+                out.push(node);
+            }
         }
-        let by_keys = |(a, _): &(Vec<filter::Val>, Node), (b, _): &(Vec<filter::Val>, Node)| {
-            for ((x, y), (_, desc)) in a.iter().zip(b).zip(&opts.orderby) {
-                let o = filter::order(x, y);
-                if o != std::cmp::Ordering::Equal {
-                    return if *desc { o.reverse() } else { o };
-                }
+        return Ok((out, matched));
+    }
+    type Keyed = (Vec<filter::Val>, usize, Node);
+    let cmp = |(a, i, _): &Keyed, (b, j, _): &Keyed| {
+        for ((x, y), (_, desc)) in a.iter().zip(b).zip(&opts.orderby) {
+            let o = filter::order(x, y);
+            if o != std::cmp::Ordering::Equal {
+                return if *desc { o.reverse() } else { o };
             }
-            std::cmp::Ordering::Equal
-        };
-        match limit {
-            // The first `k` of many: set apart, then sorted. Ties keep the
-            // order they came in (the position decides them), as a stable
-            // sort of them all would.
-            Some(k) if k < keyed.len() / 2 => {
-                let mut placed: Vec<(usize, (Vec<filter::Val>, Node))> = keyed.into_iter().enumerate().collect();
-                let cmp = |(i, a): &(usize, (Vec<filter::Val>, Node)), (j, b): &(usize, (Vec<filter::Val>, Node))| {
-                    by_keys(a, b).then(i.cmp(j))
-                };
-                if k == 0 {
-                    placed.clear();
-                } else {
-                    placed.select_nth_unstable_by(k - 1, cmp);
-                    placed.truncate(k);
-                    placed.sort_unstable_by(cmp);
-                }
-                out = placed.into_iter().map(|(_, (_, n))| n).collect();
+        }
+        i.cmp(j)
+    };
+    let prune = |keyed: &mut Vec<Keyed>| {
+        if keyed.len() > keep {
+            if keep == 0 {
+                keyed.clear();
+            } else {
+                keyed.select_nth_unstable_by(keep - 1, cmp);
+                keyed.truncate(keep);
             }
-            _ => {
-                keyed.sort_by(by_keys);
-                out = keyed.into_iter().map(|(_, n)| n).collect();
-            }
+        }
+    };
+    let prune_at = keep.saturating_mul(2).saturating_add(PRUNE_SLACK);
+    let mut keyed: Vec<Keyed> = Vec::new();
+    for (at, node) in items.enumerate() {
+        let Some(node) = matches(node)? else { continue };
+        matched += 1;
+        let target = FilterNode::new(model, node);
+        let keys = opts
+            .orderby
+            .iter()
+            .map(|(e, _)| filter::evaluate_value(e, &target))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        keyed.push((keys, at, target.node));
+        if keyed.len() >= prune_at {
+            prune(&mut keyed);
         }
     }
-    Ok(out)
+    prune(&mut keyed);
+    keyed.sort_unstable_by(cmp);
+    Ok((keyed.into_iter().map(|(_, _, n)| n).collect(), matched))
 }
 
 /// The select/expand part of a context URL, e.g.

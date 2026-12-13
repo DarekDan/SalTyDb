@@ -342,3 +342,253 @@ fn message_log_entries_are_filtered_as_they_are_read() {
     );
     assert!(peak < 1 << 20 && filtered < 4 << 20, "{peak} {filtered}");
 }
+
+/// What the process holds once nothing changes it for a while.
+fn settled() -> usize {
+    let mut before = LIVE.load(Ordering::Relaxed);
+    let mut still = 0;
+    for _ in 0..100 {
+        if still == 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = LIVE.load(Ordering::Relaxed);
+        still = if now == before { still + 1 } else { 0 };
+        before = now;
+    }
+    before
+}
+
+/// A request answered later keeps its result as the bytes it sends, and
+/// sends them from where they are: a JSON result was kept as its tree,
+/// several times its text (counted against the results' memory bound by
+/// its text), and each fetch wrote it out, then copied that into the
+/// message it is sent in.
+#[test]
+fn an_asynchronous_result_is_kept_as_its_bytes() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (An expansion with a filter of its own is answered as a tree of
+    // values, never written as it is sent.)
+    let path = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$expand=Parents($filter=Name ne 'x')";
+    let (_, direct) = json_of("GET", api, path, None);
+    let before = settled();
+    let headers = [("Prefer", "respond-async"), ("Accept-Encoding", "identity")];
+    let r = http::send("GET", &format!("{api}/{path}"), &headers, None).unwrap();
+    assert_eq!(r.status().as_u16(), 202);
+    let location = r.headers().get("Location").unwrap().to_str().unwrap().to_string();
+    let id = location.split("_async('").nth(1).unwrap().trim_end_matches("')").to_string();
+    let at = format!("_async('{id}')");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let bytes = loop {
+        let (status, n) = send("GET", api, &at, None);
+        if status != 202 {
+            assert_eq!(status, 200);
+            break n;
+        }
+        assert!(std::time::Instant::now() < deadline, "the result never came");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let kept = settled().saturating_sub(before);
+    let ((status, again), fetch) = least_peak(|| send("GET", api, &at, None));
+    assert_eq!((status, again), (200, bytes));
+    // The message holds the answer given at once.
+    let r = http::send("GET", &format!("{api}/{at}"), &[("Accept-Encoding", "identity")], None).unwrap();
+    let mut message = Vec::new();
+    r.into_body().into_reader().read_to_end(&mut message).unwrap();
+    let start = message.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&message[..start]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains(&format!("Content-Length: {}\r\n", message.len() - start)), "{head}");
+    assert_eq!(serde_json::from_slice::<Value>(&message[start..]).unwrap(), direct);
+    // The answer itself, and without metadata, its entity tags taken out.
+    let answer = |url: &str, accept: &str| {
+        let r = http::send("GET", &format!("{api}/{url}"), &[("Accept", accept)], None).unwrap();
+        let etag = r.headers().get("ETag").map(|v| v.to_str().unwrap().to_string());
+        let mut body = Vec::new();
+        r.into_body().into_reader().read_to_end(&mut body).unwrap();
+        (etag, String::from_utf8(body).unwrap())
+    };
+    let (etag, json) = answer(&at, "application/json");
+    assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), direct);
+    let none = "application/json;odata.metadata=none";
+    let (plain_etag, plain) = answer(&at, none);
+    assert_eq!((plain_etag, &plain), (None, &answer(path, none).1));
+    assert!(etag.is_some() && json.contains("@odata.etag") && !plain.contains("@odata.etag"), "{etag:?} {plain}");
+    assert_eq!(send("DELETE", api, &at, None).0, 204);
+    println!(
+        "a result of {:.2} MB: {:.2} MB kept, a fetch's peak {:.2} MB",
+        bytes as f64 / MB,
+        kept as f64 / MB,
+        fetch as f64 / MB
+    );
+    assert!(kept < bytes * 5 / 4, "{kept} bytes kept for a result of {bytes}");
+    assert!(fetch < bytes / 2, "{fetch} bytes held to send a kept result of {bytes}");
+}
+
+/// The compact form of a value as the compact format gives it: an entity
+/// is the array of its values without annotations, its attributes the
+/// caption alone.
+fn compact(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Array(
+            m.into_iter()
+                .filter(|(k, _)| !k.contains('@'))
+                .map(|(k, v)| match (k.as_str(), v) {
+                    ("Attributes", Value::Object(mut a)) => json!([a.remove("Caption").unwrap_or(Value::Null)]),
+                    (_, v) => compact(v),
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(compact).collect()),
+        other => other,
+    }
+}
+
+/// A long collection in the compact format is written entity by entity as
+/// it is sent: it was written whole into memory, read back as a tree, and
+/// that made compact.
+#[test]
+fn a_long_compact_collection_is_written_as_it_is_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let alias = saltydb_server::compat::SCHEMA_ALIAS;
+    let elements = "Dimensions('D')/Hierarchies('D')/Elements";
+    for query in ["", "?$skip=3&$top=4000&$select=Name,Level,Attributes", "?$count=true&$select=Name,Index"] {
+        let path = format!("{elements}{}", if query.is_empty() { "?" } else { query });
+        let ((status, bytes), peak) =
+            least_peak(|| send("GET", api, &format!("{path}&$format=application/json;{alias}.compact=v0"), None));
+        assert_eq!(status, 200);
+        let (_, v) = json_of("GET", api, &format!("{path}&$format=application/json;{alias}.compact=v0"), None);
+        let (_, plain) = json_of("GET", api, &format!("{path}&$format=application/json;odata.metadata=none"), None);
+        let expected = json!({ "@odata.context": plain["@odata.context"], "value": compact(plain["value"].clone()) });
+        assert_eq!(v, expected, "{query}");
+        println!("{query:?}: {:.2} MB sent, peak {:.2} MB", bytes as f64 / MB, peak as f64 / MB);
+        // (Beside the list of the hierarchy's elements the request is answered from.)
+        assert!(peak < bytes + ELEMENTS * 200, "{query:?}: {peak} bytes held to send {bytes}");
+    }
+}
+
+/// A page of a filtered or ordered collection keeps no more than the page
+/// (and, ordered, a bounded set of candidates): every entity of the
+/// collection was listed first, and with an order every match was held
+/// with its keys. The page is what a sort of them all gives, ties in the
+/// collection's order.
+#[test]
+fn a_page_of_a_filtered_or_ordered_collection_holds_the_page() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let elements = "Dimensions('D')/Hierarchies('D')/Elements";
+    let names = |v: &Value| -> Vec<String> {
+        v["value"].as_array().unwrap().iter().map(|e| e["Name"].as_str().unwrap().to_string()).collect()
+    };
+    let (_, all) = json_of("GET", api, &format!("{elements}?$select=Name,Level"), None);
+    let all = names(&all);
+    assert_eq!(all.len(), ELEMENTS);
+    let mut sorted = all.clone();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.to_lowercase()));
+    // Ordered by name, a page from the middle; by level (all alike), the
+    // collection's order.
+    let ordered = format!("{elements}?$select=Name&$orderby=Name desc&$skip=100&$top=10");
+    let (_, v) = json_of("GET", api, &ordered, None);
+    assert_eq!((names(&v), &v["@odata.count"]), (sorted[100..110].to_vec(), &json!(ELEMENTS)), "{v}");
+    let ties = format!("{elements}?$select=Name&$orderby=Level&$skip=30&$top=5");
+    let (_, v) = json_of("GET", api, &ties, None);
+    assert_eq!(names(&v), all[30..35].to_vec(), "{v}");
+    let filtered = format!("{elements}?$select=Name&$filter=Level eq 0&$skip=2&$top=5");
+    let (_, v) = json_of("GET", api, &filtered, None);
+    assert_eq!(names(&v), all[2..7].to_vec(), "{v}");
+    let counted = format!("{elements}?$select=Name&$filter=startswith(Name,'Element number 4')&$count=true&$top=3");
+    let (_, v) = json_of("GET", api, &counted, None);
+    assert_eq!((names(&v).len(), &v["@odata.count"]), (3, &json!(1111)), "{v}");
+    let (status, n) =
+        json_of("GET", api, &format!("{elements}/$count?$filter=startswith(Name,'Element number 4')"), None);
+    assert_eq!((status, n), (200, json!(1111)));
+    // A cell filter keeps the numbers of the cells on the page.
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0 FROM [C]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let cells =
+        format!("Cellsets('{}')/Cells?$select=Ordinal&$filter=Ordinal ge 7000&$top=3", v["ID"].as_str().unwrap());
+    let (_, v) = json_of("GET", api, &cells, None);
+    assert_eq!(v["value"], json!([{ "Ordinal": 7000 }, { "Ordinal": 7001 }, { "Ordinal": 7002 }]), "{v}");
+    // (The cells unfiltered, for what the response itself holds.)
+    let unfiltered = cells.replace("&$filter=Ordinal ge 7000", "");
+    let mut peaks = Vec::new();
+    for path in [&ordered, &ties, &filtered, &counted, &cells, &unfiltered] {
+        let ((status, _), peak) = least_peak(|| send("GET", api, path, None));
+        assert_eq!(status, 200, "{path}");
+        println!("{path}: peak {:.2} MB", peak as f64 / MB);
+        peaks.push(peak);
+    }
+    // (An ordered page holds its candidates, at most twice the page and
+    // 1,024 more: a node and the keys of every element held 1.7 MB.
+    // Filtered, 0.7 MB; the cells' filter, a node of every cell, 0.3 MB.)
+    assert!(peaks[0] < 600_000 && peaks[1] < 600_000, "{peaks:?}");
+    assert!(peaks[2] < 300_000 && peaks[3] < 300_000, "{peaks:?}");
+    assert!(peaks[4] < peaks[5] + 100_000, "{peaks:?}");
+}
+
+/// The text of an answer.
+fn text_of(api: &str, path: &str) -> (u16, String) {
+    let r = http::send("GET", &format!("{api}/{path}"), &[("Accept-Encoding", "identity")], None).unwrap();
+    let status = r.status().as_u16();
+    let mut body = String::new();
+    r.into_body().into_reader().read_to_string(&mut body).unwrap();
+    (status, body)
+}
+
+/// The transaction log's entries in log order are written out as text as
+/// they are read: they were held as maps, then made into a tree written
+/// out as text beside it. The text is what the entries put in order by
+/// their LSN (a tree, as before) give.
+#[test]
+fn transaction_log_entries_in_log_order_are_written_as_they_are_read() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let db = server().1.registry.databases().next().unwrap().clone();
+    let model = db.model();
+    let cube = model.cube("C").unwrap();
+    let spec = saltydb_core::model::ElementSpec::new;
+    for round in 0..2 {
+        let cells = (0..ELEMENTS)
+            .flat_map(|i| ["m1", "m2"].map(|m| (i, m)))
+            .map(|(i, m)| saltydb_core::CellWrite {
+                coords: model.resolve(cube, &[spec(format!("Element number {i}")), spec(m.to_string())]).unwrap(),
+                value: saltydb_core::CellValue::Number((i * 2 + round) as f64),
+            })
+            .collect();
+        db.execute(vec![saltydb_core::Op::WriteCells { cube: "C".into(), cells }]).unwrap();
+    }
+    let entries = ELEMENTS * 4;
+    let filter = "$filter=Cube eq 'C'";
+    for query in [
+        filter.to_string(),
+        format!("{filter}&$select=Tuple,NewValue&$count=true&$skip=7&$top=9000"),
+        format!("{filter}&$count=true&$top=0"),
+    ] {
+        let (status, text) = text_of(api, &format!("TransactionLogEntries?{query}"));
+        assert_eq!(status, 200, "{text}");
+        let (_, ordered) = text_of(api, &format!("TransactionLogEntries?{query}&$orderby=LSN"));
+        assert_eq!(text, ordered, "{query}");
+    }
+    let (_, v) = json_of("GET", api, &format!("TransactionLogEntries?{filter}&$count=true&$top=2&$skip=1"), None);
+    assert_eq!((&v["@odata.count"], v["value"].as_array().unwrap().len()), (&json!(entries), 2), "{v}");
+    assert_eq!(
+        (&v["value"][0]["Tuple"], &v["value"][0]["NewValue"]),
+        (&json!(["Element number 0", "m2"]), &json!(0)),
+        "{v}"
+    );
+    let (status, n) = text_of(api, &format!("TransactionLogEntries/$count?{filter}"));
+    assert_eq!((status, n), (200, entries.to_string()));
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &format!("TransactionLogEntries?{filter}"), None));
+    assert_eq!(status, 200);
+    let (_, ordered) = least_peak(|| send("GET", api, &format!("TransactionLogEntries?{filter}&$orderby=LSN"), None));
+    println!(
+        "{entries} log entries: {:.2} MB sent, peak {:.2} MB (put in order, as maps: {:.2} MB)",
+        bytes as f64 / MB,
+        peak as f64 / MB,
+        ordered as f64 / MB
+    );
+    assert!(peak < 2 * bytes && peak < ordered / 3, "{peak} bytes held to send {bytes} (as maps: {ordered})");
+}

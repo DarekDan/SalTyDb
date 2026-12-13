@@ -1258,10 +1258,22 @@ fn response_with(reply: Reply, coding: Option<Coding>) -> Response<AxumBody> {
     response_from(status, std::borrow::Cow::Owned(body), &headers, coding)
 }
 
-/// `response_with` for a reply that is kept (an asynchronous result,
-/// answered at each request for it): its body is written from where it is.
-fn response_of_kept(reply: &Reply, coding: Option<Coding>) -> Response<AxumBody> {
-    response_from(reply.status, std::borrow::Cow::Borrowed(&reply.body), &reply.headers, coding)
+/// `response_with` for a kept result (an asynchronous one, answered at
+/// each request for it): its bytes are sent from where they are (shared,
+/// not copied), compressed as its reply's body would have been.
+fn response_of_kept(kept: &Kept, coding: Option<Coding>) -> Response<AxumBody> {
+    if kept.streamed {
+        let bytes = kept.bytes.clone();
+        let body = crate::rest::Body::Stream(Arc::new(move |w| w.write_all(&bytes)));
+        return response_from(kept.status, std::borrow::Cow::Owned(body), &kept.headers, coding);
+    }
+    let status = StatusCode::from_u16(kept.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let packed =
+        coding.filter(|_| kept.bytes.len() >= COMPRESS_FROM_BYTES).and_then(|c| Some((c, pack(&kept.bytes, c)?)));
+    match packed {
+        Some((c, packed)) => headed(AxumBody::from(packed), status, kept.content_type, Some(c), &kept.headers),
+        None => headed(AxumBody::from(kept.bytes.clone()), status, kept.content_type, None, &kept.headers),
+    }
 }
 
 fn response_from(
@@ -1347,6 +1359,17 @@ fn response_from(
             }
         }
     };
+    headed(body, status, ctype, compressed, headers)
+}
+
+/// A response of `body` with the headers every reply is sent with.
+fn headed(
+    body: AxumBody,
+    status: StatusCode,
+    ctype: Option<&'static str>,
+    compressed: Option<Coding>,
+    headers: &[(&'static str, String)],
+) -> Response<AxumBody> {
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     let h = resp.headers_mut();
@@ -1572,19 +1595,19 @@ fn pack_with(
     }
 }
 
-/// The raw HTTP message the reference server embeds in an `_async` result.
-fn http_message(reply: &Reply) -> Vec<u8> {
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+/// The head of the raw HTTP message the reference server embeds in an
+/// `_async` result (its body, the kept bytes, follows it).
+fn http_head(kept: &Kept) -> Vec<u8> {
+    let status = StatusCode::from_u16(kept.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut out = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
-    let body = reply.body_bytes();
     // (A reply that names its own type, as JSON without metadata does, is
     // sent with that type alone, as the answer given at once is.)
-    let own = reply.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Type")).map(|(_, v)| v.as_str());
-    match own.or(reply.content_type()) {
+    let own = kept.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Type")).map(|(_, v)| v.as_str());
+    match own.or(kept.content_type) {
         Some(ct) => {
             let ct: String = ct.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-            out.push_str(&format!("Content-Length: {}\r\nContent-Type: {ct}\r\n", body.len()));
-            for (k, v) in reply.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("Content-Type")) {
+            out.push_str(&format!("Content-Length: {}\r\nContent-Type: {ct}\r\n", kept.bytes.len()));
+            for (k, v) in kept.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("Content-Type")) {
                 // (A header is one line: no value starts another.)
                 let v: String = v.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
                 out.push_str(&format!("{k}: {v}\r\n"));
@@ -1593,58 +1616,76 @@ fn http_message(reply: &Reply) -> Vec<u8> {
         None => out.push_str("Content-Type: text/plain\r\nContent-Length: 0\r\n"),
     }
     out.push_str("OData-Version: 4.0\r\n\r\n");
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(&body);
-    bytes
+    out.into_bytes()
+}
+
+/// A body sent as the chunks it is made of (the head of an `_async`
+/// result's message, then its kept bytes where they are), with its length
+/// known (`Content-Length`).
+struct Chunks(std::collections::VecDeque<axum::body::Bytes>);
+
+impl http_body::Body for Chunks {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.pop_front().map(|c| Ok(http_body::Frame::data(c))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.0.iter().map(|c| c.len() as u64).sum())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Asynchronous requests
 // ---------------------------------------------------------------------------
 
-/// The bytes a finished reply holds (a streamed one is written out here,
-/// once, and kept as those bytes).
-fn held(reply: &mut Reply) -> usize {
-    use crate::rest::Body;
-    match &reply.body {
-        Body::Json(v) => {
-            let mut n = Counter(0);
-            let _ = serde_json::to_writer(&mut n, v);
-            n.0
-        }
-        Body::Text(t) | Body::Xml(t) => t.len(),
-        Body::Bytes(b) => b.len(),
-        Body::Empty => 0,
-        Body::Stream(produce) => {
-            let mut bytes = Vec::new();
-            match produce(&mut bytes) {
-                Ok(()) => {
-                    let n = bytes.len();
-                    let bytes = Arc::new(bytes);
-                    reply.body = Body::Stream(Arc::new(move |w| w.write_all(&bytes)));
-                    n
-                }
-                Err(e) => {
-                    *reply = Reply::error(500, "278", format!("the response could not be produced: {e}"));
-                    0
-                }
-            }
-        }
-    }
+/// A finished asynchronous result as it is kept: its body written out
+/// once (a JSON tree was kept, counted by its text though it holds several
+/// times that, and written out again at each fetch, then copied into the
+/// message: peak memory audit 17), shared with the responses that send it.
+struct Kept {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    /// The `Content-Type` its reply's body is sent with.
+    content_type: Option<&'static str>,
+    /// Its reply's body was JSON held whole (`odata.metadata=none` takes
+    /// its entity tags out when it is fetched).
+    json: bool,
+    /// Its reply's body was streamed (it is sent so again, compressed
+    /// whatever its length).
+    streamed: bool,
+    bytes: axum::body::Bytes,
 }
 
-/// Counts what is written to it.
-struct Counter(usize);
-
-impl std::io::Write for Counter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+/// A finished reply as it is kept (a streamed one is written out here,
+/// once; one that cannot be is kept as the error that says so).
+fn keep(reply: Reply) -> Kept {
+    use crate::rest::Body;
+    let content_type = reply.content_type();
+    let Reply { status, body, headers, .. } = reply;
+    let (json, streamed) = (matches!(body, Body::Json(_)), matches!(body, Body::Stream(_)));
+    let mut bytes = match body {
+        Body::Stream(produce) => {
+            let mut bytes = Vec::new();
+            if let Err(e) = produce(&mut bytes) {
+                return keep(Reply::error(500, "278", format!("the response could not be produced: {e}")));
+            }
+            bytes
+        }
+        body => body.into_bytes(),
+    };
+    // (Kept for as long as the result is: not with the room it grew into.)
+    bytes.shrink_to_fit();
+    Kept { status, headers, content_type, json, streamed, bytes: bytes.into() }
 }
 
 /// Lets the oldest finished results (by when they were finished) go until
@@ -1729,7 +1770,7 @@ impl Drop for Turn<'_> {
 
 enum JobState {
     Running,
-    Done(Arc<Reply>),
+    Done(Arc<Kept>),
     Deleted,
 }
 
@@ -1842,17 +1883,17 @@ impl AsyncJobs {
         let job_id = id.clone();
         let memory = self.memory;
         tokio::task::spawn_blocking(move || {
-            let mut reply = work.run();
             // (A streamed body is kept as what it wrote: what it would
             // write is otherwise unknown, and it may hold the whole
             // cellset it writes from.)
-            let bytes = held(&mut reply);
+            let kept = keep(work.run());
+            let bytes = kept.bytes.len();
             let mut jobs = jobs.lock();
             if let Some(job) = jobs.get_mut(&job_id) {
                 job.working = false;
                 job.finished = Instant::now();
                 if matches!(job.state, JobState::Running) {
-                    job.state = JobState::Done(Arc::new(reply));
+                    job.state = JobState::Done(Arc::new(kept));
                     job.bytes = bytes;
                 }
             }
@@ -1923,27 +1964,30 @@ impl AsyncJobs {
         drop(jobs);
         match json {
             // The finished request's own response.
-            Some(plain) => match (&reply.body, plain) {
-                (crate::rest::Body::Json(v), true) => {
-                    let mut v = v.clone();
+            Some(plain) => match plain && reply.json {
+                true => {
+                    let mut v = serde_json::from_slice(&reply.bytes).unwrap_or(serde_json::Value::Null);
                     rest::strip_etags(&mut v);
                     let mut plain = Reply::json(reply.status, v);
                     plain.headers =
                         reply.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("ETag")).cloned().collect();
                     fetched(response_with(plain, coding))
                 }
-                _ => fetched(response_of_kept(&reply, coding)),
+                false => fetched(response_of_kept(&reply, coding)),
             },
             None => {
-                let message = http_message(&reply);
-                let (body, packed) = match coding.filter(|_| message.len() >= COMPRESS_FROM_BYTES) {
-                    Some(c) => match pack(&message, c) {
-                        Some(p) => (p, Some(c)),
-                        None => (message, None),
-                    },
-                    None => (message, None),
+                // (Written from the head and the kept bytes where they
+                // are: the message was the body copied twice.)
+                let head = http_head(&reply);
+                let packed = coding.filter(|_| head.len() + reply.bytes.len() >= COMPRESS_FROM_BYTES).and_then(|c| {
+                    let (_, packed) = pack_with(c, |w| w.write_all(&head).and_then(|()| w.write_all(&reply.bytes)))?;
+                    Some((c, packed))
+                });
+                let (body, packed) = match packed {
+                    Some((c, p)) => (AxumBody::from(p), Some(c)),
+                    None => (AxumBody::new(Chunks([head.into(), reply.bytes.clone()].into())), None),
                 };
-                let mut resp = Response::new(AxumBody::from(body));
+                let mut resp = Response::new(body);
                 let h = resp.headers_mut();
                 if let Some(c) = packed {
                     h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(c.name()));
@@ -2019,10 +2063,12 @@ mod compression_tests {
         assert_eq!((sent.as_ptr(), sent.len()), (at, 1 << 20));
         let sent = first_chunk(response_with(Reply::new(200, crate::rest::Body::Text(small)), Some(Coding::Gzip)));
         assert_eq!((sent.as_ptr(), &sent[..]), (small_at, "y".repeat(100).as_bytes()));
-        // A kept reply (an asynchronous result) is copied and stays whole.
-        let kept = Reply::new(200, crate::rest::Body::Text("z".repeat(10)));
+        // A kept result (an asynchronous one) is sent where it is, and
+        // stays whole.
+        let kept = keep(Reply::new(200, crate::rest::Body::Text("z".repeat(1 << 20))));
         let sent = first_chunk(response_of_kept(&kept, None));
-        assert_eq!((&sent[..], kept.body_bytes()), (&b"zzzzzzzzzz"[..], b"zzzzzzzzzz".to_vec()));
+        assert_eq!((sent.as_ptr(), sent.len()), (kept.bytes.as_ptr(), 1 << 20));
+        assert_eq!(kept.bytes, "z".repeat(1 << 20).as_bytes());
     }
 
     fn unpacked(bytes: &[u8], coding: &str) -> Vec<u8> {
@@ -2308,7 +2354,7 @@ mod tests {
         };
         // (By when they were finished, not started: the second finished first.)
         for (i, (bytes, at)) in [(400usize, 2u64), (300, 0), (200, 1)].into_iter().enumerate() {
-            let done = JobState::Done(Arc::new(Reply::json(200, serde_json::json!({}))));
+            let done = JobState::Done(Arc::new(keep(Reply::json(200, serde_json::json!({})))));
             jobs.insert(format!("j{i}"), job(done, start + Duration::from_millis(at), bytes));
         }
         jobs.insert("running".into(), Job { working: true, ..job(JobState::Running, start, 0) });
@@ -2317,9 +2363,9 @@ mod tests {
         assert!(matches!(jobs["j0"].state, JobState::Done(_)) && matches!(jobs["j2"].state, JobState::Done(_)));
         assert!(matches!(jobs["running"].state, JobState::Running));
         // A streamed reply is kept as what it wrote.
-        let mut reply = Reply::new(200, crate::rest::Body::Stream(Arc::new(|w| w.write_all(b"[1,2,3]"))));
-        assert_eq!(held(&mut reply), 7);
-        assert_eq!(held(&mut Reply::json(200, serde_json::json!({ "a": 1 }))), 7);
+        let reply = Reply::new(200, crate::rest::Body::Stream(Arc::new(|w| w.write_all(b"[1,2,3]"))));
+        assert_eq!(keep(reply).bytes.len(), 7);
+        assert_eq!(keep(Reply::json(200, serde_json::json!({ "a": 1 }))).bytes.len(), 7);
     }
 
     #[tokio::test]
