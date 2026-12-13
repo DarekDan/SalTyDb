@@ -9,6 +9,10 @@
 //!   `static|A|B`)
 //! * `dimension:Dim`: the elements of the dimension's default hierarchy
 //! * `subset:Dim:Subset`: the members of a public subset
+//!
+//! A list naming a dimension or a subset is the elements the user who asks
+//! may read: worked out with the request's element security (a dynamic
+//! subset's query too), as any other list of elements is.
 
 use std::sync::Arc;
 
@@ -17,6 +21,7 @@ use rustc_hash::FxHashMap;
 
 use crate::cube::Cube;
 use crate::dimension::{AttrValue, Dimension, ElementId};
+use crate::mdx::MemberFilter;
 use crate::model::Model;
 use crate::value::CellValue;
 
@@ -32,9 +37,10 @@ pub fn has_sources(model: &Model, cube: &Cube) -> bool {
         || cube.dimensions().iter().any(|d| model.dimension(d).is_ok_and(|d| d.attribute(ATTRIBUTE).is_some()))
 }
 
-/// The picklist values of a cell, if it has a picklist.
-pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId]) -> Option<Vec<String>> {
-    Sources::new(model, cube)?.at(coords)
+/// The picklist values of a cell, if it has a picklist, as the user
+/// `filter` answers for may see them.
+pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId], filter: &dyn MemberFilter) -> Option<Vec<String>> {
+    Sources::new(model, cube, filter)?.at(coords)
 }
 
 /// Where the picklists of a cube's cells come from, found once for the
@@ -45,6 +51,8 @@ pub fn picklist(model: &Model, cube: &Cube, coords: &[ElementId]) -> Option<Vec<
 /// Micro-optimizations audit 3.)
 pub struct Sources<'a> {
     model: &'a Model,
+    /// The asking user's element security.
+    filter: &'a dyn MemberFilter,
     /// The control cube, with the element of its last dimension the
     /// definitions are held at.
     control: Option<(&'a Cube, ElementId)>,
@@ -58,7 +66,7 @@ pub struct Sources<'a> {
 
 impl<'a> Sources<'a> {
     /// `None`: no cell of the cube has a picklist.
-    pub fn new(model: &'a Model, cube: &Cube) -> Option<Self> {
+    pub fn new(model: &'a Model, cube: &Cube, filter: &'a dyn MemberFilter) -> Option<Self> {
         let dims = model.cube_dimensions(cube).ok()?;
         let control = model.cube(&control_cube(cube.name())).ok().and_then(|pc| {
             let pdims = model.cube_dimensions(pc).ok()?;
@@ -74,7 +82,7 @@ impl<'a> Sources<'a> {
         if control.is_none() && with_attribute.is_empty() {
             return None;
         }
-        Some(Sources { model, control, dims, with_attribute, lists: Mutex::new(FxHashMap::default()) })
+        Some(Sources { model, filter, control, dims, with_attribute, lists: Mutex::new(FxHashMap::default()) })
     }
 
     /// The picklist values of the cell at `coords`, if it has a picklist.
@@ -104,13 +112,13 @@ impl<'a> Sources<'a> {
         let def = def.trim();
         // (A list written out is as soon split as looked up.)
         if def.get(..6).is_none_or(|start| start.eq_ignore_ascii_case("static")) {
-            return parse(self.model, def);
+            return parse(self.model, def, self.filter);
         }
         if let Some(known) = self.lists.lock().get(def) {
             return known.as_deref().cloned();
         }
         // (Outside the lock: a dynamic subset's members are a query.)
-        let made = parse(self.model, def).map(Arc::new);
+        let made = parse(self.model, def, self.filter).map(Arc::new);
         self.lists.lock().insert(def.into(), made.clone());
         made.as_deref().cloned()
     }
@@ -118,7 +126,7 @@ impl<'a> Sources<'a> {
 
 /// Whether a cell has a picklist without the value (nothing, an empty cell,
 /// is in every list).
-pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellValue) -> bool {
+pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellValue, filter: &dyn MemberFilter) -> bool {
     let (text, number) = match value {
         CellValue::Number(n) => (String::new(), Some(*n)),
         CellValue::String(t) => (t.trim().to_lowercase(), None),
@@ -126,7 +134,7 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     if number == Some(0.0) || number.is_none() && text.is_empty() {
         return false;
     }
-    picklist(model, cube, coords).is_some_and(|list| {
+    picklist(model, cube, coords, filter).is_some_and(|list| {
         !list.iter().any(|v| match number {
             Some(n) => v.trim().parse() == Ok(n),
             None => v.trim().to_lowercase() == text,
@@ -134,7 +142,7 @@ pub fn refuses(model: &Model, cube: &Cube, coords: &[ElementId], value: &CellVal
     })
 }
 
-fn parse(model: &Model, def: &str) -> Option<Vec<String>> {
+fn parse(model: &Model, def: &str, filter: &dyn MemberFilter) -> Option<Vec<String>> {
     let def = def.trim();
     if def.is_empty() {
         return None;
@@ -148,7 +156,13 @@ fn parse(model: &Model, def: &str) -> Option<Vec<String>> {
     if lower.starts_with("dimension:") {
         let d = model.dimension(&def[10..]).ok()?;
         let h = d.default_hierarchy()?;
-        return Some(h.members().map(|e| d.element_name(e).to_string()).collect());
+        let hidden = filter.restricts_elements();
+        return Some(
+            h.members()
+                .filter(|&e| !hidden || filter.visible(d.name(), h.name(), e))
+                .map(|e| d.element_name(e).to_string())
+                .collect(),
+        );
     }
     if lower.starts_with("subset:") {
         let (dim, sub) = def[7..].split_once(':')?;
@@ -156,11 +170,15 @@ fn parse(model: &Model, def: &str) -> Option<Vec<String>> {
         let h = d.default_hierarchy()?;
         let s = h.subset(sub)?;
         return Some(match &s.expression {
-            None => s.elements.clone(),
+            None if !filter.restricts_elements() => s.elements.clone(),
+            None => s
+                .elements
+                .iter()
+                .filter(|name| d.lookup_in(h, name).is_ok_and(|e| filter.visible(d.name(), h.name(), e)))
+                .cloned()
+                .collect(),
             Some(expr) => {
-                let axis =
-                    crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), &crate::mdx::AllowAll)
-                        .ok()?;
+                let axis = crate::mdx::execute_set(model, expr, crate::mdx::MdxOptions::default(), filter).ok()?;
                 axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect()
             }
         });

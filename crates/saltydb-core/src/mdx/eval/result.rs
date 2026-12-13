@@ -324,14 +324,15 @@ pub struct CellFlags<'a> {
 }
 
 impl<'a> CellFlags<'a> {
-    pub fn new(model: &'a Model, cube: &'a Cube) -> Result<Self> {
+    /// The picklists as the user `filter` answers for may see them.
+    pub fn new(model: &'a Model, cube: &'a Cube, filter: &'a dyn super::MemberFilter) -> Result<Self> {
         Ok(CellFlags {
             model,
             cube,
             dims: model.cube_dimensions(cube)?,
             compiled: model.compiled_rules(cube),
             picklists: crate::picklist::has_sources(model, cube),
-            sources: crate::picklist::Sources::new(model, cube),
+            sources: crate::picklist::Sources::new(model, cube, filter),
         })
     }
 

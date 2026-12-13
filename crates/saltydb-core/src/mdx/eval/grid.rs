@@ -241,7 +241,7 @@ impl<'a> Evaluator<'a> {
         // is asked whether a rule gives it.)
         let compiled = self.model.compiled_rules(cube);
         let with_flags = self.opts.cell_flags;
-        let picklists = with_flags.then(|| crate::picklist::Sources::new(self.model, cube)).flatten();
+        let picklists = with_flags.then(|| crate::picklist::Sources::new(self.model, cube, self.filter)).flatten();
         // The dimensions, for the types of the cells' elements (a table of
         // every element's type was made per query: 2.2 ms for a grid of 20
         // cells in a cube over a dimension of a million elements).
@@ -693,7 +693,8 @@ impl<'a> Evaluator<'a> {
             s
         };
         let compiled = self.model.compiled_rules(cube);
-        let picklists = self.opts.cell_flags.then(|| crate::picklist::Sources::new(self.model, cube)).flatten();
+        let picklists =
+            self.opts.cell_flags.then(|| crate::picklist::Sources::new(self.model, cube, self.filter)).flatten();
         let n = n.max(1);
         let mut flat: Vec<ElementId> = Vec::with_capacity(read_total * n);
         let mut read: Vec<CellValue> = Vec::with_capacity(read_total);
@@ -968,7 +969,7 @@ impl<'a> Evaluator<'a> {
         let is_null = is_null && !(rule_derived && undefvals);
         let picklist = match (&element_coords, self.cube) {
             (Some(ids), Some(cube)) if self.opts.cell_flags && crate::picklist::has_sources(self.model, cube) => {
-                crate::picklist::picklist(self.model, cube, ids)
+                crate::picklist::picklist(self.model, cube, ids, self.filter)
             }
             _ => None,
         };

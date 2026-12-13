@@ -394,7 +394,11 @@ fn update_cellset_as(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, bo
             .map_err(spread_error)?;
             if let [w] = e.writes.as_slice() {
                 let own = cell.coords.as_ref().is_some_and(|c| **c == *w.coords);
-                if picklists && own && saltydb_core::picklist::refuses(&target_model, &target_cube, &w.coords, &w.value)
+                let principal = crate::rest::principal();
+                let filter = saltydb_core::security::ElementFilter::new(&target_model, &principal);
+                if picklists
+                    && own
+                    && saltydb_core::picklist::refuses(&target_model, &target_cube, &w.coords, &w.value, &filter)
                 {
                     return Err(bad_request("ValueNotInPickList"));
                 }
