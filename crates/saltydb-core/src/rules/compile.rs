@@ -1023,7 +1023,11 @@ impl Compiler<'_> {
             RExpr::DimElem(d) => CExpr::DimElem(self.dim_pos(d, line)?),
             RExpr::Neg(x) => CExpr::Neg(Box::new(self.expr(x, line)?)),
             RExpr::Not(x) => CExpr::Not(Box::new(self.expr(x, line)?)),
-            RExpr::Bin(op, a, b) => CExpr::Bin(*op, Box::new(self.expr(a, line)?), Box::new(self.expr(b, line)?)),
+            RExpr::Bin(op, a, b) => {
+                let (a, b) = (self.expr(a, line)?, self.expr(b, line)?);
+                check_operands(*op, &a, &b).map_err(|message| RuleError { line, message })?;
+                CExpr::Bin(*op, Box::new(a), Box::new(b))
+            }
             RExpr::Stet => CExpr::Stet,
             RExpr::Continue => CExpr::Continue,
             RExpr::Call(name, args) if per_hierarchy(name).is_some() => {
@@ -1228,6 +1232,44 @@ fn check_arguments(name: &str, args: &[CExpr]) -> std::result::Result<(), String
                 let wanted = if *t == Returns::Num { "a number" } else { "text" };
                 return Err(format!("argument {} of {name} must be {wanted}", i + 1));
             }
+        }
+    }
+    Ok(())
+}
+
+/// An operator given text where it takes a number (`'a' + 1`, `!m = 'x'`),
+/// or a number where it takes text (`'a' | 1`, `1 @= 'x'`), does not
+/// compile, as on the reference server (it was worked out with the text as
+/// 0, or the number as its text).
+fn check_operands(op: Op, a: &CExpr, b: &CExpr) -> std::result::Result<(), String> {
+    use crate::scalar::Returns::{Num, Str};
+    let (symbol, takes) = match op {
+        Op::Concat => ("|", Str),
+        Op::SEq => ("@=", Str),
+        Op::SNe => ("@<>", Str),
+        Op::SLt => ("@<", Str),
+        Op::SGt => ("@>", Str),
+        Op::SLe => ("@<=", Str),
+        Op::SGe => ("@>=", Str),
+        Op::Or => ("%", Num),
+        Op::And => ("&", Num),
+        Op::Eq => ("=", Num),
+        Op::Ne => ("<>", Num),
+        Op::Lt => ("<", Num),
+        Op::Gt => (">", Num),
+        Op::Le => ("<=", Num),
+        Op::Ge => (">=", Num),
+        Op::Add => ("+", Num),
+        Op::Sub => ("-", Num),
+        Op::Mul => ("*", Num),
+        Op::Div => ("/", Num),
+        Op::SafeDiv => ("\\", Num),
+        Op::Pow => ("^", Num),
+    };
+    for (side, e) in [("left", a), ("right", b)] {
+        if certainly(e).is_some_and(|is| is != takes) {
+            let wanted = if takes == Num { "a number" } else { "text" };
+            return Err(format!("the {side} side of {symbol} must be {wanted}"));
         }
     }
     Ok(())
