@@ -303,8 +303,15 @@ pub(super) fn nonzero_keys_uncached(
     let Some(compiled) = compiled else { return Ok(Some(stored)) };
     let mut parts = vec![stored];
     let overlapping = compiled.overlapping(region);
+    let dependency = DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency));
     for (n, s) in overlapping.iter().map(|i| (*i as usize, &compiled.statements[*i as usize])) {
-        if !matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) {
+        // When finding the cells changes reach, the statements for text
+        // too: a number read from a text cell of a rule changes with what
+        // that rule reads. (They were passed over, and a total over a
+        // number worked out from a band of text stayed as it was when the
+        // score under the band was written.)
+        let text = dependency && s.qualifier == Qualifier::Str;
+        if !matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) && !text {
             continue;
         }
         // Most statements of long rules lie outside the region: found out
@@ -327,13 +334,26 @@ pub(super) fn nonzero_keys_uncached(
             empty |= allowed.is_empty();
             sub[*p] = Some(Arc::new(allowed));
         }
+        // (A statement for text gives the cells of text alone.)
+        if let (true, Some(last), Some(asked)) = (text, dims.last(), sub.last_mut()) {
+            let is_text = |e: &ElementId| last.element_type(*e) == ElementType::String;
+            let texts: FxHashSet<ElementId> = match asked {
+                Some(r) => r.iter().copied().filter(is_text).collect(),
+                None => {
+                    (0..last.id_capacity() as ElementId).filter(|e| last.element(*e).is_some() && is_text(e)).collect()
+                }
+            };
+            empty |= texts.is_empty();
+            *asked = Some(Arc::new(texts));
+        }
         // Less what a statement before it takes whole: `['Budget'] = N:
         // STET;` before a bill leaves the bill no cell of the budget. (The
         // bills of 40,000 meters over two versions listed 1.9M cells of
         // the budget, 7.3 s, for a statement that is never asked for one.)
         for e in overlapping.iter().map(|i| *i as usize).filter(|i| *i < n).map(|i| &compiled.statements[i]) {
             let [(p, ids)] = e.area.as_slice() else { continue };
-            if !e.takes_all {
+            // (Statements for numbers take no text cell.)
+            if !e.takes_all || text {
                 continue;
             }
             if let Some(r) = &sub[*p] {
@@ -349,7 +369,6 @@ pub(super) fn nonzero_keys_uncached(
             continue;
         }
         let st_started = std::time::Instant::now();
-        let dependency = DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency));
         let support = if dependency { &s.reads } else { &s.support };
         // The statement's cells in this part of its area, as listed before
         // for a region that differed elsewhere (other measures beside it:

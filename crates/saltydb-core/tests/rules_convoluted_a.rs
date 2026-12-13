@@ -565,7 +565,6 @@ fn ten_deep_text_band_read_back_by_numeric_rules_and_totals() {
 /// `DB` from another. Expected: 20 leaves of 1; the written one becomes 4,
 /// so the total goes from 20 to 23.
 #[test]
-#[ignore = "finding: a total over a numeric rule reading a text rule cell keeps its old value after the text rule's input is written"]
 fn a_total_over_a_numeric_rule_reading_a_text_rule_follows_its_inputs() {
     let build = |measures: &[(&str, ElementType)]| {
         let m = new();

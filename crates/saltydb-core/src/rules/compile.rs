@@ -1080,8 +1080,10 @@ impl Compiler<'_> {
                     let at = if kind == ConsKind::CountUnique { 2 } else { 1 };
                     match args.get(at) {
                         Some(CExpr::Str(c)) => {
-                            if let (Ok(target), Some(d)) = (self.model.cube(c), self.deps.as_mut()) {
-                                d.push(target.name().to_string());
+                            // (A cube not there yet too: made, it changes what
+                            // the rules compile to.)
+                            if let Some(d) = self.deps.as_mut() {
+                                d.push(self.model.cube(c).map_or_else(|_| c.clone(), |t| t.name().to_string()));
                             }
                         }
                         Some(_) => self.deps = None,
@@ -1096,13 +1098,24 @@ impl Compiler<'_> {
                     match cube {
                         CExpr::Str(c) => {
                             // Like the reference server, a reference to a cube that does not exist
-                            // compiles and reads as empty.
+                            // compiles and reads as empty. It is a cube the rules read all the
+                            // same: made, the rules are compiled again and read it. (It was
+                            // left out of what they read, and rules compiled while it was
+                            // missing read 0 from it after it was made.)
                             let Ok(target) = self.model.cube(c) else {
+                                if let Some(d) = self.deps.as_mut() {
+                                    d.push(c.clone());
+                                }
                                 return Ok(CExpr::Num(0.0));
                             };
                             // As on the reference server: too few elements compile and read
                             // as empty, those past the cube's last dimension are passed over.
+                            // (Read all the same: its dimensions changed, the rules compile
+                            // again.)
                             if rest.len() < target.dimensions().len() {
+                                if let Some(d) = self.deps.as_mut() {
+                                    d.push(target.name().to_string());
+                                }
                                 return Ok(CExpr::Num(0.0));
                             }
                             rest = &rest[..target.dimensions().len()];
@@ -1620,10 +1633,17 @@ pub(super) fn text_support(e: &CExpr, model: &Model) -> Support {
 pub(super) fn references(e: &CExpr) -> Support {
     match e {
         CExpr::Cell(subst, _) => Support::Gen(vec![Gen::Same(subst.clone())]),
-        CExpr::Db(..) => match support(e) {
-            g @ Support::Gen(_) => g,
-            _ => Support::All,
-        },
+        // The cells of the other cube, and those its name and arguments
+        // read: a flag of the own cube choosing which element to look up.
+        // (Cells read inside an argument were left out, and a total kept
+        // over the statement stayed as it was when the flag changed.)
+        CExpr::Db(cube, args) => {
+            let looked_up = match support(e) {
+                g @ Support::Gen(_) => g,
+                _ => Support::All,
+            };
+            args.iter().fold(union(looked_up, references(cube)), |acc, a| union(acc, references(a)))
+        }
         CExpr::ConsolidateChildren(_) | CExpr::Consolidated(..) => Support::All,
         CExpr::Neg(x) | CExpr::Not(x) => references(x),
         CExpr::Bin(_, a, b) => union(references(a), references(b)),

@@ -4,6 +4,14 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
+## Unreleased
+
+### Fixed
+
+- Rules: a total kept over a numeric rule that reads a text rule's cell (a points rule over a band of text worked out from a score) follows writes to what the text rule reads, read alone, in a slice or through `DB` from another cube (it kept the value from before the write: the cells the text rule reads were not followed).
+- Rules: a total kept over a rule that reads a cell of its own cube only inside a `DB` argument (a flag choosing which element to look up, a `STET` there) follows writes to that cell (it stayed as it was: cells read inside `DB` arguments were not among the cells the statement reads).
+- Rules: rules compiled while a cube they read with `DB` or a `Consolidated...` function was not there (deleted, not yet made, or with more dimensions than the reference names) read it once it is made (they read 0 from it, or an error cell, until the rules were set again; in a cluster a node that compiled them while the cube was deleted and made again through another kept them so).
+
 ## 0.9.0-beta.23
 
 ### Added

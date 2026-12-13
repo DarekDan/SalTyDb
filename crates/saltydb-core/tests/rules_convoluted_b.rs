@@ -950,7 +950,6 @@ fn continue_falls_through_four_overlapping_statements() {
 /// is its stored value and takes writes; the others are ruled and refuse
 /// them; flipping the flag moves cells between the two.
 #[test]
-#[ignore = "finding: a total read before a write to a cell read only inside a DB argument (here a STET flag) stays stale; the leaves are right"]
 fn stet_inside_a_db_argument_ends_the_statement() {
     let m = open();
     m.dim("Item", &["i1", "i2", "i3"], &[("All", &["i1", "i2", "i3"])]);
@@ -2287,7 +2286,7 @@ fn a_kernel_sized_total_with_per_element_choices_stet_and_continue() {
     for ((z, mo), v) in &price {
         m.put("ZPrice", &[z, mo, "Price"], *v);
     }
-    let units = |i: usize, j: usize| if (i + j) % 4 == 0 { 0.0 } else { ((i * 7 + j * 13) % 50) as f64 };
+    let units = |i: usize, j: usize| if (i + j).is_multiple_of(4) { 0.0 } else { ((i * 7 + j * 13) % 50) as f64 };
     let mut cells = Vec::new();
     for i in 0..300 {
         for j in 0..3 {
@@ -2588,7 +2587,6 @@ fn claims_capped_and_floored_by_looked_up_limits() {
 /// choosing which element of a lookup cube to read, no `STET`): a total
 /// read before the flag changes follows the change, as the leaves do.
 #[test]
-#[ignore = "finding: a total read before a write to a cell read only inside a DB argument stays stale; the leaves are right"]
 fn a_flag_inside_a_db_argument_redirects_the_lookup() {
     let m = open();
     m.dim("Item", &["i1", "i2", "i3"], &[("All", &["i1", "i2", "i3"])]);

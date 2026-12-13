@@ -258,6 +258,9 @@ fn source_texts(
         }
     }
     let Some(compiled) = compiled else { return Ok(Some(out)) };
+    // When finding the cells changes reach, what the rules read: where
+    // they give text now says nothing of where it changed.
+    let dependency = DELTA.with(|d| d.borrow().as_ref().is_some_and(|d| d.dependency));
     for s in rules {
         let mut sub = region.clone();
         for (p, ids) in &s.area {
@@ -271,12 +274,15 @@ fn source_texts(
             continue;
         }
         let keys = match depth < TEXT_DEPTH {
-            true => support_keys(model, cube, compiled, dims, &s.support, &sub, depth + 1)?,
+            true => {
+                let support = if dependency { &s.reads } else { &s.support };
+                support_keys(model, cube, compiled, dims, support, &sub, depth + 1)?
+            }
             false => None,
         };
         match keys {
             Some(keys) => out.push(keys),
-            None if certain => return Ok(None),
+            None if certain || dependency => return Ok(None),
             None => {}
         }
     }

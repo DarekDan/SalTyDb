@@ -188,6 +188,48 @@ fn a_cube_a_rule_reads_goes_and_comes_back() {
     assert_eq!(row(&db, "w"), [0.0, 9.0, 0.0, 9.0]);
 }
 
+/// Rules read while the cube they look up is gone (compiled to read 0
+/// from it) follow it once it is made again and written: leaves and the
+/// total. A lookup with too few elements of a cube that is there is read
+/// too. (The missing cube was left out of the cubes the rules read, and
+/// rules compiled without it kept reading 0 after it was made.)
+#[test]
+fn rules_compiled_while_the_cube_they_read_is_gone_follow_it_when_made() {
+    let db = filled();
+    cube(&db, "K0", &["A", "M"]);
+    put(&db, "K0", &["a", "v"], 50.0);
+    rules(&db, "C", "['w'] = N: DB('K0', !A, 'v') * 2;");
+    assert_eq!(row(&db, "w"), [100.0, 0.0, 0.0, 100.0]);
+    db.execute(vec![Op::DeleteCube { name: "K0".into() }]).unwrap();
+    assert_eq!(row(&db, "w"), [0.0; 4]);
+    cube(&db, "K0", &["A", "M"]);
+    put(&db, "K0", &["a", "v"], 5.0);
+    assert_eq!(row(&db, "w"), [10.0, 0.0, 0.0, 10.0]);
+    // Compiled before the cube was ever there (c counts -1 in Tot).
+    rules(&db, "C", "['w'] = N: DB('K9', !A, 'v') + 1;");
+    assert_eq!(row(&db, "w"), [1.0, 1.0, 1.0, 1.0]);
+    cube(&db, "K9", &["A", "M"]);
+    put(&db, "K9", &["b", "v"], 7.0);
+    assert_eq!(row(&db, "w"), [1.0, 8.0, 1.0, 8.0]);
+    // A consolidated function over a cube not there yet (an error cell
+    // until it is).
+    rules(&db, "C", "['w'] = N: CONSOLIDATEDMAX(0, 'K8', 'Tot', 'v') + 1;");
+    assert!(row(&db, "w").iter().all(|v| v.is_nan()), "{:?}", row(&db, "w"));
+    cube(&db, "K8", &["A", "M"]);
+    put(&db, "K8", &["a", "v"], 4.0);
+    assert_eq!(row(&db, "w"), [5.0; 4]);
+    // Too few elements for the cube (read as 0), until it is made again
+    // with two dimensions.
+    dim(&db, "X", "x", "");
+    cube(&db, "K7", &["A", "M", "X"]);
+    rules(&db, "C", "['w'] = N: DB('K7', !A, 'v') + 1;");
+    assert_eq!(row(&db, "w"), [1.0; 4]);
+    db.execute(vec![Op::DeleteCube { name: "K7".into() }]).unwrap();
+    cube(&db, "K7", &["A", "M"]);
+    put(&db, "K7", &["b", "v"], 2.0);
+    assert_eq!(row(&db, "w"), [1.0, 3.0, 1.0, 3.0]);
+}
+
 /// Rules replaced by others take effect at once, also in totals read before.
 #[test]
 fn replaced_rules_take_effect_at_once() {

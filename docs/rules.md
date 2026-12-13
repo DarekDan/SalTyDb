@@ -121,7 +121,8 @@ TM1 compatibility details (checked against the reference server):
     `ElementWeight`, `ElementAttrN`, `ElementAttrS` and `LevelCount` take the hierarchy as their
     second argument.
   * In a `Consolidated...` function `!Dim` is the cell's own element, of whichever hierarchy.
-* **`DB()` of a cube that does not exist** compiles and reads as empty. A number read by one where
+* **`DB()` of a cube that does not exist** compiles and reads as empty until the cube is made
+  (the rules are compiled again then, and read it). A number read by one where
   a text is asked for (joined to a text, or all an `S:` statement says) is an empty text, as on the reference server: `STR(DB(...), 10, 2)` gives its digits.
 * **`ISUND(UNDEF)`** is 1; `UNDEF` itself is 0 (see [error cells](tm1-compatibility.md#deliberate-deviations)).
 * **`ConsolidateChildren('dim', ...)`** sums the immediate children along the first listed
@@ -335,13 +336,14 @@ before is brought up to date where possible instead of being computed again:
   until 4,096 of them, or a quarter of the set, have accumulated; the set is then computed in
   full again. So are sets when more than 65,536 cells of a cube changed.
 * **A consolidation read on its own.** Its last value is kept. For a cube without rules, and for
-  cells no rule applies to, the differences of the changed cells are added. For rules that read
-  their own cube only through `[...]` references, the leaves the changed cells can feed (the
-  same cell with every leaf of the positions the rules substitute, up to 64 per changed cell)
-  are evaluated as they are and as they were, and the differences added. This needs leaves a
-  kernel can evaluate (see above); a rule reading another cube, or a change in a cube the rules
-  read, computes the consolidation again. After 1,024 updates a value is computed from its
-  leaves again (differences add rounding errors).
+  cells no rule applies to, the differences of the changed cells are added. For rules, the
+  leaves the changed cells can feed are followed through every cell the statements read (`[...]`
+  references, cells of other cubes read through `DB`, cells read inside a `DB` argument, and
+  the cells the `S:` statements of text cells a number reads read in turn), evaluated as they
+  are and as they were, and the differences added. This needs leaves a kernel can evaluate (see
+  above) and changes that can be followed (a statement whose reads cannot be told, such as a
+  computed cube name, computes the consolidation again). After 1,024 updates a value is computed
+  from its leaves again (differences add rounding errors).
 * **Consolidations read together** (a view) are kept as a slice and brought up to date the same
   way.
 

@@ -1679,7 +1679,7 @@ fn attribute_values_written_while_a_cube_of_another_shard_is_written() {
             let last = 20 + e;
             assert_eq!(
                 n.attr("Region", &format!("R{e}"), "Zone"),
-                Some(format!("{:?}", AttrValue::Text(format!("z{last}").into())))
+                Some(format!("{:?}", AttrValue::Text(format!("z{last}"))))
             );
         }
     }
@@ -2032,8 +2032,7 @@ fn insert_and_write_whole(fleet: &Fleet, told: &[(usize, Told, Value)]) {
                     .enumerate()
                     .filter(|(_, k)| holds(&n, k))
                     .all(|(i, k)| n.own_at(k, &[&e, "Sales"]) == Some(CellValue::Number((id + i) as f64)));
-                let attrs = n.attr("Region", &e, "Code")
-                    == Some(format!("{:?}", AttrValue::Text(format!("c{id}").into())))
+                let attrs = n.attr("Region", &e, "Code") == Some(format!("{:?}", AttrValue::Text(format!("c{id}"))))
                     && n.attr("Region", &e, "Num").is_some();
                 match t {
                     Told::Made => there && cells && attrs,
@@ -2360,7 +2359,7 @@ fn batches_on_every_node_adding_an_element_and_writing_two_shards() {
             );
             assert_eq!(
                 n.attr("Region", &e, "Code"),
-                Some(format!("{:?}", AttrValue::Text(format!("c{id}").into()))),
+                Some(format!("{:?}", AttrValue::Text(format!("c{id}")))),
                 "{e} on {}",
                 IDS[n.me]
             );
@@ -3005,8 +3004,7 @@ fn the_catalog_leader_killed_while_elements_are_added_and_written() {
 fn the_shard_leader_killed_while_elements_are_added_and_written() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 3, 10);
-    let (cat, lead) = fleet.leaders_of("K1");
-    let victim = if lead == cat { lead } else { lead };
+    let (_, victim) = fleet.leaders_of("K1");
     let made = elements_while(&fleet, &fleet.others(victim), "X", "K1", 1500, || {
         std::thread::sleep(Duration::from_millis(300));
         fleet.crash(victim);
@@ -4250,7 +4248,7 @@ fn attribute_writes_while_the_catalog_leader_is_killed() {
     for (i, t, b) in &told {
         let v = n.attr("Region", &format!("R{i}"), "Code");
         match t {
-            Told::Made => assert_eq!(v, Some(format!("{:?}", AttrValue::Text(format!("v{i}").into()))), "R{i}"),
+            Told::Made => assert_eq!(v, Some(format!("{:?}", AttrValue::Text(format!("v{i}")))), "R{i}"),
             Told::NotSent => assert_eq!(v, None, "R{i}: {b}"),
             Told::Odd => panic!("R{i}: {b}"),
             Told::Unknown => {}
