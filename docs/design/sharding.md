@@ -303,16 +303,18 @@ cellset routing. JSON REST stays the client-facing API.
   left running, it kept calling elections). It takes no consensus message for the group after
   that, calls no elections, and is no leader hint (requests for the shard through that node go
   to the group's new leader), and starts again from its log if the shard is placed back on it.
-  Known limits: a follower voted out that never learns the joint members committed (its leader
-  moved on to the final members without telling it) is not shut down, and a removed node's
-  member of the catalog group is never shut down (its process is meant to stop). Either one
-  calls elections and its own term rises, seen in its `ClusterStatus` only: the other members
-  refuse its votes (their logs are ahead of its log, and their leader's lease holds), so no
-  term of theirs moves and no leader is unseated. Neither serves stale reads of a shard: a
-  replica's reads need contact with its leader in the last second (`leader_committed`), which
-  ends when the leader stops sending to it, and a shard placed elsewhere is read from its
-  group's leader. A removed node still answering requests serves its catalog as it was when
-  it left. A
+  A follower voted out that never learns the change committed (cut off while it was made, or
+  its leader moved on to the final members without telling it) learns it from the catalog,
+  which every node follows: while the catalog places the shard elsewhere, the node asks the
+  members the catalog names for the group's members as they applied them (`GroupVoters`, once
+  every few election timeouts), and shuts its member down once one of them has members that
+  leave it out (members that still count it, the joint ones on the way, keep it running: its
+  vote may be needed). A removed node's member of the catalog's group is shut down the same
+  way once the catalog's members leave the node out (its process is meant to stop; left
+  running, it called elections and its own term rose). A removed node still answering requests
+  serves its catalog as it was when it left. Known limit: a node that missed a change adding a
+  node takes no connection from the node added until its catalog has the change, so it catches
+  up only while another node leads the catalog. A
   node that does not lead a group never takes itself for the leader from an old vote, nor a
   node the group's committed members leave out. Consensus groups a node is newly placed in
   start when their leader first writes to them. Followers may

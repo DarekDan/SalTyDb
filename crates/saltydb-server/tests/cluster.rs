@@ -956,6 +956,33 @@ fn nodes_join_and_leave() {
     }
 }
 
+/// A node removed from the cluster (`RemoveNode`) shuts its member of the
+/// catalog's group down once the group has committed its members without
+/// it, and no message for the group starts it again; the others go on.
+/// (It was left running: its process is meant to stop, but until then it
+/// called elections, its term rising.)
+#[test]
+fn a_removed_node_shuts_its_member_of_the_catalog_down() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(3, 2);
+    let nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    let catalog_term = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}))["Groups"][0]["Term"].clone();
+    assert_ne!(catalog_term(&nodes[2]), json!(0));
+    let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "c" })));
+    assert_eq!(s, 204, "{body}");
+    wait_until("c's member of the catalog shut down", || catalog_term(&nodes[2]) == json!(0));
+    nodes[1].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    wait_until("the others go on", || nodes[0].db().model().dimension("Measure").is_ok());
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(catalog_term(&nodes[2]), json!(0), "c's member of the catalog started again");
+    for n in nodes {
+        n.stop();
+    }
+}
+
 /// A node that leads a shard and gives its replica up to a node added
 /// (`AddNode`) reads and writes the shard through its new leader at once,
 /// its member of the shard's group is shut down (the group's term stays
