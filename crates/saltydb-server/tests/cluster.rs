@@ -895,6 +895,101 @@ fn nodes_join_and_leave() {
     }
 }
 
+/// A node that leads a shard and gives its replica up to a node added
+/// (`AddNode`) reads and writes the shard through its new leader at once,
+/// its member of the shard's group is shut down (the group's term stays
+/// where it is), and it takes the replica up again when the shard is placed
+/// back on it. (Before, the member left behind named its own node the
+/// leader, and every read and write of the shard through that node waited
+/// for it until it answered 503 "no leader".)
+#[test]
+fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.peer_ports.push(free_port());
+    cl.http_ports.push(free_port());
+    let mut nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South", "East"]));
+    nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    for c in ["C0", "C1", "C2", "C3", "C4", "C5"] {
+        nodes[0].ok("POST", "/Cubes", cube(c));
+    }
+    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    let status = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+    let shard_of = |n: &Node, s: u32| -> Value {
+        status(n)["Groups"].as_array().unwrap().iter().find(|g| g["Shard"] == json!(s)).cloned().unwrap_or(Value::Null)
+    };
+    // Shard 1 is placed on b, c and a, and its group was started by b,
+    // which leads it; the node added takes b's replica of it (see
+    // `Cluster::add_node`).
+    wait_until("node b leads shard 1", || shard_of(&nodes[1], 1)["LedHere"] == json!(true));
+    let on_shard_1 = ["C0", "C1", "C2", "C3", "C4", "C5"]
+        .into_iter()
+        .find(|c| nodes[1].db().model().cube(c).unwrap().shard() == 1)
+        .expect("a cube on shard 1");
+    let q =
+        format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{on_shard_1}] WHERE ([Measure].[Measure].[Sales])");
+    let path = format!("/Cubes('{on_shard_1}')/tm1.Update");
+    nodes[1].ok_again("POST", &path, update("North", 1.0));
+
+    nodes.push(cl.start(3, dir.path()));
+    let (s, body) = nodes[0].call(
+        "POST",
+        "/saltydb.AddNode",
+        Some(json!({ "Id": "d", "Address": format!("127.0.0.1:{}", cl.peer_ports[3]) })),
+    );
+    assert_eq!(s, 204, "{body}");
+    let joined = nodes[0].registry.cluster().unwrap().membership();
+    let (b, d) = (joined.id_of("b").unwrap(), joined.id_of("d").unwrap());
+    assert!(!joined.shards[1].contains(&b) && joined.shards[1].contains(&d), "b gave shard 1 up: {joined:?}");
+
+    // Through b, at once: a write of the shard and a read of it.
+    let started = Instant::now();
+    // (Sent again only where the answer is that it was not confirmed: the
+    // node's member may be shutting down as the write comes.)
+    nodes[1].ok_again("POST", &path, update("South", 2.0));
+    wait_until("the write read back through b", || nodes[1].mdx(&q) == vec![json!(3)]);
+    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+
+    // b's member of the group is shut down; the group's term stays still.
+    wait_until("b's member of shard 1 shut down", || shard_of(&nodes[1], 1)["Term"] == json!(0));
+    let terms =
+        |nodes: &[Node]| -> Vec<Value> { [0, 2, 3].iter().map(|i| shard_of(&nodes[*i], 1)["Term"].clone()).collect() };
+    // (Once the members have elected the leader that follows b's.)
+    wait_until("a leader of shard 1 the members agree on", || {
+        let gs: Vec<Value> = [0, 2, 3].iter().map(|i| shard_of(&nodes[*i], 1)).collect();
+        gs.iter().filter(|g| g["LedHere"] == json!(true)).count() == 1
+            && gs.windows(2).all(|w| w[0]["Term"] == w[1]["Term"] && w[0]["Leader"] == w[1]["Leader"])
+    });
+    let before = terms(&nodes);
+    for i in 0..10 {
+        nodes[1].ok_again("POST", &path, update("East", f64::from(i)));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(terms(&nodes), before, "the term of shard 1 moved");
+    assert_eq!(shard_of(&nodes[1], 1)["Term"], json!(0), "b's member of shard 1 started again");
+
+    // d leaves: shard 1 is placed back on b, which takes it up again.
+    let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
+    assert_eq!(s, 204, "{body}");
+    let left = nodes[0].registry.cluster().unwrap().membership();
+    assert!(left.shards[1].contains(&b), "shard 1 placed back on b: {left:?}");
+    nodes.pop().unwrap().stop();
+    nodes[0].ok_again("POST", &path, update("East", 20.0));
+    wait_until("b's member of shard 1 caught up", || {
+        let g = shard_of(&nodes[1], 1);
+        g["Term"].as_u64().is_some_and(|t| t > 0) && g["AppliedIndex"] == shard_of(&nodes[0], 1)["AppliedIndex"]
+    });
+    assert_eq!(nodes[1].db().model().cube(on_shard_1).unwrap().stored_cells().0, 3);
+    for n in &nodes {
+        assert_eq!(n.mdx(&q), vec![json!(23)]);
+    }
+    for n in nodes {
+        n.stop();
+    }
+}
+
 /// Rules reading a cube led by another node (`DB()`) fetch the cells a
 /// batch needs in a few round trips, not one per cell.
 #[test]

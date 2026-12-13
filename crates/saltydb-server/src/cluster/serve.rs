@@ -169,15 +169,29 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     let watched = raft.clone();
     let name = group_name(db.name(), group);
     let stopping = Arc::downgrade(cluster);
+    let database = db.name().to_string();
     cluster.handle.spawn(async move {
         let mut metrics = watched.metrics();
+        // (Whether this member was found left out of the group: see
+        // `Cluster::retire_if_removed`. Asked once; the catalog asks again
+        // when it places the shard elsewhere after the group's change.)
+        let mut left = false;
         loop {
             if metrics.changed().await.is_err() {
                 return;
             }
             let state = metrics.borrow().running_state.clone();
             match state {
-                Ok(()) => {}
+                Ok(()) => {
+                    if group.is_some() && !left {
+                        if let Some(c) = stopping.upgrade() {
+                            if c.removed_from(&watched) {
+                                left = true;
+                                c.retire_later(&database, group);
+                            }
+                        }
+                    }
+                }
                 Err(openraft::error::Fatal::Stopped) => return,
                 // (The node stops: entries held for a snapshot's install
                 // are refused, and the group ends with a storage error.)
@@ -258,6 +272,12 @@ pub(super) fn raft_for(
     if let Some(s) = group {
         if !database.holds_shard(s) {
             return Err(io_err(format!("{} is not held here yet", group_name(db, group))));
+        }
+        // Nor once the shard is placed elsewhere: a member shut down as it
+        // left the group (`Cluster::retire_if_removed`) is not started again
+        // by a message sent before the change.
+        if !cluster.members(group).contains(&cluster.me) {
+            return Err(io_err(format!("{} is no longer held here", group_name(db, group))));
         }
     }
     let this = cluster.this.lock().upgrade().ok_or_else(|| io_err("cluster stopped"))?;

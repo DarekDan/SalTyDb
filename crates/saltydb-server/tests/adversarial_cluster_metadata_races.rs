@@ -778,7 +778,7 @@ fn traffic<R>(
                     }
                     j += 1;
                     let k = cubes[(j as usize) % cubes.len()];
-                    let r = if stopping || j % 2 == 0 { format!("R{i}") } else { format!("R{}", i + 3) };
+                    let r = if stopping || j.is_multiple_of(2) { format!("R{i}") } else { format!("R{}", i + 3) };
                     let v = (i as u64 * 1_000_000 + j) as f64;
                     let (s, b) = node.write(k, &r, "Sales", v);
                     t.judge(lenient, &format!("a write of {k} {r} through node {i}"), s, &b);
@@ -2258,7 +2258,7 @@ fn a_cube_moved_while_elements_are_added_and_written() {
                 for _ in 0..3 {
                     let s = move_next(n[0], "K0");
                     assert!(s == 204 || s == 409 || s == 503, "a move: {s}");
-                    moves_done(&n);
+                    moves_done(n);
                 }
             });
             sc.spawn(move || {

@@ -2287,7 +2287,7 @@ fn a_kernel_sized_total_with_per_element_choices_stet_and_continue() {
     for ((z, mo), v) in &price {
         m.put("ZPrice", &[z, mo, "Price"], *v);
     }
-    let units = |i: usize, j: usize| if (i + j) % 4 == 0 { 0.0 } else { ((i * 7 + j * 13) % 50) as f64 };
+    let units = |i: usize, j: usize| if (i + j).is_multiple_of(4) { 0.0 } else { ((i * 7 + j * 13) % 50) as f64 };
     let mut cells = Vec::new();
     for i in 0..300 {
         for j in 0..3 {

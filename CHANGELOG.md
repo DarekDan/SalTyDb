@@ -4,6 +4,12 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
+## Unreleased
+
+### Fixed
+
+- Clusters: a node that led a shard and gave its replica up to a node added (`AddNode`) reads and writes the shard through the group's new leader, and its member of the group is shut down once the change has committed (started again from its log if the shard is placed back on it). Before, the member left behind still named its own node the leader: every read and write of the shard through that node was sent to it again and again until it answered 503 "no leader", and nothing stopped it. A node also no longer takes a member the group's committed membership leaves out for the leader, and a request answered "not the leader, none known" tries the group's next member rather than the same hint again.
+
 ## 0.9.0-beta.23
 
 ### Added
