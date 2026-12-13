@@ -479,6 +479,10 @@ impl Database {
         })?;
         model.generation = current.generation + 1;
         Effect::apply_all(effects, ts, &self.shards);
+        // Unfinished transactions this entry finished are let go here: a
+        // node whose reads never ask kept them.
+        let prepared = |txid: &str| model.prepared.contains_key(&(txid.to_string(), shard));
+        self.shards.let_go_finished(shard, lsn, prepared);
         self.publish(model);
         drop(gate);
         Ok(Ok(lsn))
@@ -709,5 +713,57 @@ mod tests {
                 assert!(db.shards.unfinished.lock().is_empty());
             }
         }
+    }
+
+    /// The unfinished two-phase transactions a node keeps for its reads are
+    /// let go when its copy of the shard applies their end, whether or not a
+    /// read asks; a node that holds no copy of the shard keeps none. (They
+    /// were let go only by a read of the copy: a node without one, or whose
+    /// reads went to the leader, kept every one for good.)
+    #[test]
+    fn unfinished_two_phase_commits_are_let_go_on_apply_and_not_kept_without_a_copy() {
+        let open = |name: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = DatabaseConfig::in_dir(name, dir.path());
+            c.storage.sync_mode = SyncMode::Never;
+            let db = Database::open(c).unwrap();
+            let mut ops = Vec::new();
+            for name in ["A", "B"] {
+                ops.push(Op::CreateDimension { name: name.into() });
+                ops.push(Op::AddElement {
+                    dimension: name.into(),
+                    hierarchy: String::new(),
+                    name: "e".into(),
+                    element_type: crate::ElementType::Numeric,
+                });
+            }
+            ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
+            db.execute(ops).unwrap();
+            let shard = db.model().cube("X").unwrap().shard();
+            let remote = Arc::new(AnswerLost {
+                db: Mutex::new(Arc::downgrade(&db)),
+                made: true,
+                seen: Mutex::new(Vec::new()),
+                shard_lsns: (1, None),
+                replica: true,
+            });
+            db.set_remote(remote.clone());
+            (dir, db, shard)
+        };
+        // Its copy applies the prepare and then the commit.
+        let (_dir, db, shard) = open("Applied");
+        db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
+        let txid = db.shards.unfinished.lock().get(&shard).expect("kept for the reads here")[0].0.clone();
+        let next = db.applied_lsn(Some(shard)) + 1;
+        let prepare = Op::PrepareTx { txid: txid.clone(), shard, writes: Vec::new() };
+        db.apply_shard_tx(shard, next, 0, &[prepare]).unwrap().unwrap();
+        assert!(!db.shards.unfinished.lock().is_empty(), "let go while still prepared");
+        db.apply_shard_tx(shard, next + 1, 0, &[Op::CommitTx { txid, shard }]).unwrap().unwrap();
+        assert!(db.shards.unfinished.lock().is_empty(), "kept after the copy applied the commit");
+        // A node that holds no copy of the shard.
+        let (_dir, db, shard) = open("Elsewhere");
+        *db.shards.local.write() = Some(BTreeSet::new());
+        db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
+        assert!(db.shards.unfinished.lock().is_empty(), "kept without a copy of the shard");
     }
 }
