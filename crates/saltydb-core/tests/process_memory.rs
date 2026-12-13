@@ -913,3 +913,83 @@ fn memory_of_a_grid_of_millions_of_cells() {
         );
     }
 }
+
+/// A checkpoint writes a sandbox cube's cells from the batches they were
+/// written in where no cell is in two of them (one batch, or the pieces a
+/// database opened from its image holds): a list of the latest of every
+/// cell was made for each cube first (memory audit 18). Where a cell was
+/// written twice its latest value is written.
+#[test]
+fn a_checkpoint_writes_sandbox_cells_from_where_they_are() {
+    use saltydb_core::{CellValue, CellWrite, ElementType};
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut c = DatabaseConfig::in_dir("T", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        c
+    };
+    let db = Database::open(config()).unwrap();
+    let (rows, cols) = (1000u32, 300u32);
+    let mut ops = Vec::new();
+    for (name, count) in [("Quay", rows), ("Tide", cols)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{name} {i}"),
+                element_type: ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Harbour".into(), dimensions: vec!["Quay".into(), "Tide".into()] });
+    ops.push(Op::CreateSandbox { owner: "admin".into(), name: "Draft".into() });
+    db.execute(ops).unwrap();
+    let cells: Vec<CellWrite> = (0..rows)
+        .flat_map(|r| (0..cols).map(move |c| CellWrite { coords: vec![r, c], value: CellValue::Number(1.0) }))
+        .collect();
+    let write = |cells: Vec<CellWrite>| {
+        db.execute(vec![Op::SandboxWrite {
+            owner: "admin".into(),
+            name: "Draft".into(),
+            cube: "Harbour".into(),
+            cells,
+        }])
+        .unwrap()
+    };
+    write(cells);
+    let checkpoint = |db: &Database| {
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        db.checkpoint().unwrap();
+        PEAK.load(Ordering::Relaxed) - before
+    };
+    let n = (rows * cols) as usize;
+    let peak = checkpoint(&db);
+    println!("a checkpoint of a sandbox of {n} cells: {:.1} MB at most", peak as f64 / 1e6);
+    assert!(peak < 8 << 20, "{peak} bytes to write a sandbox of {n} cells");
+    // Opened from the image (in pieces), and written again.
+    drop(db);
+    let db = Database::open(config()).unwrap();
+    let sandbox = |db: &Database| db.model().sandbox("admin", "Draft").unwrap().clone();
+    assert_eq!(sandbox(&db).changed_cells(), n);
+    let peak = checkpoint(&db);
+    assert!(peak < 8 << 20, "{peak} bytes to write a sandbox of {n} cells opened from an image");
+    // A cell written again: its latest value is kept.
+    db.execute(vec![Op::SandboxWrite {
+        owner: "admin".into(),
+        name: "Draft".into(),
+        cube: "Harbour".into(),
+        cells: vec![CellWrite { coords: vec![7, 9], value: CellValue::Number(5.0) }],
+    }])
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    let db = Database::open(config()).unwrap();
+    assert_eq!(sandbox(&db).changed_cells(), n);
+    let model = db.model();
+    let view = model.sandbox("admin", "Draft").unwrap().view(&model);
+    let cube = view.cube("Harbour").unwrap();
+    assert_eq!(view.read_cell(cube, &[7, 9]).unwrap().as_number(), Some(5.0));
+    assert_eq!(view.read_cell(cube, &[7, 10]).unwrap().as_number(), Some(1.0));
+}
