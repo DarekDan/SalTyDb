@@ -34,7 +34,10 @@ publish = false
 [workspace.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# (float_roundtrip: a number read is the one its text spells, as the text a
+# number is written as reads back as that number; the default reader is off
+# by one step for some, 1.6600000000000001 read as 1.66.)
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
 ciborium = "0.2"
 parking_lot = "0.13"
 thiserror = "2"

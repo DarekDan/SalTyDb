@@ -810,6 +810,31 @@ fn the_message_for_json_without_metadata_names_its_type_once() {
     }
 }
 
+/// A result fetched as JSON without metadata gives every number as the
+/// answer given at once does: the kept text is read back to take its
+/// entity tags out, and a number read back must be the one written (a
+/// process's 1.6 + 0.06, 1.6600000000000001, was read back as 1.66, and
+/// so sent).
+#[test]
+fn a_result_without_metadata_keeps_its_numbers() {
+    let s = small_server();
+    // (Worked out by a process: a number a request's body gives is one
+    // reading text gives back.)
+    process(&s, "sum", "CellPutN(1.6 + 0.06, 'C', 'a', 'v');");
+    assert_eq!(run_status(&run(&s, "sum")), "CompletedSuccessfully");
+    let path = "ExecuteMDX?$expand=Cells($select=Value)";
+    let query = r#"{"MDX":"SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])"}"#;
+    let none = [("Accept", "application/json;odata.metadata=none")];
+    let now = call(&s, "POST", path, &none, Some(query));
+    assert_eq!(now.status, 201, "{}", now.text());
+    assert!(now.text().contains("1.6600000000000001"), "{}", now.text());
+    let at = begin(&s, "POST", path, &[], Some(query));
+    finish(&s, &at, &[]);
+    let then = call(&s, "GET", &at, &none, None);
+    assert_eq!(then.status, 200, "{}", then.text());
+    assert!(then.text().contains(r#""Value":1.6600000000000001}"#), "{}", then.text());
+}
+
 /// A write that accepts only what the server does not give: written or
 /// not, it is the same at once and later.
 #[test]
