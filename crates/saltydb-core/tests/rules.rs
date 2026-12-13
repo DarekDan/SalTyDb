@@ -2125,3 +2125,78 @@ fn rows_at_the_limit_are_read_through_the_kernels_on_a_small_stack() {
         .join()
         .unwrap();
 }
+
+/// What is worked out from rules is let go only where an edit can change
+/// it: a dimension no rule of a cube leads to, or the rules of a cube its
+/// rules do not read, leave its totals cached; the rules of a cube it reads
+/// from, or a dimension of its own, have them worked out again.
+#[test]
+fn an_edit_lets_go_only_of_the_totals_it_can_change() {
+    use saltydb_core::rules::stats;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(cfg(dir.path())).unwrap();
+    let n = 30;
+    build(&db, n);
+    // A cube of its own (Side: by zone) and one that reads Sales (Copy).
+    let mut ops = vec![
+        Op::CreateDimension { name: "Zone".into() },
+        Op::CreateDimension { name: "Gauge".into() },
+        add("Zone", "AllZones", ElementType::Consolidated),
+    ];
+    for z in 0..5 {
+        ops.push(add("Zone", &format!("z{z}"), ElementType::Numeric));
+        ops.push(edge("Zone", "AllZones", &format!("z{z}")));
+    }
+    ops.extend([add("Gauge", "A", ElementType::Numeric), add("Gauge", "B", ElementType::Numeric)]);
+    ops.push(Op::CreateCube { name: "Side".into(), dimensions: vec!["Zone".into(), "Gauge".into()] });
+    ops.push(Op::CreateCube { name: "Copy".into(), dimensions: vec!["Item".into(), "Gauge".into()] });
+    db.execute(ops).unwrap();
+    for i in 0..n {
+        write(&db, "Sales", &format!("i{i}"), "Units", (i + 1) as f64);
+        write(&db, "Sales", &format!("i{i}"), "Price", 2.0);
+    }
+    for z in 0..5 {
+        write(&db, "Side", &format!("z{z}"), "A", (z + 1) as f64);
+    }
+    set_rules(&db, Some("['Revenue'] = N: ['Units'] * ['Price'];\n"));
+    let side = |db: &Database, rules: &str| {
+        db.execute(vec![Op::SetRules { cube: "Side".into(), rules: Some(rules.into()) }]).unwrap();
+    };
+    side(&db, "['B'] = N: ['A'] * 2;\n");
+    db.execute(vec![Op::SetRules {
+        cube: "Copy".into(),
+        rules: Some("['A'] = N: DB('Sales', !Item, 'Revenue') + 1;\n".into()),
+    }])
+    .unwrap();
+    // Each total read: its value, and whether it came from the cache.
+    let read = |db: &Database, cube: &str, at: [&str; 2]| {
+        let _ = stats::take();
+        let v = db.read_cell(cube, &[ElementSpec::new(at[0]), ElementSpec::new(at[1])]).unwrap();
+        let s = stats::take();
+        (v.as_number().unwrap(), s.consolidation_hits >= 1 && s.consolidations == 0)
+    };
+    let revenue: f64 = (1..=n).map(|u| u as f64 * 2.0).sum();
+    let totals = |db: &Database| {
+        [read(db, "Sales", ["Total", "Revenue"]), read(db, "Side", ["AllZones", "B"]), read(db, "Copy", ["Total", "A"])]
+    };
+    let first = totals(&db);
+    assert_eq!(first.map(|t| t.0), [revenue, 30.0, revenue + n as f64]);
+    assert_eq!(totals(&db).map(|t| t.1), [true; 3]);
+    // A zone added: only Side's totals are worked out again.
+    db.execute(vec![add("Zone", "z5", ElementType::Numeric), edge("Zone", "AllZones", "z5")]).unwrap();
+    assert_eq!(totals(&db).map(|t| t.1), [true, false, true]);
+    // Side's rules changed: Sales and Copy keep theirs.
+    side(&db, "['B'] = N: ['A'] * 3;\n");
+    let after = totals(&db);
+    assert_eq!(after.map(|t| t.0), [revenue, 45.0, revenue + n as f64]);
+    assert_eq!(after.map(|t| t.1), [true, false, true]);
+    // Sales's rules changed: Copy, which reads them, is worked out again.
+    set_rules(&db, Some("['Revenue'] = N: ['Units'] * ['Price'] * 2;\n"));
+    let after = totals(&db);
+    assert_eq!(after.map(|t| t.0), [revenue * 2.0, 45.0, revenue * 2.0 + n as f64]);
+    assert_eq!(after.map(|t| t.1), [false, true, false]);
+    // An item added: Sales and Copy, which are by item, are worked out
+    // again; Side keeps its totals.
+    db.execute(vec![add("Item", "i30", ElementType::Numeric), edge("Item", "Total", "i30")]).unwrap();
+    assert_eq!(totals(&db).map(|t| t.1), [false, true, false]);
+}
