@@ -2825,6 +2825,54 @@ fn elements_added_to_a_static_subset_through_every_node_at_once_are_all_kept() {
     t.end();
 }
 
+/// Hazard: a PATCH of a static subset that adds nothing (only its name, or
+/// no bound element) sent through other nodes while elements are added
+/// through one (a change that made the subset again from a node's own stale
+/// list dropped the additions): every element added is in the subset.
+#[test]
+fn a_static_subset_patched_with_nothing_to_add_keeps_elements_added_at_once_through_another_node() {
+    let t = three(1);
+    let n = t.refs();
+    for i in 0..12 {
+        n[0].ok("POST", ELEMENTS, json!({ "Name": format!("S{i}"), "Type": "Numeric" }));
+    }
+    n[0].ok(
+        "POST",
+        SUBSETS,
+        json!({ "Name": "Pick", "Elements@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R0')"] }),
+    );
+    caught_up(&n);
+    std::thread::scope(|sc| {
+        let adder = n[0];
+        sc.spawn(move || {
+            for i in 0..12 {
+                adder.ok_soon(
+                    "PATCH",
+                    &format!("{SUBSETS}('Pick')"),
+                    json!({ "Elements@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('S{i}')")] }),
+                );
+            }
+        });
+        for (k, node) in n[1..].iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..12 {
+                    let body =
+                        if (j + k) % 2 == 0 { json!({ "Name": "Pick" }) } else { json!({ "Elements@odata.bind": [] }) };
+                    node.ok_soon("PATCH", &format!("{SUBSETS}('Pick')"), body);
+                }
+            });
+        }
+    });
+    converged(&n);
+    let mut got = names(n[0], &format!("{SUBSETS}('Pick')/Elements?$select=Name")).unwrap();
+    got.sort();
+    let mut want: Vec<String> = (0..12).map(|i| format!("S{i}")).chain(["R0".to_string()]).collect();
+    want.sort();
+    assert_eq!(got, want, "the subset's elements");
+    drop(n);
+    t.end();
+}
+
 /// Hazard: elements added to one private subset through every node at once
 /// (as for a public one: each change adds to the list the catalog holds):
 /// every element added is in the subset on every node.

@@ -892,7 +892,9 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
                 }
             }
             let (dimension, hierarchy, name) = (d.name().to_string(), hier(d, h).name().to_string(), sub.name.clone());
-            if appends && !added.is_empty() {
+            // (With nothing bound, too: the same checks, and nothing made
+            // again from this node's copy.)
+            if appends {
                 return Ok(match owner {
                     SubsetOwner::Private => vec![Op::AddPrivateSubsetElements {
                         user: principal().user.clone(),
