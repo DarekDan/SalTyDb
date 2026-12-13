@@ -442,6 +442,10 @@ pub struct Cluster {
     /// What the node speaks TLS to the others with (`Cluster.Tls`), read
     /// when the node starts.
     tls: std::sync::OnceLock<Arc<PeerTls>>,
+    /// Members of groups this node left are kept running until let go
+    /// (see `hold_retirement`).
+    #[cfg(feature = "test-support")]
+    retire_held: AtomicBool,
 }
 
 /// A follower out of touch with its leader for longer than this serves no
@@ -551,6 +555,8 @@ impl Cluster {
             names: RwLock::new(membership.nodes.iter().map(|n| (n.id, n.name.clone())).collect()),
             contact: Mutex::new(HashMap::new()),
             tls: std::sync::OnceLock::new(),
+            #[cfg(feature = "test-support")]
+            retire_held: AtomicBool::new(false),
         });
         *cluster.this.lock() = Arc::downgrade(&cluster);
         cluster
@@ -796,6 +802,26 @@ impl Cluster {
             let _ = tx.send(f.await);
         });
         rx.recv().map_err(|_| io_err("cluster runtime stopped"))
+    }
+
+    /// Holds (or lets go) this node's member of a shard group: held, it
+    /// sends no heartbeats and calls no elections. With every member but one
+    /// held, the group's next leader is that one (tests: a group led by a
+    /// chosen node).
+    #[cfg(feature = "test-support")]
+    pub fn hold_group(&self, db: &str, shard: u32, held: bool) -> Result<()> {
+        let raft = self.raft(db, Some(shard)).ok_or_else(|| io_err(format!("no member of shard {shard} here")))?;
+        raft.runtime_config().heartbeat(!held);
+        raft.runtime_config().elect(!held);
+        Ok(())
+    }
+
+    /// Holds (or lets go) the shutdown of this node's members of the groups
+    /// it left (see `retire_if_removed`): held, a member left out keeps
+    /// running until let go (tests: what a node does in the moments before).
+    #[cfg(feature = "test-support")]
+    pub fn hold_retirement(&self, held: bool) {
+        self.retire_held.store(held, Ordering::Release);
     }
 
     /// The node's TLS, when the cluster has it (read once; an error is one
@@ -1152,6 +1178,10 @@ impl Cluster {
     fn retire_if_removed(&self, db: &str, group: Group) {
         if group.is_none() || self.members(group).contains(&self.me) {
             return;
+        }
+        #[cfg(feature = "test-support")]
+        while self.retire_held.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
         }
         let key = (db.to_string(), group);
         // (Under the lock groups are started with: the group is not started
