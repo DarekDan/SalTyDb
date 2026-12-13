@@ -337,6 +337,9 @@ pub(crate) fn format_date(serial: f64, pattern: &str) -> String {
 /// with the letters of the reference server's patterns (checked against
 /// its `FormatDate`).
 fn format_pattern(serial: f64, pattern: &str, f: &DateFormatter) -> String {
+    // (Bounded as `civil_from_days` bounds a day: past it, the weekday and
+    // the year's start of a serial of 1e300 overflowed.)
+    let serial = if serial.is_nan() { 0.0 } else { serial.clamp(-1e12, 1e12) };
     let day = serial.floor() as i64;
     let (y, m, d) = civil(day);
     let secs = ((serial - serial.floor()) * 86_400.0).round() as i64;
@@ -462,5 +465,18 @@ mod tests {
         assert_eq!(format_pattern(at + 733.0, "w", &de), "53");
         assert_eq!(format_pattern(at + 364.0, "w", &de), "1");
         assert_eq!(format_pattern(at, "w", &de), "1");
+    }
+
+    /// A serial past every year a date holds is written at the bound, not
+    /// overflowed: as `TIMST` and `DATE` bound it.
+    #[test]
+    fn a_date_past_every_year_is_written_at_the_bound() {
+        let far = format_date(1e300, "yyyy-MM-dd E D w");
+        assert_eq!(far, format_date(1e12, "yyyy-MM-dd E D w"));
+        assert_eq!(far, "2737908966-12-27 Sat 362 52");
+        let before = format_date(-1e300, "yyyy-MM-dd E D w");
+        assert_eq!(before, format_date(-1e12, "yyyy-MM-dd E D w"));
+        assert_eq!(format_date(f64::NAN, "yyyy-MM-dd"), "1960-01-01");
+        assert_eq!(format_date(9.223_372_036_854_776e18, "yyyy"), format_date(1e12, "yyyy"));
     }
 }

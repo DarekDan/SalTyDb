@@ -19,6 +19,11 @@ macro_rules! functions {
                 })
             }
 
+            /// Every function.
+            pub fn all() -> impl Iterator<Item = Func> {
+                [$(Func::$variant,)*].into_iter()
+            }
+
             /// Its name, in lower case.
             pub fn name(self) -> &'static str {
                 match self {

@@ -148,7 +148,7 @@ impl<'a> Evaluator<'a> {
                     (l, Some(a)) => {
                         let k = Self::num(&self.eval_scalar(a, ctx)?) as i64;
                         if l == "lag" {
-                            -k
+                            k.saturating_neg()
                         } else {
                             k
                         }
@@ -162,7 +162,7 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 let level = self.level(m.h, self.mdepth(m));
-                let mut i = self.place_in_level(&level, m).map(|i| i as i64 + n);
+                let mut i = self.place_in_level(&level, m).map(|i| (i as i64).saturating_add(n));
                 // Lag and Lead past either end of the level stop at its first
                 // or last member, as on the reference server (M03.Lag(5) is M01,
                 // M12.Lead(1) M12, a member alone on its level is its own lag);
@@ -1713,7 +1713,8 @@ impl<'a> Evaluator<'a> {
                     }
                     let target = match &depth_arg {
                         Some(V::Level(_, d)) => Some(*d),
-                        Some(v) => Some(self.mdepth(r) + Self::num(v) as u32),
+                        // (A distance past the deepest level reaches none.)
+                        Some(v) => Some(self.mdepth(r).saturating_add(Self::num(v) as u32)),
                         None => None,
                     };
                     let f = if depth_arg.is_some() && args.len() == 2 { "SELF" } else { flag.as_str() };
@@ -1894,7 +1895,8 @@ impl<'a> Evaluator<'a> {
                 let Some(m) = m else { return Ok(V::Member(None)) };
                 let level = self.level(m.h, self.mdepth(m));
                 let Some(i) = self.place_in_level(&level, m) else { return Ok(V::Set(vec![])) };
-                let (lo, hi) = if n >= 0 { (i as i64 - n + 1, i as i64) } else { (i as i64, i as i64 - n - 1) };
+                let i = i as i64;
+                let (lo, hi) = if n >= 0 { (i - n + 1, i) } else { (i, i.saturating_sub(n) - 1) };
                 let lo = lo.max(0) as usize;
                 let hi = (hi.max(-1) + 1).min(level.members.len() as i64) as usize;
                 let s = if lo < hi { level.members[lo..hi].iter().map(|m| vec![*m]).collect() } else { vec![] };

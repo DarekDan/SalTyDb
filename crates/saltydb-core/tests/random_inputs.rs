@@ -356,3 +356,476 @@ fn a_database_of_damaged_files_opens_or_is_refused() {
     let opened = opened.load(std::sync::atomic::Ordering::Relaxed);
     assert!(opened > 0 && opened < count, "{opened} of {count} opened");
 }
+
+/// Edge values an argument is given, by kind: numbers past what an index or
+/// a count holds, negative and fractional ones, an infinity (`1/0` reads as
+/// zero in rules); texts empty, of characters wider than a byte, long, and
+/// of names and syntax the functions look things up by.
+const EDGE_NUMBERS: &[&str] = &[
+    "0",
+    "-1",
+    "1",
+    "2",
+    "0.5",
+    "-0.5",
+    "4294967296",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "1e300",
+    "-1e300",
+    "1e308 * 10",
+];
+
+fn edge_texts(quote: char) -> Vec<String> {
+    let long = "x".repeat(3000);
+    ["", "é漢字\u{1F600}", long.as_str(), "North", "Total", "Region", "Sales", "Jan", "*", "%", "{", "[", "'", "\\"]
+        .iter()
+        .map(|t| {
+            let doubled: String = t.chars().flat_map(|c| if c == quote { vec![c, c] } else { vec![c] }).collect();
+            format!("{quote}{doubled}{quote}")
+        })
+        .collect()
+}
+
+/// Picks one of `pool` from the seed.
+fn pick<'a>(seed: &mut u64, pool: &'a [String]) -> &'a str {
+    *seed = saltydb_core::xorshift(*seed);
+    &pool[(*seed % pool.len() as u64) as usize]
+}
+
+/// Runs `f`, giving what it panicked with (the panic itself is printed by
+/// the hook, with where it happened).
+fn panicked(f: impl FnOnce()) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err().map(|e| {
+        e.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    })
+}
+
+/// Every MDX function, given from none to four arguments of every kind at
+/// their edges (sets empty and not, members, levels, numbers, texts,
+/// flags), as a set on an axis and as the value of a calculated member:
+/// each query is answered or refused, none panics.
+#[test]
+fn mdx_functions_given_arguments_at_their_edges() {
+    const R: &str = "[Region].[Region]";
+    let mut pool: Vec<String> = [
+        "{}".to_string(),
+        format!("{{{R}.Members}}"),
+        format!("{{{R}.[North]}}"),
+        format!("{R}.[Total].Children"),
+        format!("{{({R}.[North], [Month].[Month].[Jan])}}"),
+        format!("{{{R}.[West]}} * {{[Month].[Month].Members}}"),
+        format!("{R}.[North]"),
+        format!("{R}.[Total]"),
+        format!("{R}.CurrentMember"),
+        format!("{R}.[Total].FirstChild.PrevMember"),
+        "[Month].[Month].[Q1]".into(),
+        "[Measure].[Measure].[Comment]".into(),
+        format!("{R}.Levels(0)"),
+        format!("{R}.Levels(5)"),
+        R.into(),
+        "[Region]".into(),
+        "NULL".into(),
+        "1/0".into(),
+        "BDESC".into(),
+        "SELF_AND_AFTER".into(),
+        "LEAVES".into(),
+        "RECURSIVE".into(),
+        "EXCLUDEEMPTY".into(),
+    ]
+    .into();
+    pool.extend(EDGE_NUMBERS.iter().map(|s| s.to_string()));
+    pool.extend(edge_texts('"'));
+    let shapes: Vec<String> = [
+        "{x}.Item(n)",
+        "{x}.Item(n).Item(n)",
+        "{x}.Lag(n)",
+        "{x}.Lead(n)",
+        "{x}.Properties(n)",
+        "{x}.Siblings",
+        "{x}.Children",
+        "{x}.FirstChild",
+        "{x}.LastSibling",
+        "{x}.Level.Members",
+        "{x}.Parent",
+        "{x}.Count",
+        "{x}.Name",
+        "{x}.Ordinal",
+        "{x}.Value",
+        "{x}.Dimension",
+        "{x}.Hierarchy.Levels(n)",
+        "{x}.Ancestors",
+        "{x}.CurrentMember",
+        "{x}.AllMembers",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let model = db.model();
+    let opts = MdxOptions { max_cells: 20_000, ..MdxOptions::default() };
+    let mut seed = 0x51A7_5EED_0000_0005u64;
+    let mut calls: Vec<String> = Vec::new();
+    for f in saltydb_core::mdx::func::Func::all() {
+        for arity in 0..=4usize {
+            for _ in 0..tries(20) {
+                let args: Vec<&str> = (0..arity).map(|_| pick(&mut seed, &pool)).collect();
+                calls.push(format!("{}({})", f.name(), args.join(", ")));
+            }
+        }
+    }
+    for shape in &shapes {
+        for _ in 0..tries(24) {
+            let x = pick(&mut seed, &pool).to_string();
+            let n = pick(&mut seed, &pool).to_string();
+            calls.push(shape.replace("{x}", &x).replace("(n)", &format!("({n})")));
+        }
+    }
+    // (A calculated member that reads itself, directly and through a text.)
+    calls.extend(
+        [
+            "[Measure].[Measure].[X] + 1",
+            "StrToValue(\"[Measure].[Measure].[X]\")",
+            "Aggregate({[Measure].[Measure].[X]})",
+            "Sum(Generate({[Measure].[Measure].[X]}, {[Measure].[Measure].CurrentMember}))",
+            "StrToMember(\"[Measure].[Measure].[X]\").Value",
+            // (Counts and places past what an integer holds: each once
+            // overflowed.)
+            "[Region].[Region].[North].Lag(-9223372036854775808)",
+            "[Region].[Region].[South].Lead(1e300)",
+            "Descendants([Region].[Region].[North], 4294967296)",
+            "LastPeriods(-9223372036854775808, [Month].[Month].[Jan])",
+            "ParallelPeriod([Month].[Month].[Q1].Level, -9223372036854775808, [Month].[Month].[Jan])",
+        ]
+        .map(String::from),
+    );
+    let mut panics = Vec::new();
+    let mut answered = 0usize;
+    every("MDX functions", calls.len() * 2, LONGEST, |n, note| {
+        let call = &calls[n / 2];
+        let text = if n % 2 == 0 {
+            format!("SELECT {{{call}}} ON 0 FROM [Sales]")
+        } else {
+            format!(
+                "WITH MEMBER [Measure].[Measure].[X] AS {call} SELECT {{[Measure].[Measure].[X]}} ON 0, \
+                 {{{R}.Members}} ON 1 FROM [Sales]"
+            )
+        };
+        note(&text);
+        if let Some(why) = panicked(|| {
+            if let Ok(q) = mdx::parse_query(&text) {
+                answered += usize::from(mdx::execute(&model, &q, opts, &AllowAll).is_ok());
+            }
+        }) {
+            panics.push(format!("{}: {why}", text.chars().take(240).collect::<String>()));
+        }
+    });
+    say(&format!("MDX functions: {answered} of {} answered", calls.len() * 2));
+    assert!(panics.is_empty(), "{} panicked:\n{}", panics.len(), panics.join("\n"));
+}
+
+/// The rule functions (as `rules::check` takes them), given from none to
+/// four arguments at their edges: those that compile are set and read, and
+/// give values or errors, none a panic.
+#[test]
+fn rule_functions_given_arguments_at_their_edges() {
+    const FUNCTIONS: &[&str] = &[
+        "IF",
+        "ABS",
+        "ROUND",
+        "ROUNDP",
+        "INT",
+        "MOD",
+        "SQRT",
+        "LN",
+        "EXP",
+        "LOG",
+        "MIN",
+        "MAX",
+        "SIGN",
+        "STR",
+        "NUMBR",
+        "SUBST",
+        "SCAN",
+        "LONG",
+        "TRIM",
+        "UPPER",
+        "LOWER",
+        "CAPIT",
+        "CHAR",
+        "CODE",
+        "FILL",
+        "DELET",
+        "INSRT",
+        "ATTRS",
+        "ATTRN",
+        "ELLEV",
+        "ELPAR",
+        "ELPARN",
+        "ELCOMP",
+        "ELCOMPN",
+        "ELISANC",
+        "ELISPAR",
+        "ELISCOMP",
+        "ELWEIGHT",
+        "DIMIX",
+        "DIMNM",
+        "DIMSIZ",
+        "DTYPE",
+        "ISLEAF",
+        "DB",
+        "ISUND",
+        "UNDEF",
+        "CONSOLIDATECHILDREN",
+        "CONSOLIDATEDAVG",
+        "CONSOLIDATEDCOUNT",
+        "CONSOLIDATEDMIN",
+        "CONSOLIDATEDMAX",
+        "CONSOLIDATEDCOUNTUNIQUE",
+        "DAYNO",
+        "DATE",
+        "DATES",
+        "DAY",
+        "MONTH",
+        "YEAR",
+        "TIMST",
+        "SIN",
+        "COS",
+        "TAN",
+        "ASIN",
+        "ACOS",
+        "ATAN",
+        "FV",
+        "PV",
+        "PAYMT",
+        "CODEW",
+        "CHARW",
+        "TIMVL",
+        "NOW",
+        "TODAY",
+        "TIME",
+        "TABDIM",
+        "DNEXT",
+        "DNLEV",
+    ];
+    let mut pool: Vec<String> = EDGE_NUMBERS.iter().map(|s| s.to_string()).collect();
+    pool.extend(edge_texts('\''));
+    pool.extend(
+        ["!Region", "!Month", "['Units']", "['Comment']", "DB('Sales', !Region, !Month, 'Units')", "1 \\ 0"]
+            .map(String::from),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let cells: Vec<Vec<ElementSpec>> = [
+        ("Total", "Q1", "Sales"),
+        ("North", "Feb", "Sales"),
+        ("West", "Jan", "Sales"),
+        ("North", "Jan", "Comment"),
+        ("Total", "Jan", "Comment"),
+    ]
+    .iter()
+    .map(|(r, m, me)| vec![ElementSpec::new(*r), ElementSpec::new(*m), ElementSpec::new(*me)])
+    .collect();
+    let mut seed = 0x51A7_5EED_0000_0006u64;
+    let mut texts = Vec::new();
+    for f in FUNCTIONS {
+        for arity in 0..=4usize {
+            for _ in 0..tries(40) {
+                let args: Vec<&str> = (0..arity).map(|_| pick(&mut seed, &pool)).collect();
+                let call = format!("{f}({})", args.join(", "));
+                let model = db.model();
+                let cube = model.cube("Sales").unwrap();
+                for text in [format!("['Sales'] = {call};"), format!("['Comment'] = S: {call};")] {
+                    let _ = rules::parser::parse(&text);
+                    if rules::check(&text, &model, cube).is_empty() {
+                        texts.push(text);
+                    }
+                }
+            }
+        }
+    }
+    texts.sort();
+    texts.dedup();
+    let mut panics = Vec::new();
+    let mut set = 0usize;
+    every("rule functions", texts.len(), LONGEST, |n, note| {
+        let text = &texts[n];
+        note(text);
+        if let Some(why) = panicked(|| {
+            if db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: Some(text.clone()) }]).is_ok() {
+                set += 1;
+                for cell in &cells {
+                    let _ = db.read_cell("Sales", cell);
+                }
+                let model = db.model();
+                let q = mdx::parse_query(
+                    "SELECT {[Measure].[Measure].Members} ON 0, {[Region].[Region].Members} * \
+                     {[Month].[Month].Members} ON 1 FROM [Sales]",
+                )
+                .unwrap();
+                let _ = mdx::execute(&model, &q, MdxOptions::default(), &AllowAll);
+            }
+        }) {
+            panics.push(format!("{}: {why}", text.chars().take(240).collect::<String>()));
+        }
+    });
+    say(&format!("rule functions: {} texts compiled, {set} set", texts.len()));
+    assert!(panics.is_empty(), "{} panicked:\n{}", panics.len(), panics.join("\n"));
+}
+
+/// Every process function (but those that run programs, sleep, stop the
+/// server or reach data sources), given arguments of its kinds at their
+/// edges, run in a prolog: each ends or fails, none panics.
+#[test]
+fn process_functions_given_arguments_at_their_edges() {
+    use ti::functions::ArgSpec;
+    use ti::parse::Ty;
+    let numbers: Vec<String> = EDGE_NUMBERS.iter().map(|s| s.to_string()).chain(["1/0".into()]).collect();
+    let mut texts = edge_texts('\'');
+    texts.extend(
+        ["'Sales'", "'Measure'", "'Units'", "'Region:North'", "'{[Region].[Region].Members}'"].map(String::from),
+    );
+    let skip = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        n.starts_with("odbc")
+            || n.contains("odbc")
+            || ["executecommand", "sleep", "servershutdown", "asyncexecuteprocess", "joinasyncexecuteprocess"]
+                .contains(&n.as_str())
+    };
+    let mut seed = 0x51A7_5EED_0000_0007u64;
+    let mut codes: Vec<String> = Vec::new();
+    for spec in ti::functions::specs().iter().filter(|s| !skip(s.name)) {
+        let arg = |t: Option<Ty>, seed: &mut u64| match t {
+            Some(Ty::Num) => pick(seed, &numbers).to_string(),
+            Some(Ty::Str) => pick(seed, &texts).to_string(),
+            None => {
+                *seed = saltydb_core::xorshift(*seed);
+                if (*seed).is_multiple_of(2) { pick(seed, &numbers) } else { pick(seed, &texts) }.to_string()
+            }
+        };
+        for _ in 0..tries(30) {
+            let mut args: Vec<String> = Vec::new();
+            seed = saltydb_core::xorshift(seed);
+            let extra = (seed % 4) as usize;
+            match spec.args {
+                ArgSpec::Fixed(tys) => args.extend(tys.iter().map(|t| arg(Some(*t), &mut seed))),
+                ArgSpec::Optional(tys, min) => {
+                    let n = (min + extra).min(tys.len());
+                    args.extend(tys[..n].iter().map(|t| arg(Some(*t), &mut seed)));
+                }
+                ArgSpec::Variadic(tys, rest) => {
+                    args.extend(tys.iter().map(|t| arg(Some(*t), &mut seed)));
+                    args.extend((0..extra).map(|_| arg(rest, &mut seed)));
+                }
+                ArgSpec::Pairs(tys) => {
+                    args.extend(tys.iter().map(|t| arg(Some(*t), &mut seed)));
+                    for _ in 0..extra {
+                        args.push(arg(Some(Ty::Str), &mut seed));
+                        args.push(arg(None, &mut seed));
+                    }
+                }
+            }
+            let call = format!("{}({})", spec.name, args.join(", "));
+            codes.push(match spec.ret {
+                Some(Ty::Num) => format!("nX = {call};"),
+                Some(Ty::Str) => format!("sX = {call};"),
+                None => format!("{call};"),
+            });
+        }
+    }
+    // (A date past every year: once overflowed.)
+    codes.extend(["sX = FormatDate(1e300, 'yyyy-MM-dd E D w');", "sX = FormatDate(-1e300, 'yyyy');"].map(String::from));
+    let dir = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let env = &mut ti::Env::new(files.path().to_path_buf(), "Admin");
+    env.allow_commands = false;
+    env.files_anywhere = false;
+    let mut db = self::db(&dir.path().join("0"));
+    let mut panics = Vec::new();
+    let mut compiled = 0usize;
+    let mut ran = 0usize;
+    every("process functions", codes.len(), LONGEST, |n, note| {
+        // (A fresh database every so often: the functions delete what the
+        // others are given.)
+        if n % 150 == 149 {
+            db = self::db(&dir.path().join(n.to_string()));
+        }
+        let code = &codes[n];
+        note(code);
+        let mut p = Process::new("p");
+        p.prolog = code.clone();
+        if ti::check(&p).is_some() {
+            return;
+        }
+        compiled += 1;
+        if let Some(why) = panicked(|| {
+            ran += usize::from(ti::execute_definition(&db, &p, &[], env).is_ok());
+        }) {
+            panics.push(format!("{}: {why}", code.chars().take(240).collect::<String>()));
+        }
+    });
+    say(&format!("process functions: {compiled} of {} compiled, {ran} ended", codes.len()));
+    assert!(panics.is_empty(), "{} panicked:\n{}", panics.len(), panics.join("\n"));
+}
+
+/// A chain of rule cells, each reading the one before, longer than rules
+/// may recurse; and a process that runs itself: read and run on a thread of
+/// a small stack, each gives a value or an error, and the stack holds.
+#[test]
+fn chains_past_the_depth_limits_on_a_small_stack() {
+    const STEPS: usize = 7_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("M", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = vec![Op::CreateDimension { name: "Step".into() }];
+    ops.extend((0..STEPS).map(|i| Op::AddElement {
+        dimension: "Step".into(),
+        hierarchy: String::new(),
+        name: format!("s{i}"),
+        element_type: ElementType::Numeric,
+    }));
+    ops.push(Op::CreateDimension { name: "Value".into() });
+    ops.push(Op::AddElement {
+        dimension: "Value".into(),
+        hierarchy: String::new(),
+        name: "v".into(),
+        element_type: ElementType::Numeric,
+    });
+    ops.push(Op::CreateCube { name: "Chain".into(), dimensions: vec!["Step".into(), "Value".into()] });
+    ops.push(Op::SetRules {
+        cube: "Chain".into(),
+        rules: Some(
+            "[] = N: IF(DIMIX('Step', !Step) = 1, 1, DB('Chain', DIMNM('Step', DIMIX('Step', !Step) - 1), 'v') + 1);"
+                .into(),
+        ),
+    });
+    db.execute(ops).unwrap();
+    let mut p = Process::new("Again");
+    p.prolog = "nRet = ExecuteProcess('Again');".into();
+    db.execute(vec![Op::SetProcess { process: p.clone() }]).unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let env = ti::Env::new(files.path().to_path_buf(), "Admin");
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let last = db.read_cell("Chain", &[ElementSpec::new(format!("s{}", STEPS - 1)), ElementSpec::new("v")]);
+            assert!(last.is_err(), "{last:?}");
+            let ran = ti::execute_definition(&db, &p, &[], &env);
+            assert!(ran.is_ok_and(|o| o.status != ti::Status::CompletedSuccessfully));
+            let q = mdx::parse_query(&format!(
+                "SELECT {{[Step].[Step].[s{}]}} ON 0 FROM [Chain] WHERE ([Value].[Value].[v])",
+                STEPS - 1
+            ))
+            .unwrap();
+            let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll);
+            assert!(r.is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

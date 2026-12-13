@@ -284,7 +284,7 @@ impl<'a> Evaluator<'a> {
             anc = self.parent(anc)?;
         }
         let level = self.level(m.h, target);
-        let i = self.place_in_level(&level, anc)? as i64 - n;
+        let i = (self.place_in_level(&level, anc)? as i64).checked_sub(n)?;
         let other = *level.members.get(usize::try_from(i).ok()?)?;
         let pos = self.descendants(anc, "SELF", Some(depth), usize::MAX).iter().position(|x| x.same_element(&m))?;
         self.descendants(other, "SELF", Some(depth), usize::MAX).get(pos).copied()
