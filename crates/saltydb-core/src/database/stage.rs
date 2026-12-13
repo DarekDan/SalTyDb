@@ -108,6 +108,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::UpdateEdge { .. }
         | Op::CreateSubset { .. }
         | Op::DeleteSubset { .. }
+        | Op::AddSubsetElements { .. }
         | Op::AddAttribute { .. }
         | Op::PlaceAttribute { .. }
         | Op::DeleteAttribute { .. }
@@ -136,7 +137,8 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::CreatePrivateView { .. }
         | Op::DeletePrivateView { .. }
         | Op::CreatePrivateSubset { .. }
-        | Op::DeletePrivateSubset { .. } => stage_user_objects(model, op),
+        | Op::DeletePrivateSubset { .. }
+        | Op::AddPrivateSubsetElements { .. } => stage_user_objects(model, op),
         Op::SetLock { .. }
         | Op::PrepareTx { .. }
         | Op::AbortTx { .. }
@@ -147,8 +149,10 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::SetHolds { .. } => stage_locks(model, op, effects, cache_limit, now),
         Op::CreateView { .. }
         | Op::SetProcess { .. }
+        | Op::PatchProcess { .. }
         | Op::DeleteProcess { .. }
         | Op::SetChore { .. }
+        | Op::PatchChore { .. }
         | Op::DeleteChore { .. }
         | Op::DeleteView { .. }
         | Op::SetRules { .. }
@@ -291,6 +295,11 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             let d = dim_mut_keeping_version(model, dimension)?;
             let h = hier_name(d, hierarchy);
             d.remove_subset(&h, name)?;
+        }
+        Op::AddSubsetElements { dimension, hierarchy, name, elements } => {
+            let d = dim_mut_keeping_version(model, dimension)?;
+            let h = hier_name(d, hierarchy);
+            d.add_subset_elements(&h, name, elements)?;
         }
         Op::PlaceAttribute { dimension, name, after } => {
             dim_mut(model, dimension)?.place_attribute(name, after)?;
@@ -786,6 +795,20 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 model.private_subsets.shift_remove(&key);
             }
         }
+        Op::AddPrivateSubsetElements { user, dimension, hierarchy, name, elements } => {
+            let d = model.dimension(dimension)?.clone();
+            let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
+            for e in elements {
+                d.lookup_in(h, e)?;
+            }
+            let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
+            let sub = model
+                .private_subsets
+                .get_mut(&key)
+                .and_then(|m| m.get_mut(&NameKey::new(name)))
+                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            crate::dimension::add_to_static_subset(sub, elements)?;
+        }
         _ => unreachable!("stage_user_objects is given only its own operations"),
     }
     Ok(())
@@ -944,6 +967,11 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             ensure_chores_dimension(model, effects, cache_limit, now)?;
             track_control_element(model, crate::security::PROCESSES, &process.name, true, effects, cache_limit, now)?;
         }
+        Op::PatchProcess { name, patch } => {
+            let mut p = (**model.process(name)?).clone();
+            patch.apply(&mut p);
+            model.processes.insert(NameKey::new(&p.name), Arc::new(p));
+        }
         Op::DeleteProcess { name } => {
             model
                 .processes
@@ -959,6 +987,14 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             model.chores.insert(NameKey::new(&chore.name), Arc::new(chore.clone()));
             ensure_chores_dimension(model, effects, cache_limit, now)?;
             track_control_element(model, crate::security::CHORES, &chore.name, true, effects, cache_limit, now)?;
+        }
+        Op::PatchChore { name, patch } => {
+            let mut c = (**model.chore(name)?).clone();
+            for t in &patch.add_tasks {
+                model.process(&t.process)?;
+            }
+            patch.apply(&mut c);
+            model.chores.insert(NameKey::new(&c.name), Arc::new(c));
         }
         Op::DeleteChore { name } => {
             model.chores.shift_remove(&NameKey::new(name)).ok_or_else(|| Error::not_found("Chore", name.clone()))?;

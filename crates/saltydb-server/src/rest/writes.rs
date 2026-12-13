@@ -853,6 +853,12 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
         Node::Subset(d, h, sub, owner @ (SubsetOwner::Public | SubsetOwner::Private)) => {
             let mut expression = sub.expression.clone();
             let mut elements = sub.elements.clone();
+            // Elements bound to a static subset, its expression untouched:
+            // appended to the subset as the catalog holds it when the change
+            // lands. (The whole list made here, from this node's copy, put
+            // back what others added meanwhile.)
+            let appends = sub.expression.is_none() && body.get("Expression").is_none();
+            let mut added = Vec::new();
             for (k, v) in body.as_object().into_iter().flatten() {
                 match k.as_str() {
                     "Expression" => match v {
@@ -876,8 +882,9 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
                                 axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect();
                         }
                         for b in v.as_array().into_iter().flatten() {
-                            elements.push(bound_element(b)?);
+                            added.push(bound_element(b)?);
                         }
+                        elements.extend(added.iter().cloned());
                     }
                     "Name" if v.as_str().is_some_and(|n| n.eq_ignore_ascii_case(&sub.name)) => {}
                     "@odata.etag" | "@odata.context" | "Alias" | "Hierarchy@odata.bind" => {}
@@ -885,6 +892,18 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
                 }
             }
             let (dimension, hierarchy, name) = (d.name().to_string(), hier(d, h).name().to_string(), sub.name.clone());
+            if appends && !added.is_empty() {
+                return Ok(match owner {
+                    SubsetOwner::Private => vec![Op::AddPrivateSubsetElements {
+                        user: principal().user.clone(),
+                        dimension,
+                        hierarchy,
+                        name,
+                        elements: added,
+                    }],
+                    _ => vec![Op::AddSubsetElements { dimension, hierarchy, name, elements: added }],
+                });
+            }
             Ok(match owner {
                 SubsetOwner::Private => {
                     let user = principal().user.clone();

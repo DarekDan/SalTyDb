@@ -502,7 +502,9 @@ POST /api/v1/Chores
 * **Tasks:**
   * steps are numbered 0, 1, ... in the order given;
   * a task parameter must be a parameter of its process;
-  * PATCHing `Tasks` appends tasks.
+  * PATCHing `Tasks` appends tasks, to the tasks the chore has when the change lands (on a
+    cluster, tasks and settings changed at once through other nodes stay; a PATCH changes only
+    the settings it gives).
 * **Process deletion.** A process that a chore uses cannot be deleted (`400`, code 70).
 
 ## Debugging

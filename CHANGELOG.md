@@ -4,6 +4,13 @@ What changed in each release, newest first. A release's section here is the text
 release notes on GitHub (`tools/release.ps1` publishes it). What each milestone brought before
 the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
+## Unreleased
+
+### Fixed
+
+- Cluster: elements added to a static subset (public or private) by a `PATCH` are appended to the subset as the catalog holds it when the change lands, by a change of its own (`Op::AddSubsetElements`, `Op::AddPrivateSubsetElements`). (The subset was deleted and made again from the list on the node asked, whose copy can lag the catalog by a heartbeat: elements added at once through other nodes were dropped, though each addition was answered 200.)
+- Cluster: a `PATCH` of a process carries only the properties it gives (`Op::PatchProcess`), and a `PATCH` of a chore, its activation, deactivation and start time only the settings they give and the tasks they append (`Op::PatchChore`), each put into the object as the catalog holds it when the change lands. (The whole process or chore as the node asked had it was sent: a part changed at once through another node was put back.)
+
 ## 0.9.0-beta.23
 
 ### Added

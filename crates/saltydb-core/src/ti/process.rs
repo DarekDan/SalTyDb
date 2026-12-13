@@ -121,6 +121,47 @@ pub struct Process {
     pub variables: Vec<Variable>,
 }
 
+/// The parts of a process a change gives (`None`: kept as they are when
+/// the change lands, so parts changed meanwhile by others stay).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_security_access: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prolog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epilog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<DataSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Vec<Parameter>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<Vec<Variable>>,
+}
+
+impl ProcessPatch {
+    /// The given parts put into `p`.
+    pub fn apply(&self, p: &mut Process) {
+        fn put<T: Clone>(to: &mut T, from: &Option<T>) {
+            if let Some(v) = from {
+                *to = v.clone();
+            }
+        }
+        put(&mut p.has_security_access, &self.has_security_access);
+        put(&mut p.prolog, &self.prolog);
+        put(&mut p.metadata, &self.metadata);
+        put(&mut p.data, &self.data);
+        put(&mut p.epilog, &self.epilog);
+        put(&mut p.data_source, &self.data_source);
+        put(&mut p.parameters, &self.parameters);
+        put(&mut p.variables, &self.variables);
+    }
+}
+
 impl Process {
     pub fn new(name: &str) -> Process {
         Process {

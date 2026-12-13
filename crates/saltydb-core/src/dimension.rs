@@ -660,6 +660,15 @@ pub struct Subset {
     pub elements: Vec<String>,
 }
 
+/// Appends elements to a static subset (a dynamic one is refused).
+pub fn add_to_static_subset(sub: &mut Subset, elements: &[String]) -> Result<()> {
+    if sub.expression.is_some() {
+        return Err(Error::invalid(format!("Subset '{}' is dynamic: elements are added to a static subset", sub.name)));
+    }
+    sub.elements.extend(elements.iter().cloned());
+    Ok(())
+}
+
 impl std::fmt::Debug for Hierarchy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Hierarchy").field("name", &self.name).field("members", &self.members.len()).finish()
@@ -2189,6 +2198,18 @@ impl Dimension {
         }
         h.subsets.insert(key, subset);
         Ok(())
+    }
+
+    /// Appends elements to a static subset as it is now (a dynamic one is
+    /// refused: its elements are what its expression gives).
+    pub fn add_subset_elements(&mut self, hierarchy: &str, name: &str, elements: &[String]) -> Result<()> {
+        let hname = self.hierarchy_or_err(hierarchy)?.name().to_string();
+        for e in elements {
+            self.lookup(&hname, e)?;
+        }
+        let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
+        let sub = h.subsets.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
+        add_to_static_subset(sub, elements)
     }
 
     pub fn remove_subset(&mut self, hierarchy: &str, name: &str) -> Result<()> {

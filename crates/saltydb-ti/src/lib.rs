@@ -25,5 +25,6 @@ pub use run::{
     check, execute, execute_definition, DrillReturn, Env, ErrorLog, Hooks, Outcome, Status, COMMAND_ENVIRONMENT,
 };
 pub use saltydb_core::ti::{
-    Chore, ChoreTask, DataSource, ParamValue, Parameter, Process, SourceValue, VarKind, Variable,
+    Chore, ChorePatch, ChoreTask, DataSource, ParamValue, Parameter, Process, ProcessPatch, SourceValue, VarKind,
+    Variable,
 };

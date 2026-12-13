@@ -701,6 +701,15 @@ pub enum Op {
         hierarchy: String,
         name: String,
     },
+    /// Appends elements to a public static subset, as the subset is when
+    /// the change lands (elements others added meanwhile stay; a list made
+    /// where the change was asked for dropped them).
+    AddSubsetElements {
+        dimension: String,
+        hierarchy: String,
+        name: String,
+        elements: Vec<String>,
+    },
     DeleteAttribute {
         dimension: String,
         name: String,
@@ -833,6 +842,14 @@ pub enum Op {
         hierarchy: String,
         name: String,
     },
+    /// `AddSubsetElements` for a user's private subset.
+    AddPrivateSubsetElements {
+        user: String,
+        dimension: String,
+        hierarchy: String,
+        name: String,
+        elements: Vec<String>,
+    },
     /// Changes a user's data spreading holds on a cube.
     SetHolds {
         user: String,
@@ -858,9 +875,22 @@ pub enum Op {
     DeleteProcess {
         name: String,
     },
+    /// Changes the given parts of a process, as the process is when the
+    /// change lands (parts others changed meanwhile stay; the whole process
+    /// as the asker had it put them back).
+    PatchProcess {
+        name: String,
+        patch: crate::ti::ProcessPatch,
+    },
     /// Creates (or replaces) a chore.
     SetChore {
         chore: crate::ti::Chore,
+    },
+    /// Changes the given settings of a chore and appends tasks, as the
+    /// chore is when the change lands.
+    PatchChore {
+        name: String,
+        patch: crate::ti::ChorePatch,
     },
     DeleteChore {
         name: String,
