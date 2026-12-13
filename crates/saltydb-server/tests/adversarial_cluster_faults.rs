@@ -2932,14 +2932,39 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
 /// They come from two leaders, in either order; here the shard's comes
 /// first (the link to the catalog's leader is down a little longer): its
 /// install waits for the node's catalog to reach the one it was taken
-/// with. The node must end with the cube's cells either way. A run where
-/// the shard's snapshot is not the first to arrive (the node had entries
-/// of its log to apply first, which wait for its catalog) is done again,
-/// and the test fails if no run took the snapshot first.
+/// with. The node must end with the cube's cells either way.
+///
+/// Before the cube is made, every shard's log is purged past what the node
+/// holds by writes to cubes it knows. An entry of a shard's log can reach
+/// the node after it is back although its leader had purged it since: the
+/// leader read it for the node while the node was down and sent it late
+/// (its thread was starved for seconds on a loaded machine). Had that
+/// entry been the new cube's first write, the node would have applied it
+/// first, waiting for its catalog, with the snapshot behind it. Now such
+/// an entry is one the node applies with the catalog it has, and what
+/// follows is the snapshot. A run where the snapshot still is not the
+/// first to arrive is done again, and the test fails if no run took the
+/// snapshot first.
 #[test]
 fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_comes_first() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 0, 30);
+    // A cube on every shard, made and written while every node is up.
+    let shards = fleet.n(0).db().shard_count();
+    let mut known = std::collections::BTreeMap::new();
+    {
+        let a = fleet.n(fleet.leader(None));
+        for k in 0..30 {
+            if known.len() == shards as usize {
+                break;
+            }
+            let name = format!("Known{k}");
+            a.ok_again("POST", "/Cubes", cube(&name));
+            a.ok_again("POST", &format!("/Cubes('{name}')/tm1.Update"), update("R0", "Units", json!(1)));
+            known.entry(fleet.shard(&name)).or_insert(name);
+        }
+    }
+    assert_eq!(known.len(), shards as usize, "no cube on every shard: {known:?}");
     let mut next = 0;
     let mut paths = Vec::new();
     for run in 0..5 {
@@ -2949,6 +2974,24 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
         let away = (0..3).rev().find(|i| *i != cat).unwrap();
         fleet.stop(away);
         let a = fleet.n(cat);
+        // Every shard's log purged on every running node past what the node
+        // holds, by writes it can apply with its catalog (the model has not
+        // changed since it stopped): a write the leaders send it by log now
+        // is one of these, and the new cube's cells come by snapshot.
+        for (shard, base) in &known {
+            let up = fleet.up();
+            let held = up.iter().map(|n| n.db().applied_lsn(Some(*shard))).max().unwrap();
+            for i in 0..12 {
+                a.ok_again(
+                    "POST",
+                    &format!("/Cubes('{base}')/tm1.Update"),
+                    update(&format!("R{i}"), "Units", json!(run * 100 + i)),
+                );
+            }
+            for n in &up {
+                fleet.purged_past(n.me, &format!("shard-{shard}"), held);
+            }
+        }
         // A cube on a shard that another node than the catalog's leader leads.
         let mut made = None;
         for _ in 0..6 {
@@ -2991,9 +3034,17 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
         // (Written as the install begins, before the database takes it; the
         // other once it is installed.) Only these show the shard's snapshot
         // taken first: entries of its log the node still had to apply are
-        // no snapshot. A current snapshot counts only past what the node
-        // held: one it builds itself (every few entries applied) covers no
-        // more than that.
+        // no snapshot. Either counts only past what the node held: a
+        // snapshot from before the cube's first write (one sent before the
+        // last purge, or one the node builds itself every few entries
+        // applied) does not carry its cells.
+        let installing_past = |held: u64| {
+            std::fs::read(group.join("snapshot.installing"))
+                .ok()
+                .and_then(|b| ciborium::from_reader::<Option<openraft::LogId<u64>>, _>(&b[..]).ok())
+                .flatten()
+                .is_some_and(|l| l.index > held)
+        };
         let installed_past = |held: u64| {
             std::fs::read(group.join("snapshot.meta"))
                 .ok()
@@ -3006,12 +3057,14 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
                 .and_then(|(meta, _, _)| meta.last_log_id)
                 .is_some_and(|l| l.index > held)
         };
+        // (Generous: on a loaded machine the leader's next try, the
+        // snapshot's build and its sending take seconds.)
         let began = Instant::now();
         let first = loop {
-            if group.join("snapshot.installing").exists() || installed_past(held) {
+            if installing_past(held) || installed_past(held) {
                 break true;
             }
-            if began.elapsed() > Duration::from_secs(10) {
+            if began.elapsed() > Duration::from_secs(30) {
                 break false;
             }
             std::thread::sleep(Duration::from_millis(25));
