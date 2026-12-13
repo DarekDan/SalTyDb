@@ -208,11 +208,22 @@ fn run(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore, user: &str, security
 
 /// Runs the active chores of a database when they are due, until the
 /// database is dropped. On a cluster, only the catalog node schedules.
-pub fn spawn_scheduler(db: Weak<Database>, logs: Arc<ErrorLogs>, threads: Arc<crate::threads::Threads>) {
+/// Runs the active chores of `db` when they are due, until the database is
+/// gone or `stopping` is set (the server stops: its running work is waited
+/// for, and none is started).
+pub fn spawn_scheduler(
+    db: Weak<Database>,
+    logs: Arc<ErrorLogs>,
+    threads: Arc<crate::threads::Threads>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+) {
     let _ = std::thread::Builder::new().name("saltydb-chores".into()).spawn(move || {
         let mut due: HashMap<String, i64> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_millis(500));
+            if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let Some(db) = db.upgrade() else { return };
             if db.config().sharding.role.as_ref().is_some_and(|r| !r.catalog) {
                 continue;
@@ -230,6 +241,11 @@ pub fn spawn_scheduler(db: Weak<Database>, logs: Arc<ErrorLogs>, threads: Arc<cr
                 // Listed (and cancellable) while it runs.
                 let registration =
                     threads.register(db.name(), "Chore", "Admin", format!("Chore: {}", chore.name), None);
+                // (Asked once listed: a stopping server waits for what is
+                // listed when it stops, and what is listed after sees this.)
+                if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let previous = saltydb_core::cancel::install(Some(registration.info.token.clone()));
                 let result = run(&db, &logs, &chore, "Admin", true);
                 saltydb_core::cancel::install(previous);

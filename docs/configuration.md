@@ -24,7 +24,7 @@ only (by default it uses AVX2 on processors that have it; the results are the sa
 | `MaxRequestBytes` | `67108864` | Largest accepted request body (bytes). Larger requests get `413`. |
 | `RequestBodyIdleSeconds` | `60` | A request whose body stops arriving for this long gets `408` and its connection is closed. `0`: never. |
 | `RequestHeaderSeconds` | `30` | A connection whose request line and headers have not all arrived this long after the request began is closed (also an idle connection kept open between requests). `0`: never. |
-| `ShutdownSeconds` | `30` | How long a stopping server waits for the requests, processes and chores under way before it cancels them (they then have five seconds to end). `0`: it waits for as long as they take. |
+| `ShutdownSeconds` | `30` | How long a stopping server waits for the requests, processes and chores under way before it cancels them (they then have five seconds to end). `0`: it waits for as long as they take. Once the connections are closed no chore starts, and the work still running (chores, processes `RunProcess` started, requests answered later) is waited for again as long before the databases are shut down. |
 | `MaxConnections` | `10000` | Most connections open at once; the ones beyond wait to be accepted until one closes. `0`: no limit. |
 | `DefaultDatabase` | first database | Database served at the unprefixed `/api/v1` path. |
 | `MaxBatchRequests` | `1000` | Maximum number of requests in one `$batch`. |

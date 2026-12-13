@@ -172,6 +172,8 @@ pub struct Registry {
     config: Arc<Config>,
     /// Running requests and chores (`Threads`).
     threads: Arc<crate::threads::Threads>,
+    /// Set when the server stops: no chore is started after it.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     /// Reads first under load.
     pub(crate) admission: Arc<crate::admission::Admission>,
     /// The request threads requests that change data may hold at once:
@@ -193,6 +195,7 @@ impl Registry {
         let mut databases = IndexMap::new();
         let cluster = config.cluster.clone().map(crate::cluster::Cluster::new);
         let threads = Arc::new(crate::threads::Threads::default());
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for dbc in &config.databases {
             let mut dbc = dbc.clone();
             if let Some(c) = &cluster {
@@ -233,7 +236,7 @@ impl Registry {
             );
             let error_logs =
                 Arc::new(crate::process::ErrorLogs::new(dbc.processes.max_error_logs).listing_in(threads.clone()));
-            crate::chore::spawn_scheduler(Arc::downgrade(&db), error_logs.clone(), threads.clone());
+            crate::chore::spawn_scheduler(Arc::downgrade(&db), error_logs.clone(), threads.clone(), stopping.clone());
             databases.insert(
                 NameKey::new(&dbc.name),
                 Arc::new(Hosted {
@@ -272,6 +275,7 @@ impl Registry {
             )),
             config: Arc::new(config.clone()),
             threads,
+            stopping,
             admission: Arc::new(crate::admission::Admission::new(config.server.read_priority)),
             write_threads: Arc::new(tokio::sync::Semaphore::new(write_threads(config.server.request_threads))),
             users: Arc::new(UserLines::new(config.server.max_requests_per_user)),
@@ -373,7 +377,15 @@ impl Registry {
         }
     }
 
+    /// Stops the server's databases: no chore starts any more, the work
+    /// still running (chores, processes `RunProcess` started, requests
+    /// answered later) is waited for, and then the databases are shut
+    /// down. (Work that went on committed after the final sync of the log:
+    /// with a sync mode other than `Always` that was lost, and a chore that
+    /// started then ran against a database being closed. Robustness D2.)
     pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.join_running(Duration::from_secs(self.config.server.shutdown_seconds));
         if let Some(c) = &self.cluster {
             c.stop();
         }
@@ -381,6 +393,33 @@ impl Registry {
             if let Err(e) = h.db.shutdown() {
                 tracing::error!(database = h.db.name(), error = %e, "shutdown failed");
             }
+        }
+    }
+
+    /// Waits for the work running to end: for `wait` (zero: for as long as
+    /// it takes), then it is cancelled and given a moment more.
+    fn join_running(&self, wait: Duration) {
+        let busy = || !self.threads.list().is_empty() || self.databases.values().any(|h| h.jobs.working());
+        let ended_within = |within: Option<Duration>| {
+            let end = within.map(|w| Instant::now() + w);
+            while busy() {
+                if end.is_some_and(|e| Instant::now() >= e) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            true
+        };
+        if ended_within((!wait.is_zero()).then_some(wait)) {
+            return;
+        }
+        tracing::warn!(
+            seconds = wait.as_secs(),
+            "work is still running after the time a stopping server waits: it is cancelled"
+        );
+        self.cancel_running();
+        if !ended_within(Some(Duration::from_secs(5))) {
+            tracing::warn!("work did not end when cancelled: the databases are shut down without it");
         }
     }
 
@@ -1720,6 +1759,11 @@ struct AsyncJobs {
 }
 
 impl AsyncJobs {
+    /// Whether a request answered later is still being worked on.
+    fn working(&self) -> bool {
+        self.jobs.lock().values().any(|j| j.working)
+    }
+
     fn new(retention: Duration, max: usize, memory: usize) -> Self {
         AsyncJobs {
             jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -2350,5 +2394,49 @@ mod access_tests {
         assert_eq!(client("10.1.1.1", &["198.51.100.7, unknown"]), ip("10.1.1.1"));
         assert_eq!(client("10.1.1.1", &["10.3.3.3"]), ip("10.3.3.3"));
         assert!(Network::parse("0.0.0.0/0").unwrap().holds(ip("8.8.8.8")));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    /// A stopping server waits for the work still running (a chore, a
+    /// process `RunProcess` started) before it shuts its databases down,
+    /// and cancels what goes on past `Server.ShutdownSeconds` (robustness
+    /// D2).
+    #[test]
+    fn running_work_is_joined_before_the_databases_shut_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = saltydb_core::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
+        db.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let mut config = Config { databases: vec![db], ..Config::default() };
+        config.server.shutdown_seconds = 1;
+        let registry = Registry::open(&config).unwrap();
+        // Work that ends on its own a moment after the server stops.
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = registry.threads.register("db", "Process", "Admin", "RunProcess: p".into(), None);
+        let flag = ended.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+            drop(work);
+        });
+        registry.shutdown();
+        assert!(ended.load(Ordering::SeqCst), "the databases were shut down while the work ran");
+        worker.join().unwrap();
+        // Work that does not end is cancelled after the time given.
+        let work = registry.threads.register("db", "Chore", "Admin", "Chore: c".into(), None);
+        let token = work.info.token.clone();
+        let worker = std::thread::spawn(move || {
+            while !token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(work);
+        });
+        let started = Instant::now();
+        registry.shutdown();
+        assert!(started.elapsed() >= Duration::from_secs(1), "{:?}", started.elapsed());
+        worker.join().unwrap();
     }
 }
