@@ -196,7 +196,7 @@ fn check_administrators(registry: &Registry) -> Result<(), String> {
         if any_admin && !security.admin_password.is_empty() && security.mode != saltydb_core::SecurityMode::None {
             tracing::warn!(
                 database = db.name(),
-                "Security.AdminPassword is in the configuration although the database has an administrator: it is no longer used, remove it (or give AdminPasswordHash, or SALTYDB_ADMIN_PASSWORD, instead)"
+                "Security.AdminPassword is given although the database has an administrator: it is no longer used, remove it"
             );
         }
         if security.mode == saltydb_core::SecurityMode::None
@@ -207,7 +207,7 @@ fn check_administrators(registry: &Registry) -> Result<(), String> {
         }
         if !any_admin && security.mode != saltydb_core::SecurityMode::OAuth {
             return Err(format!(
-                "database '{}' has no administrator and its configuration gives no password to make one with: set Databases[].Security.AdminPassword, or SALTYDB_ADMIN_PASSWORD (SALTYDB_ADMIN_PASSWORD_FILE) in the environment",
+                "database '{}' has no administrator and its configuration gives no password to make one with: set Databases[].Security.AdminPasswordHash (make it with saltydb --hash-password), or SALTYDB_ADMIN_PASSWORD (SALTYDB_ADMIN_PASSWORD_FILE) in the environment",
                 db.name()
             ));
         }

@@ -55,6 +55,10 @@ pub struct Reply {
     /// Whether a node of a cluster answers the request again once its
     /// catalog has caught up with its leader's (see `dispatch`). Not sent.
     pub(crate) retry: Retry,
+    /// The request was refused for the user's rights (answered `400` as
+    /// the reference server answers, or `403`): written to the audit log.
+    /// Not sent.
+    pub(crate) denied: bool,
 }
 
 /// When a reply is answered again on a node whose catalog was behind.
@@ -72,7 +76,7 @@ pub(crate) enum Retry {
 
 impl Reply {
     pub fn new(status: u16, body: Body) -> Reply {
-        Reply { status, body, headers: Vec::new(), retry: Retry::ByStatus }
+        Reply { status, body, headers: Vec::new(), retry: Retry::ByStatus, denied: status == 403 }
     }
 
     pub fn json(status: u16, v: Value) -> Reply {
@@ -680,7 +684,7 @@ impl From<Error> for Reply {
             Error::NotUpdatable(_) => Reply::error(400, "188", e.to_string()),
             Error::ConsolidationHold(m) => Reply::error(400, "184", m.clone()),
             Error::SpreadConsolidationRule => Reply::error(400, "185", e.to_string()),
-            Error::AccessDenied { code, message } => Reply::error(400, code, message.clone()),
+            Error::AccessDenied { code, message } => Reply { denied: true, ..Reply::error(400, code, message.clone()) },
             Error::TypeMismatch(m) => Reply::error(400, "143", m.clone()),
             Error::WrongArity { .. } => Reply::error(400, "500", e.to_string()),
             Error::Invalid(m) => Reply::error(400, "278", m.clone()),
@@ -1227,6 +1231,13 @@ pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
         _ => None,
     };
     let reply = dispatch_once(db, svc, req);
+    // A refusal of what the user's rights do not allow is written to the
+    // audit log (an access trail lists denials as well as sign-ins).
+    if reply.denied {
+        if let Some(own) = db.database() {
+            crate::auth::audit_refusal(own, &svc.identity.user, req.method, req.path);
+        }
+    }
     match behind {
         Some((cluster, own, from)) if not_found(&reply, req) => {
             cluster.catch_up_catalog(&own);

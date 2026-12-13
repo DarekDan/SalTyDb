@@ -15,6 +15,8 @@ fn start(dir: &std::path::Path) -> String {
         d.storage.sync_mode = SyncMode::Never;
         d.security.mode = mode;
         d.security.admin_password = "admin-pw".into();
+        // (The users these tests make have short passwords.)
+        d.security.password_minimum_length = 0;
         // b takes a's users for its own; a does not take b's.
         if name == "b" {
             d.security.trust_users_of = vec!["A".into()];

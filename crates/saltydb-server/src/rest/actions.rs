@@ -132,7 +132,16 @@ fn check_picklist(
     writes: &[saltydb_core::CellWrite],
 ) -> R<()> {
     match (target, writes) {
-        (Some(at), [w]) if w.coords == at && saltydb_core::picklist::refuses(model, cube, &at, &w.value) => {
+        (Some(at), [w])
+            if w.coords == at
+                && saltydb_core::picklist::refuses(
+                    model,
+                    cube,
+                    &at,
+                    &w.value,
+                    &saltydb_core::security::ElementFilter::new(model, &crate::rest::principal()),
+                ) =>
+        {
             Err(match w.value {
                 CellValue::String(_) => Reply::error(400, "285", "The value is not one of the cell's picklist values."),
                 CellValue::Number(_) => Reply::error(400, "243", "The value is not one of the cell's picklist values."),

@@ -71,7 +71,11 @@ impl Cellset {
             return;
         }
         let Ok(cube) = model.cube(&self.cube) else { return };
-        let Ok(flags) = saltydb_core::mdx::CellFlags::new(model, cube) else { return };
+        // (The picklists the reader may see: a list of a dimension or a
+        // subset is of the elements the reader may read.)
+        let principal = crate::rest::principal();
+        let filter = saltydb_core::security::ElementFilter::new(model, &principal);
+        let Ok(flags) = saltydb_core::mdx::CellFlags::new(model, cube, &filter) else { return };
         if flags.any() {
             let before = cells.bytes();
             cells.fill_flags(|coords| flags.at(coords).unwrap_or((false, None)));

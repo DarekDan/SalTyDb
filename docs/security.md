@@ -30,8 +30,8 @@ user it was made for (see [Application tokens](#application-tokens)).
 * The configured administrator (`AdminUser`, `AdminPassword` or `AdminPasswordHash`) is created at its first login
   while the database has no administrator, and not again afterwards: once it is renamed,
   replaced or deleted, the configured password signs nobody in. Give it as `AdminPasswordHash`
-  (`saltydb --hash-password`), or in the environment, so that the configuration holds no password;
-  a clear `AdminPassword` left in the file after the first login is warned about at start.
+  (`saltydb --hash-password`), sealed, or in the environment: a clear `AdminPassword` in the
+  configuration file is refused at start, and one left after the first login is warned about.
 * A login with a name that is no user's takes the time of one with a wrong password (nothing
   tells a name that exists from one that does not), and the configured administrator's first
   password is compared in constant time.
@@ -54,7 +54,7 @@ user it was made for (see [Application tokens](#application-tokens)).
 * Passwords are stored as Argon2 hashes. `Password` always reads as `null`. A user changes their own
   password and `FriendlyName` (`PATCH ActiveUser` or their `Users('name')`); whether they are enabled, and
   their groups, are for security administrators.
-* **Bootstrapping:** the first Basic login as `AdminUser` with `AdminPassword` creates that user
+* **Bootstrapping:** the first Basic login as `AdminUser` with the password of `AdminPasswordHash` creates that user
   in the `ADMIN` group. Change the password afterwards (`PATCH Users('Admin')`).
 
 ### OAuth / OIDC
@@ -77,9 +77,9 @@ user it was made for (see [Application tokens](#application-tokens)).
 * A token is signed with one of `Algorithms` (`RS256` and `ES256` unless configured), never
   with a shared secret. A token that does not name its key is taken only when the set has one
   key.
-* The user name comes from `UsernameClaim` (falling back to `sub`). The default,
-  `preferred_username`, is a name some providers let their users change: where they do, use a
-  claim they cannot change. A claim inside another is named by a path with dots
+* The user name comes from `UsernameClaim` (falling back to `sub`). The default, `sub`, is the
+  one claim a provider never lets change; a readable name (`preferred_username`, `email`) is one
+  some providers let their users change: name it only where the provider does not. A claim inside another is named by a path with dots
   (`realm_access.roles`); a claim whose own name has dots, as the namespaced claims of Auth0
   have, is named whole.
 * `AutoCreateUsers` creates unknown users on their first request; they have no password.
@@ -155,7 +155,10 @@ Settings by provider. `Issuer` and `JwksUrl` are the `issuer` and `jwks_uri` of 
 discovery document (`<issuer>/.well-known/openid-configuration`); the claims are the ones each
 provider's tokens carry unless its administrator maps others. Each row is a test of
 `single_sign_on` (`crates/saltydb-server/tests`), which signs tokens of that shape with a
-simulated authority.
+simulated authority. The `UsernameClaim` column is the claim with a readable name where the
+provider has one; such a name (Entra ID's `preferred_username`, Keycloak's, an `email`) is one
+some providers let their users or administrators change, so leave the default `sub` unless the
+provider keeps the name fixed.
 
 | Provider | `Issuer` | Key set under the issuer's host | `UsernameClaim` | `GroupsClaim` | Notes |
 | --- | --- | --- | --- | --- | --- |
@@ -220,10 +223,10 @@ it. `ADMIN` has every feature. The cube appears with the security objects.
 
 ### Password policy
 
-`Security.PasswordMinimumLength` refuses shorter passwords (REST `Users`, `AssignClientPassword`).
-`Security.PasswordDenyCommon` refuses the passwords tried first by anyone guessing, whatever
-their length. Neither is on unless configured; for a deployment under a password standard set
-a minimum of 12 or more and turn the deny list on, or better, sign users in through an
+`Security.PasswordMinimumLength` refuses shorter passwords (REST `Users`, `AssignClientPassword`);
+it is 12 unless configured. `Security.PasswordDenyCommon` refuses the passwords tried first by
+anyone guessing, whatever their length; it is off unless configured. For a deployment under a
+password standard turn the deny list on, or better, sign users in through an
 identity provider (`OAuth` mode), whose policy, expiry and second factor then apply: the
 server keeps no history of passwords and expires none itself.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so
@@ -237,8 +240,10 @@ address cost nothing; each one after that holds that address off for that name, 
 then 2, 4 and so on up to 5 minutes, and a login in that time is answered `401` without the
 password being looked at (the right one too). A right password, or 15 minutes without a wrong
 one, starts the count again. Names that are no user's are counted the same, so the answer does
-not tell which names exist. The address is the connection's: behind a reverse proxy every user
-comes from the proxy's address and the count is per name alone. Password checks are also
+not tell which names exist. The address is the connection's, or, behind a reverse proxy named
+in `Server.TrustedProxies`, the client's address the proxy gives in `X-Forwarded-For` (without
+it every user comes from the proxy's address, and one user's guesses hold off everyone's
+logins for that name). The header is read only from the proxies named there. Password checks are also
 limited to as many at once as the machine has cores.
 
 What a sender of logins can use up is bounded too. Requests with credentials wait for their
@@ -247,7 +252,11 @@ cores); past 4,096 waiting, a request is answered `503` with `Retry-After`, and 
 sessions already open are not held up by the line. A refused sign-in is written to the audit
 log with the name that was sent, up to ten a minute for one address; the rest of that minute
 are counted, and the count is written (`490 more sign-ins refused from 10.0.0.1, not written
-one by one`). The table of slowed-down names holds 100,000: full, it lets go of those that
+one by one`). A request refused for its user's rights (a change of the model by a user who
+may not make it, answered `400` as the reference server answers, or a `403`) is written there
+too, with the method and the path (`Refused: POST Groups`), ten a minute for one user and the
+rest counted. The event log's access line of each request (`saltydb::http`) names its user
+(empty before credentials were taken) and the client's address. The table of slowed-down names holds 100,000: full, it lets go of those that
 guessed longest ago, and a hold in force stays.
 
 REST resources are described in [rest-api.md](rest-api.md#users-groups-and-sessions).

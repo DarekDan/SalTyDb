@@ -1290,6 +1290,67 @@ fn logs_documents_and_startup_chores() {
     assert_eq!(v["Cells"][0]["Value"], json!(42), "{v}");
 }
 
+/// Behind a trusted reverse proxy wrong passwords hold off the client that
+/// sent them (the address `X-Forwarded-For` names), not every client of
+/// the proxy; from a sender that is no trusted proxy the header is not
+/// read.
+#[test]
+fn wrong_passwords_hold_off_the_client_behind_a_trusted_proxy() {
+    use base64::Engine;
+    let auth = |pw: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{pw}")));
+    let serve = |dir: &std::path::Path, trusted: Vec<String>| {
+        let mut db = DatabaseConfig::in_dir("db", dir.to_path_buf());
+        db.storage.sync_mode = SyncMode::Never;
+        db.security.mode = saltydb_core::SecurityMode::Basic;
+        db.security.admin_password = ADMIN_PASSWORD.into();
+        let mut config = Config { databases: vec![db], ..Default::default() };
+        config.server.trusted_proxies = trusted;
+        saltydb_server::testkit::serve(&config).api()
+    };
+    let who = |base: &str, pw: &str, client: &str| {
+        send(
+            base,
+            "GET",
+            "ActiveUser",
+            &[("Authorization", auth(pw).as_str()), ("X-Forwarded-For", client)],
+            Value::Null,
+        )
+        .status
+    };
+    for (trusted, other_client_let_in) in
+        [(vec!["10.0.0.0/8".to_string(), "127.0.0.1".to_string()], true), (vec![], false)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve(dir.path(), trusted);
+        assert_eq!(who(&base, ADMIN_PASSWORD, "203.0.113.5"), 200);
+        for _ in 0..6 {
+            assert_eq!(who(&base, "wrong", "198.51.100.7, 10.1.2.3"), 401);
+        }
+        // (The guesser is held off: even the right password is refused.)
+        assert_eq!(who(&base, ADMIN_PASSWORD, "198.51.100.7"), 401);
+        let other = who(&base, ADMIN_PASSWORD, "203.0.113.5");
+        assert_eq!(other == 200, other_client_let_in, "{other}");
+    }
+}
+
+/// Without `PasswordMinimumLength` configured a password has 12 characters
+/// at least (a one-letter password was taken).
+#[test]
+fn a_password_has_twelve_characters_unless_configured() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let admin =
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{ADMIN_PASSWORD}")));
+    let user = |name: &str, pw: &str| {
+        send(&base, "POST", "Users", &[("Authorization", admin.as_str())], json!({ "Name": name, "Password": pw }))
+    };
+    let short = user("ann", "eleven-char");
+    assert_eq!(short.status, 400, "{}", short.text);
+    assert!(short.text.contains("at least 12 characters"), "{}", short.text);
+    assert_eq!(user("ann", "twelve-chars").status, 201);
+}
+
 /// Capabilities (`}Capabilities`) take features away from groups;
 /// OperationsAdmin may read the logs; passwords have a minimum length and
 /// failed logins in a row disable an account.
@@ -1426,7 +1487,10 @@ fn passwords_everyone_tries_first_are_refused_where_asked() {
     assert!(a.text.contains("HasMinorErrors") || a.text.contains("MinorErrors"), "{}", a.text);
 
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| {
+        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.password_minimum_length = 8;
+    });
     let a =
         send(&base, "POST", "Users", &[("Authorization", &admin)], json!({ "Name": "ann", "Password": "password123" }));
     assert_eq!(a.status, 201, "{}", a.text);
@@ -1650,8 +1714,8 @@ fn in_an_hour() -> u64 {
 
 /// Bearer tokens of an identity provider: verified against its published
 /// keys, its issuer and this audience; the user is made at the first
-/// sign-in, with the token's groups that exist here; and the requests of a
-/// token share one session.
+/// sign-in, with the token's groups that exist here, named by its subject;
+/// and the requests of a token share one session.
 #[test]
 fn bearer_tokens_of_an_identity_provider() {
     use base64::Engine;
@@ -1679,7 +1743,7 @@ fn bearer_tokens_of_an_identity_provider() {
         let a = call(auth, "GET", "ActiveUser?$select=Name&$expand=Groups($select=Name)", Value::Null);
         (a.status, a.json())
     };
-    let claims = |user: &str, groups: Value| json!({ "iss": "https://id.example.test", "aud": "cubes", "exp": in_an_hour(), "preferred_username": user, "groups": groups });
+    let claims = |user: &str, groups: Value| json!({ "iss": "https://id.example.test", "aud": "cubes", "exp": in_an_hour(), "sub": user, "preferred_username": format!("{user} (renamed)"), "groups": groups });
     assert_eq!(call(&admin, "POST", "Groups", json!({ "Name": "tide-watchers" })).status, 201);
 
     // Signed in, and made a user, by the token alone.
@@ -1721,11 +1785,10 @@ fn bearer_tokens_of_an_identity_provider() {
     assert_eq!(who(&signed(&stranger, "k1", claims("dana", json!(["ADMIN"])))).0, 401);
     assert_eq!(who("Bearer not.a.token").0, 401);
     let mut nameless = claims("dana", json!([]));
-    nameless.as_object_mut().unwrap().remove("preferred_username");
-    assert_eq!(who(&signed(&key, "k1", nameless.clone())).0, 401);
-    // (Without the name's claim, the subject is the user.)
-    nameless["sub"] = json!("dana");
-    assert_eq!(who(&signed(&key, "k1", nameless)).1["Name"], json!("dana"));
+    nameless.as_object_mut().unwrap().remove("sub");
+    // (The user is the token's subject by default: a name the provider
+    // lets its users change, `preferred_username`, is not taken for it.)
+    assert_eq!(who(&signed(&key, "k1", nameless)).0, 401);
 
     // A disabled user's token is no sign-in.
     assert_eq!(call(&admin, "PATCH", "Users('dana')", json!({ "Enabled": false })).status, 200);
@@ -2052,17 +2115,22 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     for (name, groups) in
         [("boss", json!(["Groups('ADMIN')"])), ("keeper", json!(["Groups('SecurityAdmin')"])), ("kim", json!([]))]
     {
-        let a = call(&admin, "POST", "Users", json!({ "Name": name, "Password": "pw", "Groups@odata.bind": groups }));
+        let a = call(
+            &admin,
+            "POST",
+            "Users",
+            json!({ "Name": name, "Password": "a-long-password", "Groups@odata.bind": groups }),
+        );
         assert_eq!(a.status, 201, "{}", a.text);
     }
-    let keeper = auth("keeper", "pw");
+    let keeper = auth("keeper", "a-long-password");
     let refused =
         |a: Answer, what: &str| assert!(a.status == 403 || a.status == 400, "{what}: {} {}", a.status, a.text);
     // What it may: users and groups that are no administrators'.
     assert_eq!(call(&keeper, "POST", "Groups", json!({ "Name": "Stevedores" })).status, 201);
     let a = call(&keeper, "PATCH", "Users('kim')", json!({ "Groups@odata.bind": ["Groups('Stevedores')"] }));
     assert!(a.status < 300, "{} {}", a.status, a.text);
-    assert!(call(&keeper, "PATCH", "Users('kim')", json!({ "Password": "another" })).status < 300);
+    assert!(call(&keeper, "PATCH", "Users('kim')", json!({ "Password": "another-long-one" })).status < 300);
     assert_eq!(call(&keeper, "POST", "Users('kim')/saltydb.CreateApiToken", json!({ "Name": "t" })).status, 201);
     // What it may not.
     for (who, groups) in [
@@ -2072,7 +2140,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     ] {
         refused(call(&keeper, "PATCH", &format!("Users('{who}')"), json!({ "Groups@odata.bind": groups })), who);
     }
-    refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Password": "mine now" })), "password");
+    refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Password": "mine now, all of it" })), "password");
     refused(call(&keeper, "PATCH", "Users('boss')", json!({ "Enabled": false })), "disable");
     refused(call(&keeper, "POST", "Users('boss')/saltydb.CreateApiToken", json!({ "Name": "t" })), "token");
     refused(call(&keeper, "DELETE", "Users('boss')", Value::Null), "delete");
@@ -2086,7 +2154,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
         "membership as a cell",
     );
     // Nothing of it took: boss signs in as before, keeper is no administrator.
-    assert_eq!(call(&auth("boss", "pw"), "POST", "Dimensions", json!({ "Name": "d1" })).status, 201);
+    assert_eq!(call(&auth("boss", "a-long-password"), "POST", "Dimensions", json!({ "Name": "d1" })).status, 201);
     refused(call(&keeper, "POST", "Dimensions", json!({ "Name": "d2" })), "model change");
     // An administrator still may all of it.
     assert!(call(&admin, "PATCH", "Users('kim')", json!({ "Groups@odata.bind": ["Groups('ADMIN')"] })).status < 300);
@@ -2094,7 +2162,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
     // The configured administrator is made at its first sign-in while there
     // is no administrator, not again once there are others: deleted (by
     // kim, an administrator now), its configured password signs nobody in.
-    let kim = auth("kim", "another");
+    let kim = auth("kim", "another-long-one");
     assert_eq!(call(&kim, "DELETE", "Users('Admin')", Value::Null).status, 204);
     assert_eq!(call(&admin, "GET", "Dimensions", Value::Null).status, 401);
     assert_eq!(call(&kim, "GET", "Users('Admin')", Value::Null).status, 404);
@@ -2114,11 +2182,17 @@ fn sessions_follow_what_their_user_may_do_now() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let as_admin =
         |method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", &admin)], body);
-    let made =
-        as_admin("POST", "Users", json!({ "Name": "bo", "Password": "pw", "Groups@odata.bind": ["Groups('ADMIN')"] }));
+    let made = as_admin(
+        "POST",
+        "Users",
+        json!({ "Name": "bo", "Password": "a-long-password", "Groups@odata.bind": ["Groups('ADMIN')"] }),
+    );
     assert_eq!(made.status, 201, "{}", made.text);
     // bo signs in once; from then on the session's cookie alone.
-    let signed_in = http::get(&format!("{base}/Dimensions")).header("Authorization", &auth("bo", "pw")).call().unwrap();
+    let signed_in = http::get(&format!("{base}/Dimensions"))
+        .header("Authorization", &auth("bo", "a-long-password"))
+        .call()
+        .unwrap();
     let cookie = signed_in.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
     assert!(signed_in.header("Set-Cookie").unwrap().contains("SameSite=Strict"));
     let with_session = |method: &str, path: &str, body: Value| send(&base, method, path, &[("Cookie", &cookie)], body);
@@ -2140,7 +2214,10 @@ fn sessions_follow_what_their_user_may_do_now() {
     assert_eq!(as_admin("PATCH", "Users('bo')", json!({ "Enabled": true })).status, 200);
     assert_eq!(with_session("GET", "Dimensions('d1')", Value::Null).status, 401);
     // Deleted: the same for a session opened since.
-    let again = http::get(&format!("{base}/Dimensions")).header("Authorization", &auth("bo", "pw")).call().unwrap();
+    let again = http::get(&format!("{base}/Dimensions"))
+        .header("Authorization", &auth("bo", "a-long-password"))
+        .call()
+        .unwrap();
     let cookie = again.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
     let with_session = |path: &str| send(&base, "GET", path, &[("Cookie", &cookie)], Value::Null);
     assert_eq!(with_session("Dimensions('d1')").status, 200);
@@ -2159,13 +2236,16 @@ fn async_results_and_documents_are_not_everyones() {
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
-    let (admin, other) = (auth("Admin", ADMIN_PASSWORD), auth("ada", "pw"));
+    let (admin, other) = (auth("Admin", ADMIN_PASSWORD), auth("ada", "a-long-password"));
     let as_user = |who: &str, method: &str, path: &str, extra: &[(&str, &str)], body: Value| {
         let mut headers = vec![("Authorization", who)];
         headers.extend_from_slice(extra);
         send(&base, method, path, &headers, body)
     };
-    assert_eq!(as_user(&admin, "POST", "Users", &[], json!({ "Name": "ada", "Password": "pw" })).status, 201);
+    assert_eq!(
+        as_user(&admin, "POST", "Users", &[], json!({ "Name": "ada", "Password": "a-long-password" })).status,
+        201
+    );
     let started = as_user(&admin, "GET", "Users", &[("Prefer", "respond-async")], Value::Null);
     assert_eq!(started.status, 202, "{}", started.text);
     let location = started.location.expect("location");
@@ -3594,6 +3674,48 @@ fn sign_ins_are_in_the_audit_log() {
     assert!(has("Admin", "Sign-in refused (a password) from 127.0.0.1"), "{lines:#?}");
     assert!(has("nobody", "Sign-in refused"), "{lines:#?}");
     assert!(has("Admin", "Signed out"), "{lines:#?}");
+}
+
+/// A request refused for its user's rights is in the audit log, with what
+/// was asked: one answered `400` as the reference server answers (a change
+/// of the model by a user who may not), and one answered `403` (an
+/// administrator's act as a user it may not act as).
+#[test]
+fn refused_requests_are_in_the_audit_log() {
+    use base64::Engine;
+    let auth = |user: &str, pw: &str| {
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
+    };
+    let admin = auth("Admin", ADMIN_PASSWORD);
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let call = |who: &[(&str, &str)], method: &str, path: &str, body: Value| send(&base, method, path, who, body);
+    let as_admin = [("Authorization", admin.as_str())];
+    let a = call(&as_admin, "POST", "Users", json!({ "Name": "wren", "Password": "a-long-password" }));
+    assert_eq!(a.status, 201, "{}", a.text);
+    let wren = auth("wren", "a-long-password");
+    let a = call(&[("Authorization", wren.as_str())], "POST", "Groups", json!({ "Name": "kites" }));
+    assert_eq!(a.status, 400, "{}", a.text);
+    let a = call(
+        &[("Authorization", admin.as_str()), (saltydb_server::compat::IMPERSONATE_HEADER, "Admin")],
+        "GET",
+        "Cubes",
+        Value::Null,
+    );
+    assert_eq!(a.status, 403, "{}", a.text);
+    let a = call(&as_admin, "GET", "AuditLogEntries?$filter=ObjectType%20eq%20'Request'", Value::Null);
+    let lines: Vec<String> = a.json()["value"]
+        .as_array()
+        .map(|v| {
+            v.iter()
+                .map(|e| {
+                    format!("{} | {}", e["UserName"].as_str().unwrap_or(""), e["Description"].as_str().unwrap_or(""))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(lines.iter().any(|l| l == "wren | Refused: POST Groups"), "{lines:#?} {}", a.text);
+    assert!(lines.iter().any(|l| l == "Admin | Refused: act as Admin"), "{lines:#?}");
 }
 
 /// The caches of all cubes together stay within `Server.CacheMemoryMb`:

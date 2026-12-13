@@ -241,7 +241,7 @@ impl<'a> Evaluator<'a> {
         // is asked whether a rule gives it.)
         let compiled = self.model.compiled_rules(cube);
         let with_flags = self.opts.cell_flags;
-        let picklists = with_flags.then(|| crate::picklist::Sources::new(self.model, cube)).flatten();
+        let picklists = with_flags.then(|| crate::picklist::Sources::new(self.model, cube, self.filter)).flatten();
         // The dimensions, for the types of the cells' elements (a table of
         // every element's type was made per query: 2.2 ms for a grid of 20
         // cells in a cube over a dimension of a million elements).
@@ -416,7 +416,10 @@ impl<'a> Evaluator<'a> {
         // A large grid's cells are made on the cores other work leaves
         // free (as many went to making them, on one thread, as to reading
         // their values on several: 37 of 78 ms for a million cells).
-        let busy = (out_total >= GRID_CELLS_PARALLEL).then(crate::cube::take_threads);
+        // (Not where cells have picklists: a list of a dimension or a subset
+        // is worked out with the request's element security, which keeps
+        // what it learns unshared and is asked on the request's thread.)
+        let busy = (out_total >= GRID_CELLS_PARALLEL && picklists.is_none()).then(crate::cube::take_threads);
         let threads = busy.as_ref().map_or(1, |b| b.0.min(out_total / 16_384).max(1));
         let per = out_total.div_ceil(threads).max(1);
         let parts: Vec<Result<Beside>> = if threads > 1 {
@@ -693,7 +696,8 @@ impl<'a> Evaluator<'a> {
             s
         };
         let compiled = self.model.compiled_rules(cube);
-        let picklists = self.opts.cell_flags.then(|| crate::picklist::Sources::new(self.model, cube)).flatten();
+        let picklists =
+            self.opts.cell_flags.then(|| crate::picklist::Sources::new(self.model, cube, self.filter)).flatten();
         let n = n.max(1);
         let mut flat: Vec<ElementId> = Vec::with_capacity(read_total * n);
         let mut read: Vec<CellValue> = Vec::with_capacity(read_total);
@@ -968,7 +972,7 @@ impl<'a> Evaluator<'a> {
         let is_null = is_null && !(rule_derived && undefvals);
         let picklist = match (&element_coords, self.cube) {
             (Some(ids), Some(cube)) if self.opts.cell_flags && crate::picklist::has_sources(self.model, cube) => {
-                crate::picklist::picklist(self.model, cube, ids)
+                crate::picklist::picklist(self.model, cube, ids, self.filter)
             }
             _ => None,
         };

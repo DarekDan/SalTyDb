@@ -102,7 +102,9 @@ reference server), `CODEW`, `CHARW`, and the date functions `DAYNO`, `DATE`, `DA
 the reference server either (it rejects them in rules). `!Dim` is the current element's name (dimension
 names may contain spaces: `!Company Code`; in a statement wrapped across lines the name may
 follow the `!` on the next line). A function with too few or too many arguments, or with text for
-a number (or a number for text) as one, does not compile.
+a number (or a number for text) as one, does not compile; nor does an operator given text where
+it takes a number (`'a' + 1`, `!Month = 'Jan'`: text is compared with `@=`) or a number where it
+takes text (`'a' | 1`, `1 @= 'x'`).
 
 TM1 compatibility details (checked against the reference server):
 

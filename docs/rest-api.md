@@ -224,7 +224,9 @@ Cells report `HasPicklist` and `PicklistValues` (select them in the cellset `$ex
 picklist comes from the `}PickList_<cube>` control cube (the cube's dimensions plus `}PickList`
 with element `Value`) when it defines one for the cell, otherwise from the `Picklist` attribute of
 the first coordinate element that has one. Definitions: `static:A:B` (the character after
-`static` is the separator), `dimension:Dim`, `subset:Dim:Subset`. A value
+`static` is the separator), `dimension:Dim`, `subset:Dim:Subset`. A list of a dimension or a
+subset offers the elements the user who asks may read (element security applies, to a dynamic
+subset's query too), and a value one may not read is refused as one not in the list. A value
 written to such a cell that is not in its list is refused (`tm1.Update`, `tm1.UpdateCells`: `285`
 for text, `243` for a number; through a cellset `278 ValueNotInPickList`); an empty value is taken,
 and what a process writes is not asked. (The reference server did not report picklists for

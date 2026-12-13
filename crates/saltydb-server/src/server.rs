@@ -157,6 +157,8 @@ pub struct Registry {
     secure_cookies: bool,
     /// Origins other than the server's own whose pages may change things.
     allowed_origins: Vec<String>,
+    /// `Server.TrustedProxies`.
+    trusted_proxies: Vec<Network>,
     /// `Server.CompressResponses`.
     compress_responses: bool,
     /// Brotli's quality (`Server.BrotliQuality`).
@@ -170,6 +172,8 @@ pub struct Registry {
     config: Arc<Config>,
     /// Running requests and chores (`Threads`).
     threads: Arc<crate::threads::Threads>,
+    /// Set when the server stops: no chore is started after it.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     /// Reads first under load.
     pub(crate) admission: Arc<crate::admission::Admission>,
     /// The request threads requests that change data may hold at once:
@@ -191,6 +195,7 @@ impl Registry {
         let mut databases = IndexMap::new();
         let cluster = config.cluster.clone().map(crate::cluster::Cluster::new);
         let threads = Arc::new(crate::threads::Threads::default());
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for dbc in &config.databases {
             let mut dbc = dbc.clone();
             if let Some(c) = &cluster {
@@ -231,7 +236,7 @@ impl Registry {
             );
             let error_logs =
                 Arc::new(crate::process::ErrorLogs::new(dbc.processes.max_error_logs).listing_in(threads.clone()));
-            crate::chore::spawn_scheduler(Arc::downgrade(&db), error_logs.clone(), threads.clone());
+            crate::chore::spawn_scheduler(Arc::downgrade(&db), error_logs.clone(), threads.clone(), stopping.clone());
             databases.insert(
                 NameKey::new(&dbc.name),
                 Arc::new(Hosted {
@@ -260,6 +265,7 @@ impl Registry {
                 .iter()
                 .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
                 .collect(),
+            trusted_proxies: config.server.trusted_proxies.iter().filter_map(|p| Network::parse(p)).collect(),
             compress_responses: config.server.compress_responses,
             brotli_quality: config.server.brotli_quality.min(11),
             http_port: config.server.port,
@@ -269,6 +275,7 @@ impl Registry {
             )),
             config: Arc::new(config.clone()),
             threads,
+            stopping,
             admission: Arc::new(crate::admission::Admission::new(config.server.read_priority)),
             write_threads: Arc::new(tokio::sync::Semaphore::new(write_threads(config.server.request_threads))),
             users: Arc::new(UserLines::new(config.server.max_requests_per_user)),
@@ -370,7 +377,15 @@ impl Registry {
         }
     }
 
+    /// Stops the server's databases: no chore starts any more, the work
+    /// still running (chores, processes `RunProcess` started, requests
+    /// answered later) is waited for, and then the databases are shut
+    /// down. (Work that went on committed after the final sync of the log:
+    /// with a sync mode other than `Always` that was lost, and a chore that
+    /// started then ran against a database being closed. Robustness D2.)
     pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.join_running(Duration::from_secs(self.config.server.shutdown_seconds));
         if let Some(c) = &self.cluster {
             c.stop();
         }
@@ -378,6 +393,33 @@ impl Registry {
             if let Err(e) = h.db.shutdown() {
                 tracing::error!(database = h.db.name(), error = %e, "shutdown failed");
             }
+        }
+    }
+
+    /// Waits for the work running to end: for `wait` (zero: for as long as
+    /// it takes), then it is cancelled and given a moment more.
+    fn join_running(&self, wait: Duration) {
+        let busy = || !self.threads.list().is_empty() || self.databases.values().any(|h| h.jobs.working());
+        let ended_within = |within: Option<Duration>| {
+            let end = within.map(|w| Instant::now() + w);
+            while busy() {
+                if end.is_some_and(|e| Instant::now() >= e) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            true
+        };
+        if ended_within((!wait.is_zero()).then_some(wait)) {
+            return;
+        }
+        tracing::warn!(
+            seconds = wait.as_secs(),
+            "work is still running after the time a stopping server waits: it is cancelled"
+        );
+        self.cancel_running();
+        if !ended_within(Some(Duration::from_secs(5))) {
+            tracing::warn!("work did not end when cancelled: the databases are shut down without it");
         }
     }
 
@@ -628,6 +670,8 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
     let peer = req.extensions().get::<axum::extract::ConnectInfo<crate::tls::Peer>>().map(|c| c.0 .0.ip());
+    let peer = peer.map(|p| client_address(p, &headers, &registry.trusted_proxies));
+    let mut access = Access { started, user: String::new(), client: peer };
     let coding = if registry.compress_responses { response_coding(&headers, registry.brotli_quality) } else { None };
     // The sandbox header names the sandbox as `!sandbox=<name>` does.
     let query = match headers.get(crate::compat::SANDBOX_HEADER).and_then(|v| v.to_str().ok()) {
@@ -648,7 +692,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     let body = req.into_body();
     if cross_site(&method, &headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "a request from a page of another site (its Origin) is refused");
-        return log_response(discarding(body, response_of(&refused)).await, &method, &raw_path, started);
+        return log_response(discarding(body, response_of(&refused)).await, &method, &raw_path, &access);
     }
     let response = match percent_decode(&raw_path, false) {
         Err(e) => discarding(body, response_of(&Reply::error(400, "278", e.to_string()))).await,
@@ -664,7 +708,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 let (identity, new_session) = match authenticate(hosted, &headers, peer).await {
                     crate::auth::Outcome::Allowed { identity, new_session } => (identity, new_session),
                     crate::auth::Outcome::Denied(reply) => {
-                        return log_response(discarding(body, response_of(&reply)).await, &method, &raw_path, started)
+                        return log_response(discarding(body, response_of(&reply)).await, &method, &raw_path, &access)
                     }
                 };
                 // A document's content goes to a file as it arrives (not
@@ -674,7 +718,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         let upload = Upload(file);
                         if let Err(e) = receive_into(body, &upload.0, registry.body_idle).await {
                             if e.kind() == std::io::ErrorKind::TimedOut {
-                                return log_response(closing(response_of(&stalled())), &method, &raw_path, started);
+                                return log_response(closing(response_of(&stalled())), &method, &raw_path, &access);
                             }
                             return log_response(
                                 closing(response_of(&Reply::error(
@@ -684,7 +728,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                                 ))),
                                 &method,
                                 &raw_path,
-                                started,
+                                &access,
                             );
                         }
                         (axum::body::Bytes::new(), Some(upload))
@@ -692,7 +736,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                     None => match receive(body, registry.max_request_bytes, registry.body_idle).await {
                         Ok(b) => (b, None),
                         Err(Receive::Stalled) => {
-                            return log_response(closing(response_of(&stalled())), &method, &raw_path, started)
+                            return log_response(closing(response_of(&stalled())), &method, &raw_path, &access)
                         }
                         Err(Receive::TooLarge) => {
                             // (The rest of the body is not read: see `closing`.)
@@ -700,11 +744,12 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                                 closing(response_of(&Reply::error(413, "278", "request body too large"))),
                                 &method,
                                 &raw_path,
-                                started,
+                                &access,
                             );
                         }
                     },
                 };
+                access.user.clone_from(&identity.user);
                 let session = new_session.clone().or_else(|| crate::auth::session_id(&headers));
                 let mut response = if let Some(id) = async_id(resource) {
                     let asker = Asker { user: &identity.user, principal: principal_of(&hosted.db, &identity.user) };
@@ -770,7 +815,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
             }
         },
     };
-    log_response(response, &method, &raw_path, started)
+    log_response(response, &method, &raw_path, &access)
 }
 
 /// A request body received into a file, removed when the request is done
@@ -967,9 +1012,87 @@ impl Turns {
     }
 }
 
-fn log_response(response: Response<AxumBody>, method: &str, path: &str, started: Instant) -> Response<AxumBody> {
-    tracing::info!(target: "saltydb::http", method, path, status = response.status().as_u16(), elapsed_us = started.elapsed().as_micros() as u64, "request");
+/// What the access line tells of a request beside its method and path:
+/// when it began, who sent it (empty before it is known, or when it is
+/// nobody's) and from where.
+struct Access {
+    started: Instant,
+    user: String,
+    client: Option<std::net::IpAddr>,
+}
+
+fn log_response(response: Response<AxumBody>, method: &str, path: &str, access: &Access) -> Response<AxumBody> {
+    let client = access.client.map(|c| c.to_string()).unwrap_or_default();
+    tracing::info!(target: "saltydb::http", method, path, user = access.user.as_str(), client = client.as_str(), status = response.status().as_u16(), elapsed_us = access.started.elapsed().as_micros() as u64, "request");
     response
+}
+
+/// An address, or a network of addresses (`address/bits`), of
+/// `Server.TrustedProxies`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Network {
+    address: std::net::IpAddr,
+    bits: u8,
+}
+
+impl Network {
+    pub fn parse(text: &str) -> Option<Network> {
+        let text = text.trim();
+        let (address, bits) = match text.split_once('/') {
+            Some((a, b)) => (a.parse::<std::net::IpAddr>().ok()?, Some(b.parse::<u8>().ok()?)),
+            None => (text.parse::<std::net::IpAddr>().ok()?, None),
+        };
+        let most = if address.is_ipv4() { 32 } else { 128 };
+        let bits = bits.unwrap_or(most);
+        (bits <= most).then_some(Network { address, bits })
+    }
+
+    fn holds(&self, ip: std::net::IpAddr) -> bool {
+        // (An IPv4 address as an IPv6 one, `::ffff:a.b.c.d`, is that address.)
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        let prefix = |a: u128, b: u128, width: u32| {
+            let shift = width - u32::from(self.bits);
+            shift >= width || a >> shift == b >> shift
+        };
+        match (self.address, ip) {
+            (std::net::IpAddr::V4(n), std::net::IpAddr::V4(a)) => {
+                prefix(u128::from(u32::from(n)), u128::from(u32::from(a)), 32)
+            }
+            (std::net::IpAddr::V6(n), std::net::IpAddr::V6(a)) => prefix(u128::from(n), u128::from(a), 128),
+            _ => false,
+        }
+    }
+}
+
+/// The client a request is from: the connection's address, or, where that
+/// is a trusted proxy's, the last address of `X-Forwarded-For` that is not
+/// a trusted proxy's (each proxy appends the address it was reached from:
+/// the addresses before the last untrusted one are the client's word). An
+/// entry that is no address ends the walk at the hop before it.
+fn client_address(peer: std::net::IpAddr, headers: &HeaderMap, trusted: &[Network]) -> std::net::IpAddr {
+    let is_trusted = |ip: std::net::IpAddr| trusted.iter().any(|n| n.holds(ip));
+    if !is_trusted(peer) {
+        return peer;
+    }
+    let hops: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect();
+    let mut client = peer;
+    for hop in hops.iter().rev() {
+        let Ok(ip) = hop.parse::<std::net::IpAddr>() else { break };
+        client = ip;
+        if !is_trusted(ip) {
+            break;
+        }
+    }
+    client
 }
 
 /// `_async('<id>')` → `<id>`.
@@ -1636,6 +1759,11 @@ struct AsyncJobs {
 }
 
 impl AsyncJobs {
+    /// Whether a request answered later is still being worked on.
+    fn working(&self) -> bool {
+        self.jobs.lock().values().any(|j| j.working)
+    }
+
     fn new(retention: Duration, max: usize, memory: usize) -> Self {
         AsyncJobs {
             jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -2167,5 +2295,148 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         receive_into(body(&["all ", "of it"], true), &file, idle).await.unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "all of it");
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// What a test's subscriber writes.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Written {
+        type Writer = Written;
+        fn make_writer(&'a self) -> Written {
+            self.clone()
+        }
+    }
+
+    /// The access line of a request names its user once it is known, and
+    /// none before (security R3).
+    #[test]
+    fn the_access_line_names_the_user() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = saltydb_core::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
+        db.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        db.security.mode = saltydb_core::SecurityMode::Basic;
+        db.security.admin_password = "admin-password".into();
+        let registry = Arc::new(Registry::open(&Config { databases: vec![db], ..Config::default() }).unwrap());
+        let app = crate::router(registry);
+        let written = Written::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(written.clone()).with_ansi(false).finish();
+        let basic =
+            |pw: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{pw}")));
+        tracing::subscriber::with_default(subscriber, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                for pw in ["admin-password", "wrong"] {
+                    let request = Request::builder()
+                        .uri("/api/v1/Cubes")
+                        .header(header::AUTHORIZATION, basic(pw))
+                        .body(AxumBody::empty())
+                        .unwrap();
+                    let _ = app.clone().oneshot(request).await.unwrap();
+                }
+            });
+        });
+        let text = String::from_utf8(written.0.lock().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("saltydb::http")).collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].contains("user=\"Admin\"") || lines[0].contains("user=Admin"), "{}", lines[0]);
+        assert!(lines[0].contains("status=200"), "{}", lines[0]);
+        assert!(lines[1].contains("user=\"\"") || lines[1].contains("user= "), "{}", lines[1]);
+        assert!(lines[1].contains("status=401"), "{}", lines[1]);
+    }
+
+    /// The client behind trusted proxies: the last address of
+    /// `X-Forwarded-For` no trusted proxy has; the header is not read from
+    /// a sender that is no trusted proxy (security M10).
+    #[test]
+    fn the_client_is_found_behind_trusted_proxies() {
+        let trusted: Vec<Network> =
+            ["10.0.0.0/8", "192.0.2.1", "fd00::/8"].iter().filter_map(|n| Network::parse(n)).collect();
+        assert_eq!(trusted.len(), 3);
+        for bad in ["10.0.0.0/33", "proxy", "::/129", "10.0.0.1/x"] {
+            assert!(Network::parse(bad).is_none(), "{bad}");
+        }
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let with = |forwarded: &[&str]| {
+            let mut h = HeaderMap::new();
+            for f in forwarded {
+                h.append("x-forwarded-for", HeaderValue::from_str(f).unwrap());
+            }
+            h
+        };
+        let client = |peer: &str, forwarded: &[&str]| client_address(ip(peer), &with(forwarded), &trusted);
+        assert_eq!(client("10.1.1.1", &["198.51.100.7"]), ip("198.51.100.7"));
+        assert_eq!(client("10.1.1.1", &["6.6.6.6, 198.51.100.7, 10.2.2.2"]), ip("198.51.100.7"));
+        assert_eq!(client("10.1.1.1", &["6.6.6.6", "198.51.100.7, 192.0.2.1"]), ip("198.51.100.7"));
+        assert_eq!(client("::ffff:10.1.1.1", &["198.51.100.7"]), ip("198.51.100.7"));
+        assert_eq!(client("fd12::1", &["2001:db8::5"]), ip("2001:db8::5"));
+        // Not from a trusted proxy: the header is anyone's word.
+        assert_eq!(client("203.0.113.9", &["198.51.100.7"]), ip("203.0.113.9"));
+        // No header, or one that is no address: the proxy, or the hop before.
+        assert_eq!(client("10.1.1.1", &[]), ip("10.1.1.1"));
+        assert_eq!(client("10.1.1.1", &["198.51.100.7, unknown"]), ip("10.1.1.1"));
+        assert_eq!(client("10.1.1.1", &["10.3.3.3"]), ip("10.3.3.3"));
+        assert!(Network::parse("0.0.0.0/0").unwrap().holds(ip("8.8.8.8")));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    /// A stopping server waits for the work still running (a chore, a
+    /// process `RunProcess` started) before it shuts its databases down,
+    /// and cancels what goes on past `Server.ShutdownSeconds` (robustness
+    /// D2).
+    #[test]
+    fn running_work_is_joined_before_the_databases_shut_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = saltydb_core::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
+        db.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let mut config = Config { databases: vec![db], ..Config::default() };
+        config.server.shutdown_seconds = 1;
+        let registry = Registry::open(&config).unwrap();
+        // Work that ends on its own a moment after the server stops.
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = registry.threads.register("db", "Process", "Admin", "RunProcess: p".into(), None);
+        let flag = ended.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+            drop(work);
+        });
+        registry.shutdown();
+        assert!(ended.load(Ordering::SeqCst), "the databases were shut down while the work ran");
+        worker.join().unwrap();
+        // Work that does not end is cancelled after the time given.
+        let work = registry.threads.register("db", "Chore", "Admin", "Chore: c".into(), None);
+        let token = work.info.token.clone();
+        let worker = std::thread::spawn(move || {
+            while !token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(work);
+        });
+        let started = Instant::now();
+        registry.shutdown();
+        assert!(started.elapsed() >= Duration::from_secs(1), "{:?}", started.elapsed());
+        worker.join().unwrap();
     }
 }

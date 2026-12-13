@@ -378,6 +378,36 @@ fn function_arguments_are_counted() {
     }
 }
 
+/// An operator takes numbers or text, not either: text given to a number's
+/// operator, or a number to a text's, does not compile (it was worked out
+/// with the text as 0, or the number as its text).
+#[test]
+fn operators_take_numbers_or_text() {
+    let db = filled();
+    let m = db.model();
+    let check = |text: &str| saltydb_core::rules::check(text, &m, m.cube("C").unwrap());
+    for refused in [
+        "['w'] = N: 'a' + 1;",
+        "['w'] = N: 2 * !M;",
+        "['w'] = N: IF(!M = 'v', 1, 2);",
+        "['w'] = N: IF(1 < 'b', 1, 2);",
+        "['s'] = S: 'a' | 1;",
+        "['w'] = N: IF(2 @= 'x', 1, 2);",
+        "['w'] = N: IF(1 & 'x', 1, 2);",
+    ] {
+        let errors = check(refused);
+        assert!(errors.iter().any(|e| e.message.contains("must be")), "{refused}: {errors:?}");
+    }
+    for taken in [
+        "['w'] = N: ['v'] + 1;",
+        "['w'] = N: IF(!M @= 'v', 1, 2);",
+        "['s'] = S: 'a' | !M | DB('C', !A, 's');",
+        "['w'] = N: IF(['v'] = 0 % ['v'] > 1, 1, 2);",
+    ] {
+        assert!(check(taken).is_empty(), "{taken}: {:?}", check(taken));
+    }
+}
+
 /// ISLEAF in a text rule tells leaves from totals.
 #[test]
 fn isleaf_in_a_text_rule() {

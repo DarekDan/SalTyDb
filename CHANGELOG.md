@@ -8,6 +8,9 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
+- Rules: an operator given text where it takes a number (`'a' + 1`, `!Month = 'Jan'`, where text is compared with `@=`) or a number where it takes text (`'a' | 1`, `1 @= 'x'`) does not compile, as on the reference server. (It compiled, and was worked out with the text as 0, or the number as its text.)
+- Picklists: a list given as `dimension:Dim` or `subset:Dim:Subset` offers the elements the asking user may read, a dynamic subset's query worked out with the user's element security too, and a value written to such a cell that the user may not read is refused as one not in the list. (Every element of the dimension or subset was offered to every user, the hidden ones among them.)
+- Server: a stopping server starts no chore once its connections are closed, and waits for the work still running (chores, processes `RunProcess` started, requests answered later) before it shuts the databases down, cancelling it after `Server.ShutdownSeconds`. (The databases were shut down while that work went on: what it committed after the final sync of the log was lost unless the sync mode was `Always`, and a chore could start against a database being closed.)
 - Clusters: after a transaction that wrote cubes of several shards (a process, an atomic batch), the reads through the node that ran it wait for the commit on each shard: by the commit's log position, or, when a shard's commit got no answer (its leader finishes it), until the node's copy no longer holds the transaction prepared. (The node's reads of those shards went to their leaders for two seconds and then to its own copies: a decision or commit that took longer, as under heavy load, let a copy that had not applied the commit, and had not yet heard of it from its leader, answer as before the transaction.)
 - Rules: a total kept over a numeric rule that reads a text rule's cell (a points rule over a band of text worked out from a score) follows writes to what the text rule reads, read alone, in a slice or through `DB` from another cube (it kept the value from before the write: the cells the text rule reads were not followed).
 - Rules: a total kept over a rule that reads a cell of its own cube only inside a `DB` argument (a flag choosing which element to look up, a `STET` there) follows writes to that cell (it stayed as it was: cells read inside `DB` arguments were not among the cells the statement reads).
@@ -24,6 +27,14 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 - Libraries: rustls 0.23.49 (still with the ring provider), ureq 3.6.0, openraft 0.9.26 at the least.
 - Authentication: jsonwebtoken 12, which leaves its cryptography to a provider of the program's choosing: the server's own (`jwt::PROVIDER`), over ring as for TLS, signs the session tokens and checks an identity provider's bearer tokens (every algorithm as before). The crate's own providers (aws-lc-rs, or the RustCrypto crates) are not built, and its PEM reading is left out.
+- Security: a clear `AdminPassword` in the configuration file is refused at start, with the fix named: give `AdminPasswordHash` (made with `saltydb --hash-password`), seal the password (`saltydb --seal`), or set `SALTYDB_ADMIN_PASSWORD` in the environment. (It was taken and warned about once the administrator existed; anyone who read the file learned the first password.)
+- Security: `OAuth.UsernameClaim` is `sub` by default (it was `preferred_username`): the subject is the one claim a provider never lets change, where a readable name some providers let their users change would sign one user in as another. Name `preferred_username` or `email` only where the provider does not let it change.
+- Security: `PasswordMinimumLength` is 12 by default (it was 0, any length): passwords set over REST and by processes shorter than that are refused.
+
+### Added
+
+- Security: `Server.TrustedProxies` names the reverse proxies in front of the server (addresses or `address/bits` networks); a request from one of them is taken as from the client its `X-Forwarded-For` names. Wrong passwords then hold off that client, not every user behind the proxy, and the audit log and the access line name the client's address. The header is never read from anyone else.
+- Security: requests refused for their user's rights (a change of the model by a user who may not make it, answered `400` as the reference server answers, or a `403`, an administrator acting as a user it may not act as among them) are written to the audit log with the method and the path (`Refused: POST Groups`), ten a minute for one user and the rest counted. The access line of each request in the event log names its user and the client's address.
 
 ## 0.9.0-beta.23
 
