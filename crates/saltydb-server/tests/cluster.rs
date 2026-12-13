@@ -920,19 +920,57 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     let shard_of = |n: &Node, s: u32| -> Value {
         status(n)["Groups"].as_array().unwrap().iter().find(|g| g["Shard"] == json!(s)).cloned().unwrap_or(Value::Null)
     };
-    // Shard 1 is placed on b, c and a, and its group was started by b,
-    // which leads it; the node added takes b's replica of it (see
-    // `Cluster::add_node`).
-    wait_until("node b leads shard 1", || shard_of(&nodes[1], 1)["LedHere"] == json!(true));
-    let on_shard_1 = ["C0", "C1", "C2", "C3", "C4", "C5"]
-        .into_iter()
-        .find(|c| nodes[1].db().model().cube(c).unwrap().shard() == 1)
-        .expect("a cube on shard 1");
+    // Every shard is placed on a, b and c; the node added takes c's replica
+    // of shard 0 and b's of shard 1 (see `Cluster::add_node`). b is made the
+    // leader of shard 1 (the leader gives its replica up) and a the leader
+    // of shard 0 (c's member is a follower voted out). (Whoever led them
+    // before: b started shard 1's group, but lost it to an election now and
+    // then, and the test waited for b to lead it until it gave up.) Shard 1
+    // is handed to c first, so the hand-over to b is always made.
+    let lead = |nodes: &[Node], leader: usize, shard: u32| {
+        let others: Vec<usize> = (0..3).filter(|i| *i != leader).collect();
+        let hold = |held: bool| {
+            for i in &others {
+                nodes[*i].registry.cluster().unwrap().hold_group("SalTyDB", shard, held).unwrap();
+            }
+        };
+        hold(true);
+        wait_until("the chosen node leads the shard", || shard_of(&nodes[leader], shard)["LedHere"] == json!(true));
+        hold(false);
+        let name = json!(["a", "b", "c"][leader]);
+        wait_until("the others follow the chosen leader", || {
+            others.iter().all(|i| {
+                let g = shard_of(&nodes[*i], shard);
+                g["Leader"] == name && g["Term"] == shard_of(&nodes[leader], shard)["Term"]
+            })
+        });
+    };
+    lead(&nodes, 2, 1);
+    lead(&nodes, 1, 1);
+    lead(&nodes, 0, 0);
+    let on_shard = |s: u32| {
+        ["C0", "C1", "C2", "C3", "C4", "C5"]
+            .into_iter()
+            .find(|c| nodes[1].db().model().cube(c).unwrap().shard() == s)
+            .expect("a cube on the shard")
+    };
+    let (on_shard_0, on_shard_1) = (on_shard(0), on_shard(1));
+    let q0 =
+        format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{on_shard_0}] WHERE ([Measure].[Measure].[Sales])");
+    let path0 = format!("/Cubes('{on_shard_0}')/tm1.Update");
     let q =
         format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{on_shard_1}] WHERE ([Measure].[Measure].[Sales])");
     let path = format!("/Cubes('{on_shard_1}')/tm1.Update");
     nodes[1].ok_again("POST", &path, update("North", 1.0));
+    nodes[2].ok_again("POST", &path0, update("North", 1.0));
+    // (Still so as the replicas move: else the test has no leader give its
+    // replica up, and its step-down wait below passes at once.)
+    assert_eq!(shard_of(&nodes[1], 1)["LedHere"], json!(true), "b leads shard 1 still");
+    assert_eq!(shard_of(&nodes[0], 0)["LedHere"], json!(true), "a leads shard 0 still");
 
+    // b's member of shard 1 is kept running after it gives the shard up,
+    // until let go below: the moments before it is shut down.
+    nodes[1].registry.cluster().unwrap().hold_retirement(true);
     nodes.push(cl.start(3, dir.path()));
     let (s, body) = nodes[0].call(
         "POST",
@@ -941,16 +979,27 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     );
     assert_eq!(s, 204, "{body}");
     let joined = nodes[0].registry.cluster().unwrap().membership();
-    let (b, d) = (joined.id_of("b").unwrap(), joined.id_of("d").unwrap());
+    let (b, c, d) = (joined.id_of("b").unwrap(), joined.id_of("c").unwrap(), joined.id_of("d").unwrap());
     assert!(!joined.shards[1].contains(&b) && joined.shards[1].contains(&d), "b gave shard 1 up: {joined:?}");
+    assert!(!joined.shards[0].contains(&c) && joined.shards[0].contains(&d), "c gave shard 0 up: {joined:?}");
+    assert_eq!(shard_of(&nodes[0], 0)["LedHere"], json!(true), "a leads shard 0 still");
 
-    // Through b, at once: a write of the shard and a read of it.
+    // b's member, stepped down and left out, names no leader of its own
+    // node (it named b, and requests through b were sent to it).
+    wait_until("b steps down", || shard_of(&nodes[1], 1)["LedHere"] == json!(false));
+    let left_behind = shard_of(&nodes[1], 1);
+    assert_ne!(left_behind["Term"], json!(0), "b's member is kept running: {left_behind}");
+    assert_ne!(left_behind["Leader"], json!("b"), "{left_behind}");
+
+    // Through b, at once: a write of the shard and a read of it (its
+    // member still running, then shut down).
     let started = Instant::now();
     // (Sent again only where the answer is that it was not confirmed: the
     // node's member may be shutting down as the write comes.)
     nodes[1].ok_again("POST", &path, update("South", 2.0));
     wait_until("the write read back through b", || nodes[1].mdx(&q) == vec![json!(3)]);
     assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    nodes[1].registry.cluster().unwrap().hold_retirement(false);
 
     // b's member of the group is shut down; the group's term stays still.
     wait_until("b's member of shard 1 shut down", || shard_of(&nodes[1], 1)["Term"] == json!(0));
@@ -969,6 +1018,22 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     }
     assert_eq!(terms(&nodes), before, "the term of shard 1 moved");
     assert_eq!(shard_of(&nodes[1], 1)["Term"], json!(0), "b's member of shard 1 started again");
+
+    // c, a follower of shard 0 voted out: it reads and writes the shard
+    // through a, its member is shut down, and shard 0's term stays still.
+    nodes[2].ok_again("POST", &path0, update("South", 2.0));
+    wait_until("the write read back through c", || nodes[2].mdx(&q0) == vec![json!(3)]);
+    wait_until("c's member of shard 0 shut down", || shard_of(&nodes[2], 0)["Term"] == json!(0));
+    let terms0 =
+        |nodes: &[Node]| -> Vec<Value> { [0, 1, 3].iter().map(|i| shard_of(&nodes[*i], 0)["Term"].clone()).collect() };
+    let before0 = terms0(&nodes);
+    for i in 0..4 {
+        nodes[2].ok_again("POST", &path0, update("East", f64::from(i)));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(terms0(&nodes), before0, "the term of shard 0 moved");
+    assert_eq!(shard_of(&nodes[0], 0)["LedHere"], json!(true), "a leads shard 0 still");
+    assert_eq!(shard_of(&nodes[2], 0)["Term"], json!(0), "c's member of shard 0 started again");
 
     // d leaves: shard 1 is placed back on b, which takes it up again.
     let (s, body) = nodes[0].call("POST", "/saltydb.RemoveNode", Some(json!({ "Id": "d" })));
