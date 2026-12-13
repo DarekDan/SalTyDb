@@ -710,6 +710,16 @@ pub enum Op {
         name: String,
         elements: Vec<String>,
     },
+    /// Takes elements out of a public static subset (every time each is
+    /// listed; `None`: all of them), as the subset is when the change
+    /// lands (elements others added meanwhile stay; a list made where the
+    /// change was asked for dropped them).
+    RemoveSubsetElements {
+        dimension: String,
+        hierarchy: String,
+        name: String,
+        elements: Option<Vec<String>>,
+    },
     DeleteAttribute {
         dimension: String,
         name: String,
@@ -850,6 +860,14 @@ pub enum Op {
         name: String,
         elements: Vec<String>,
     },
+    /// `RemoveSubsetElements` for a user's private subset.
+    RemovePrivateSubsetElements {
+        user: String,
+        dimension: String,
+        hierarchy: String,
+        name: String,
+        elements: Option<Vec<String>>,
+    },
     /// Changes a user's data spreading holds on a cube.
     SetHolds {
         user: String,
@@ -867,6 +885,14 @@ pub enum Op {
     DeleteView {
         cube: String,
         name: String,
+    },
+    /// Changes the given parts of a public view, as the view is when the
+    /// change lands (parts others changed meanwhile stay; the whole view as
+    /// the asker had it put them back).
+    PatchView {
+        cube: String,
+        name: String,
+        patch: crate::view::ViewPatch,
     },
     /// Creates (or replaces) a process.
     SetProcess {

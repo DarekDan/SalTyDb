@@ -2216,3 +2216,133 @@ fn changes_that_name_parts_keep_the_rest_as_it_is_when_they_land() {
     let db = Database::open(cfg(dir.path())).unwrap();
     check(&db);
 }
+
+/// Elements taken out of a subset, and parts of a view changed, are applied
+/// to the object as it is when the change lands (elements others added
+/// meanwhile, and parts of the view others changed, stay), and read back
+/// the same from the log; elements are not taken out of a dynamic subset,
+/// nor elements it does not list, nor axes out of an MDX view.
+#[test]
+fn removals_from_subsets_and_view_changes_keep_the_rest_as_it_is_when_they_land() {
+    use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind, ViewPatch};
+    let dir = tempfile::tempdir().unwrap();
+    let check = |db: &Database| {
+        let m = db.model();
+        let d = m.dimension("Region").unwrap();
+        let h = d.default_hierarchy().unwrap();
+        assert_eq!(h.subset("Pick").unwrap().elements, ["Total", "South"]);
+        assert!(h.subset("All").unwrap().elements.is_empty());
+        assert_eq!(m.private_subset("Admin", "Region", "Region", "Mine").unwrap().elements, ["North"]);
+        let c = m.cube("Sales").unwrap();
+        let ViewKind::Native(n) = &m.view(c, "V").unwrap().kind else { panic!("a native view") };
+        assert_eq!((n.suppress_empty_rows, n.suppress_empty_columns, n.format_string.as_str()), (true, true, "0.0"));
+        assert_eq!(n.rows.len(), 1);
+        assert!(matches!(&m.view(c, "Q").unwrap().kind, ViewKind::Mdx { mdx } if mdx.contains("Units")));
+    };
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        build_sales(&db);
+        let names = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let create = |name: &str, expression: Option<&str>, elements: &[&str]| Op::CreateSubset {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: name.into(),
+            expression: expression.map(String::from),
+            elements: names(elements),
+        };
+        let remove = |name: &str, elements: Option<&[&str]>| Op::RemoveSubsetElements {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: name.into(),
+            elements: elements.map(names),
+        };
+        let add = |name: &str, elements: &[&str]| Op::AddSubsetElements {
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: name.into(),
+            elements: names(elements),
+        };
+        db.execute(vec![create("Pick", None, &["North", "Total", "north"])]).unwrap();
+        // (Added after the removal was asked for, before it lands: kept.)
+        db.execute(vec![add("Pick", &["South"])]).unwrap();
+        // (Every time it is listed, whatever the case.)
+        db.execute(vec![remove("Pick", Some(&["NORTH"]))]).unwrap();
+        assert!(db.execute(vec![remove("Pick", Some(&["North"]))]).is_err(), "an element it does not list");
+        assert!(db.execute(vec![remove("Pick", Some(&["Nowhere"]))]).is_err(), "an element that is not there");
+        db.execute(vec![create("All", None, &["North", "South"]), remove("All", None)]).unwrap();
+        db.execute(vec![create("Dyn", Some("{[Region].[North]}"), &[])]).unwrap();
+        assert!(db.execute(vec![remove("Dyn", Some(&["North"]))]).is_err(), "a dynamic subset");
+        assert!(db.execute(vec![remove("Dyn", None)]).is_err(), "a dynamic subset, all of it");
+        assert!(db.execute(vec![remove("Gone", None)]).is_err(), "a subset that is not there");
+        db.execute(vec![Op::CreatePrivateSubset {
+            user: "Admin".into(),
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Mine".into(),
+            expression: None,
+            elements: names(&["Total", "North"]),
+        }])
+        .unwrap();
+        let private = |elements: &[&str]| Op::RemovePrivateSubsetElements {
+            user: "Admin".into(),
+            dimension: "Region".into(),
+            hierarchy: "Region".into(),
+            name: "Mine".into(),
+            elements: Some(names(elements)),
+        };
+        db.execute(vec![private(&["Total"])]).unwrap();
+        assert!(db.execute(vec![private(&["South"])]).is_err(), "an element it does not list");
+        let axis = |d: &str| ViewAxis {
+            dimension: d.into(),
+            hierarchy: d.into(),
+            subset: SubsetRef::Expression(format!("{{[{d}].[{d}].Members}}")),
+        };
+        let native = NativeView {
+            columns: vec![axis("Month")],
+            rows: vec![axis("Region")],
+            titles: Vec::new(),
+            suppress_empty_columns: false,
+            suppress_empty_rows: false,
+            format_string: String::new(),
+            extract: Default::default(),
+        };
+        db.execute(vec![
+            Op::CreateView { cube: "Sales".into(), view: View { name: "V".into(), kind: ViewKind::Native(native) } },
+            Op::CreateView {
+                cube: "Sales".into(),
+                view: View {
+                    name: "Q".into(),
+                    kind: ViewKind::Mdx { mdx: "SELECT {[Measure].[Sales]} ON 0 FROM [Sales]".into() },
+                },
+            },
+        ])
+        .unwrap();
+        let patch = |name: &str, patch: ViewPatch| Op::PatchView { cube: "Sales".into(), name: name.into(), patch };
+        db.execute(vec![patch("V", ViewPatch { suppress_empty_rows: Some(true), ..Default::default() })]).unwrap();
+        db.execute(vec![patch("V", ViewPatch { suppress_empty_columns: Some(true), ..Default::default() })]).unwrap();
+        db.execute(vec![patch("v", ViewPatch { format_string: Some("0.0".into()), ..Default::default() })]).unwrap();
+        assert!(
+            db.execute(vec![patch(
+                "V",
+                ViewPatch { columns: Some(Vec::new()), rows: Some(Vec::new()), ..Default::default() }
+            )])
+            .is_err(),
+            "a view left with no axis"
+        );
+        assert!(
+            db.execute(vec![patch("V", ViewPatch { rows: Some(vec![axis("Nothing")]), ..Default::default() })])
+                .is_err(),
+            "an axis of a dimension the cube does not have"
+        );
+        assert!(
+            db.execute(vec![patch("Q", ViewPatch { suppress_empty_rows: Some(true), ..Default::default() })]).is_err(),
+            "axes of an MDX view"
+        );
+        assert!(db.execute(vec![patch("None", ViewPatch::default())]).is_err(), "a view that is not there");
+        let mdx = "SELECT {[Measure].[Units]} ON 0 FROM [Sales]";
+        db.execute(vec![patch("Q", ViewPatch { mdx: Some(mdx.into()), ..Default::default() })]).unwrap();
+        check(&db);
+    }
+    let db = Database::open(cfg(dir.path())).unwrap();
+    check(&db);
+}

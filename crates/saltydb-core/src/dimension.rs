@@ -669,6 +669,41 @@ pub fn add_to_static_subset(sub: &mut Subset, elements: &[String]) -> Result<()>
     Ok(())
 }
 
+/// The elements a static subset keeps once `elements` (each by name or
+/// alias, taken out every time it is listed; `None`: all of them) are
+/// taken out. A dynamic subset is refused, as is an element it does not
+/// list.
+pub fn kept_in_static_subset(
+    d: &Dimension,
+    h: &Hierarchy,
+    sub: &Subset,
+    elements: Option<&[String]>,
+) -> Result<Vec<String>> {
+    if sub.expression.is_some() {
+        return Err(Error::invalid(format!(
+            "Subset '{}' is dynamic: elements are taken out of a static subset",
+            sub.name
+        )));
+    }
+    let Some(elements) = elements else { return Ok(Vec::new()) };
+    let listed: Vec<Option<ElementId>> = sub.elements.iter().map(|e| d.lookup_in(h, e).ok()).collect();
+    let mut out = Vec::with_capacity(elements.len());
+    for e in elements {
+        let id = d.lookup_in(h, e)?;
+        if !listed.contains(&Some(id)) {
+            return Err(Error::not_found("Element", d.element_name(id).to_string()));
+        }
+        out.push(id);
+    }
+    Ok(sub
+        .elements
+        .iter()
+        .zip(&listed)
+        .filter(|(_, id)| !id.is_some_and(|id| out.contains(&id)))
+        .map(|(e, _)| e.clone())
+        .collect())
+}
+
 impl std::fmt::Debug for Hierarchy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Hierarchy").field("name", &self.name).field("members", &self.members.len()).finish()
@@ -2210,6 +2245,18 @@ impl Dimension {
         let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
         let sub = h.subsets.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
         add_to_static_subset(sub, elements)
+    }
+
+    /// Takes elements out of a static subset as it is now (`None`: all of
+    /// them; see `kept_in_static_subset`).
+    pub fn remove_subset_elements(&mut self, hierarchy: &str, name: &str, elements: Option<&[String]>) -> Result<()> {
+        let h = self.hierarchy_or_err(hierarchy)?;
+        let hname = h.name().to_string();
+        let sub = h.subsets.get(&NameKey::new(name)).ok_or_else(|| Error::not_found("Subset", name))?;
+        let kept = kept_in_static_subset(self, h, sub, elements)?;
+        let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
+        h.subsets.get_mut(&NameKey::new(name)).expect("checked").elements = kept;
+        Ok(())
     }
 
     pub fn remove_subset(&mut self, hierarchy: &str, name: &str) -> Result<()> {

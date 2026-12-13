@@ -478,7 +478,8 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
             }
             Op::CreatePrivateSubset { user, dimension, .. }
             | Op::DeletePrivateSubset { user, dimension, .. }
-            | Op::AddPrivateSubsetElements { user, dimension, .. } => {
+            | Op::AddPrivateSubsetElements { user, dimension, .. }
+            | Op::RemovePrivateSubsetElements { user, dimension, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {
                     return Err(denied("63", "ObjectSecurityNoAdminRights"));
                 }
@@ -1848,6 +1849,20 @@ fn delete_listed_element(db: &mut dyn Backend, svc: &Services, model: &Model, se
         }
     };
     let (dimension, hierarchy, name) = (d.name().to_string(), hh.name().to_string(), s.name.clone());
+    // A static subset: the element (or all of them) taken out of the subset
+    // as the catalog holds it when the change lands. (The list made here,
+    // from this node's copy, dropped what others added meanwhile.) A
+    // dynamic one becomes the list of what it holds here, less the element.
+    if s.expression.is_none() {
+        let elements = out.map(|id| vec![d.element_name(id).to_string()]);
+        db.execute(vec![match owner {
+            SubsetOwner::Private => {
+                Op::RemovePrivateSubsetElements { user: principal().user.clone(), dimension, hierarchy, name, elements }
+            }
+            _ => Op::RemoveSubsetElements { dimension, hierarchy, name, elements },
+        }])?;
+        return Ok(Some(Reply::no_content()));
+    }
     db.execute(match owner {
         SubsetOwner::Private => {
             let user = principal().user.clone();

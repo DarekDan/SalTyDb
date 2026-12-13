@@ -936,75 +936,55 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
             weight: weight(body)?,
         }]),
         Node::View(c, v, private) => {
+            // What is given replaces what the view had; the rest is kept
+            // (and what a native view does not have is passed over). A public
+            // view gets only what is given, put into the view as the catalog
+            // holds it when the change lands (the whole view made here, from
+            // this node's copy, put back what others changed meanwhile); it
+            // is checked here on this node's copy first, for the replies.
+            let mut patch = saltydb_core::view::ViewPatch::default();
             let mut view = (**v).clone();
-            if let saltydb_core::view::ViewKind::Native(n) = &mut view.kind {
-                // What is given replaces what the view had; the rest is kept
-                // (and what a native view does not have is passed over).
+            if let saltydb_core::view::ViewKind::Native(_) = &view.kind {
                 let parsed = parse_native_parts(model, c, body)?;
-                // (A dimension put on an axis given leaves the axes not given.)
-                let moved: Vec<saltydb_core::NameKey> = [&parsed.columns, &parsed.rows]
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .chain(parsed.titles.iter().flatten().map(|t| &t.axis))
-                    .map(|a| saltydb_core::NameKey::new(&a.dimension))
-                    .collect();
-                let stays =
-                    |a: &saltydb_core::view::ViewAxis| !moved.contains(&saltydb_core::NameKey::new(&a.dimension));
-                n.columns.retain(stays);
-                n.rows.retain(stays);
-                n.titles.retain(|t| stays(&t.axis));
-                if let Some(columns) = parsed.columns {
-                    n.columns = columns;
-                }
-                if let Some(rows) = parsed.rows {
-                    n.rows = rows;
-                }
-                if let Some(titles) = parsed.titles {
-                    n.titles = titles;
-                }
-                if let Some(b) = body.get("SuppressEmptyColumns").and_then(Value::as_bool) {
-                    n.suppress_empty_columns = b;
-                }
-                if let Some(b) = body.get("SuppressEmptyRows").and_then(Value::as_bool) {
-                    n.suppress_empty_rows = b;
-                }
-                if let Some(f) = body.get("FormatString").and_then(Value::as_str) {
-                    n.format_string = f.to_string();
-                }
-                if n.columns.is_empty() && n.rows.is_empty() && n.titles.is_empty()
-                    || ["Columns", "Rows"]
-                        .iter()
-                        .any(|k| body.get(k).and_then(Value::as_array).is_some_and(Vec::is_empty))
-                {
-                    return Err(Reply::error(
+                patch.columns = parsed.columns;
+                patch.rows = parsed.rows;
+                patch.titles = parsed.titles;
+                patch.suppress_empty_columns = body.get("SuppressEmptyColumns").and_then(Value::as_bool);
+                patch.suppress_empty_rows = body.get("SuppressEmptyRows").and_then(Value::as_bool);
+                patch.format_string = body.get("FormatString").and_then(Value::as_str).map(String::from);
+                let no_axis = || {
+                    Reply::error(
                         400,
                         "94",
                         format!("Failed to register object '{}' with parent object '{}'", v.name, c.name()),
-                    ));
+                    )
+                };
+                if ["Columns", "Rows"].iter().any(|k| body.get(k).and_then(Value::as_array).is_some_and(Vec::is_empty))
+                {
+                    return Err(no_axis());
                 }
-                n.check(model, c)?;
-                return Ok(vec![if *private {
-                    Op::CreatePrivateView { user: principal().user.clone(), cube: c.name().into(), view }
-                } else {
-                    Op::CreateView { cube: c.name().into(), view }
-                }]);
-            }
-            for (k, val) in body.as_object().into_iter().flatten() {
-                match k.as_str() {
-                    "MDX" => {
-                        let text = val.as_str().ok_or_else(|| bad_request("'MDX' must be a string"))?;
-                        check_view_query(c, text, "248", "Error setting MDX View expression.")?;
-                        view.kind = saltydb_core::view::ViewKind::Mdx { mdx: text.to_string() };
+                patch.apply(&mut view).map_err(|_| no_axis())?;
+                if let saltydb_core::view::ViewKind::Native(n) = &view.kind {
+                    n.check(model, c)?;
+                }
+            } else {
+                for (k, val) in body.as_object().into_iter().flatten() {
+                    match k.as_str() {
+                        "MDX" => {
+                            let text = val.as_str().ok_or_else(|| bad_request("'MDX' must be a string"))?;
+                            check_view_query(c, text, "248", "Error setting MDX View expression.")?;
+                            patch.mdx = Some(text.to_string());
+                        }
+                        "@odata.type" | "Name" if val.as_str().is_some() => {}
+                        other => return Err(bad_request(format!("View PATCH does not support '{other}'"))),
                     }
-                    "@odata.type" | "Name" if val.as_str().is_some() => {}
-                    other => return Err(bad_request(format!("View PATCH does not support '{other}'"))),
                 }
+                patch.apply(&mut view)?;
             }
             Ok(vec![if *private {
                 Op::CreatePrivateView { user: principal().user.clone(), cube: c.name().into(), view }
             } else {
-                Op::CreateView { cube: c.name().into(), view }
+                Op::PatchView { cube: c.name().into(), name: v.name.clone(), patch }
             }])
         }
         _ => Err(Reply::error(405, "278", "This resource does not take PATCH requests.")),

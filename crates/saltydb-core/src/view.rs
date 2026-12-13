@@ -86,6 +86,88 @@ pub struct ViewTitle {
     pub selected: Option<String>,
 }
 
+/// The parts of a view a change gives (`None`: kept as they are when the
+/// change lands, so parts changed meanwhile by others stay).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ViewPatch {
+    /// A native view's axes given: each replaces that axis, and a
+    /// dimension put on one is taken off the axes not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<ViewAxis>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<ViewAxis>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titles: Option<Vec<ViewTitle>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_empty_columns: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_empty_rows: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_string: Option<String>,
+    /// The view made an MDX view of this query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdx: Option<String>,
+}
+
+impl ViewPatch {
+    /// Whether the patch gives parts of a native view.
+    fn native(&self) -> bool {
+        self.columns.is_some()
+            || self.rows.is_some()
+            || self.titles.is_some()
+            || self.suppress_empty_columns.is_some()
+            || self.suppress_empty_rows.is_some()
+            || self.format_string.is_some()
+    }
+
+    /// The given parts put into `v` (parts of a native view into an MDX view,
+    /// or a native view left with no axis, are refused).
+    pub fn apply(&self, v: &mut View) -> Result<()> {
+        if let Some(mdx) = &self.mdx {
+            v.kind = ViewKind::Mdx { mdx: mdx.clone() };
+        }
+        if !self.native() {
+            return Ok(());
+        }
+        let ViewKind::Native(n) = &mut v.kind else {
+            return Err(Error::invalid(format!("View '{}' is an MDX view: it has no axes to change", v.name)));
+        };
+        let moved: Vec<NameKey> = [&self.columns, &self.rows]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .chain(self.titles.iter().flatten().map(|t| &t.axis))
+            .map(|a| NameKey::new(&a.dimension))
+            .collect();
+        let stays = |a: &ViewAxis| !moved.contains(&NameKey::new(&a.dimension));
+        n.columns.retain(stays);
+        n.rows.retain(stays);
+        n.titles.retain(|t| stays(&t.axis));
+        if let Some(columns) = &self.columns {
+            n.columns = columns.clone();
+        }
+        if let Some(rows) = &self.rows {
+            n.rows = rows.clone();
+        }
+        if let Some(titles) = &self.titles {
+            n.titles = titles.clone();
+        }
+        if let Some(b) = self.suppress_empty_columns {
+            n.suppress_empty_columns = b;
+        }
+        if let Some(b) = self.suppress_empty_rows {
+            n.suppress_empty_rows = b;
+        }
+        if let Some(f) = &self.format_string {
+            n.format_string = f.clone();
+        }
+        if n.columns.is_empty() && n.rows.is_empty() && n.titles.is_empty() {
+            return Err(Error::invalid(format!("View '{}' would have no axis", v.name)));
+        }
+        Ok(())
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace(']', "]]")
 }

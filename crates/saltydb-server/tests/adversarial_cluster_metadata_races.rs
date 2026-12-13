@@ -2915,6 +2915,107 @@ fn elements_added_to_a_private_subset_through_every_node_at_once_are_all_kept() 
     t.end();
 }
 
+/// Elements taken out of one static subset and added to it through every
+/// node at once (each change takes out of, or adds to, the list the catalog
+/// holds: one made from a node's own stale list dropped the others'
+/// additions and put back their removals): the subset ends with exactly the
+/// elements added, on every node. `base` is the subsets' path.
+fn removals_and_additions_through_every_node_at_once(base: &str, name: &str) {
+    let t = three(1);
+    let n = t.refs();
+    for i in 0..18 {
+        n[0].ok("POST", ELEMENTS, json!({ "Name": format!("S{i}"), "Type": "Numeric" }));
+    }
+    let bind = |i: usize| format!("Dimensions('Region')/Hierarchies('Region')/Elements('S{i}')");
+    n[0].ok("POST", base, json!({ "Name": name, "Elements@odata.bind": (0..9).map(bind).collect::<Vec<_>>() }));
+    caught_up(&n);
+    std::thread::scope(|sc| {
+        for (i, node) in n.iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..3 {
+                    let (out, added) = (i * 3 + j, 9 + i * 3 + j);
+                    node.delete(&format!("{base}('{name}')/Elements('S{out}')"));
+                    node.ok_soon(
+                        "PATCH",
+                        &format!("{base}('{name}')"),
+                        json!({ "Elements@odata.bind": [bind(added)] }),
+                    );
+                }
+            });
+        }
+    });
+    caught_up(&n);
+    let mut want: Vec<String> = (9..18).map(|i| format!("S{i}")).collect();
+    want.sort();
+    for x in &n {
+        let mut got = names(x, &format!("{base}('{name}')/Elements?$select=Name")).unwrap();
+        got.sort();
+        assert_eq!(got, want, "the subset's elements on {}", x.http);
+    }
+    drop(n);
+    t.end();
+}
+
+/// Hazard: elements taken out of a static subset and added to it through
+/// every node at once: every removal and every addition is kept.
+#[test]
+fn elements_taken_out_of_and_added_to_a_static_subset_through_every_node_at_once_are_all_kept() {
+    removals_and_additions_through_every_node_at_once(SUBSETS, "Pick");
+}
+
+/// Hazard: as above, for a private subset (one user, through every node).
+#[test]
+fn elements_taken_out_of_and_added_to_a_private_subset_through_every_node_at_once_are_all_kept() {
+    removals_and_additions_through_every_node_at_once(
+        "/Dimensions('Region')/Hierarchies('Region')/PrivateSubsets",
+        "Mine",
+    );
+}
+
+/// Hazard: different parts of one native view changed through every node at
+/// once (each change puts its parts into the view the catalog holds: the
+/// whole view made from a node's own stale copy put back the others' older
+/// parts): every node ends with the last value of every part.
+#[test]
+fn parts_of_a_view_changed_through_every_node_at_once_are_all_kept() {
+    let t = three(1);
+    let n = t.refs();
+    let axis = |d: &str| json!({ "Subset": { "Hierarchy@odata.bind": format!("Dimensions('{d}')/Hierarchies('{d}')"), "Expression": format!("{{[{d}].[{d}].Members}}") } });
+    n[0].ok(
+        "POST",
+        "/Cubes('K0')/Views",
+        json!({ "Name": "Pane", "Columns": [axis("Measure")], "Rows": [axis("Region")] }),
+    );
+    caught_up(&n);
+    std::thread::scope(|sc| {
+        for (i, node) in n.iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..6 {
+                    let body = match i {
+                        0 => json!({ "SuppressEmptyRows": j % 2 == 1 }),
+                        1 => json!({ "SuppressEmptyColumns": j % 2 == 1 }),
+                        _ => json!({ "FormatString": format!("0.{}", "0".repeat(j)) }),
+                    };
+                    node.ok_soon("PATCH", "/Cubes('K0')/Views('Pane')", body);
+                }
+            });
+        }
+    });
+    caught_up(&n);
+    for x in &n {
+        let (s, v) = x.call("GET", "/Cubes('K0')/Views('Pane')", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(
+            (&v["SuppressEmptyRows"], &v["SuppressEmptyColumns"], &v["FormatString"]),
+            (&json!(true), &json!(true), &json!("0.00000")),
+            "the view on {}: {v}",
+            x.http
+        );
+    }
+    drop(n);
+    t.end();
+}
+
 /// Hazard: a subset deleted and made again (another expression) through
 /// one node while every node uses it in queries: once a node has answered
 /// the new definition it never answers an older one again.

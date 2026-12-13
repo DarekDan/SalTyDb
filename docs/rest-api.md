@@ -163,7 +163,7 @@ POST Cubes('}ElementAttributes_Period')/tm1.Update
 | `GET .../Subsets('s')/Elements` | Members of the subset, in order (dynamic subsets are evaluated) |
 | `PATCH .../Subsets('s')` | `Expression` replaces the definition; `Elements@odata.bind` adds to a static subset's elements (as in TM1), to the list as it is when the change lands: elements added at once by others, through any node of a cluster, stay. Answers with the subset |
 | `DELETE .../Subsets('s')` | Deletes the subset |
-| `DELETE .../Subsets('s')/Elements('e')`, `.../Elements('e')/$ref` | Takes the element out of the subset (every time it is listed; `404` when it is not), never out of its dimension. `DELETE .../Subsets('s')/Elements/$ref` takes them all out. A subset of an expression lists its members from then on |
+| `DELETE .../Subsets('s')/Elements('e')`, `.../Elements('e')/$ref` | Takes the element out of the subset (every time it is listed; `404` when it is not), never out of its dimension. `DELETE .../Subsets('s')/Elements/$ref` takes them all out. Out of a static subset as it is when the change lands: elements added at once by others, through any node of a cluster, stay. A subset of an expression lists its members from then on |
 | `.../Hierarchies('h')/PrivateSubsets` | The same requests for the caller's private subsets |
 
 **Session subsets** belong to one session:
@@ -240,7 +240,7 @@ either source; it refuses values all the same.)
 | `GET .../Views('v')/tm1.NativeView/Columns` (`Rows`, `Titles`) | One axis, with `$expand=Subset`, `Selected` |
 | `POST Cubes('c')/Views('v')/tm1.Execute` | Runs the view and returns a cellset (same `$expand` options as `ExecuteMDX`) |
 | `.../PrivateViews`, `.../PrivateViews('v')` | The same requests for the caller's private views. A private view may share its name with a public view. A duplicate private view returns `409`. |
-| `PATCH .../Views('v')`, `.../PrivateViews('v')` | Replaces an MDX view's `MDX`; of a native view, what is given of `Columns`, `Rows`, `Titles`, `SuppressEmptyColumns`, `SuppressEmptyRows` and `FormatString` (a dimension put on an axis given leaves the others; an empty `Columns` or `Rows` is `400`, code 94). Other properties are passed over |
+| `PATCH .../Views('v')`, `.../PrivateViews('v')` | Replaces an MDX view's `MDX`; of a native view, what is given of `Columns`, `Rows`, `Titles`, `SuppressEmptyColumns`, `SuppressEmptyRows` and `FormatString` (a dimension put on an axis given leaves the others; an empty `Columns` or `Rows` is `400`, code 94). Other properties are passed over. A public view gets the parts given put into it as it is when the change lands: parts changed at once by others, through any node of a cluster, stay |
 
 Native view axes list one entry per dimension: `{"Subset@odata.bind": ".../Subsets('s')"}` (public
 subset) or `{"Subset": {"Hierarchy@odata.bind": "...", "Elements@odata.bind": [...]}}` /

@@ -109,6 +109,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::CreateSubset { .. }
         | Op::DeleteSubset { .. }
         | Op::AddSubsetElements { .. }
+        | Op::RemoveSubsetElements { .. }
         | Op::AddAttribute { .. }
         | Op::PlaceAttribute { .. }
         | Op::DeleteAttribute { .. }
@@ -138,7 +139,8 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::DeletePrivateView { .. }
         | Op::CreatePrivateSubset { .. }
         | Op::DeletePrivateSubset { .. }
-        | Op::AddPrivateSubsetElements { .. } => stage_user_objects(model, op),
+        | Op::AddPrivateSubsetElements { .. }
+        | Op::RemovePrivateSubsetElements { .. } => stage_user_objects(model, op),
         Op::SetLock { .. }
         | Op::PrepareTx { .. }
         | Op::AbortTx { .. }
@@ -155,6 +157,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::PatchChore { .. }
         | Op::DeleteChore { .. }
         | Op::DeleteView { .. }
+        | Op::PatchView { .. }
         | Op::SetRules { .. }
         | Op::SetClusterMembership { .. }
         | Op::MoveCube { .. }
@@ -300,6 +303,11 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             let d = dim_mut_keeping_version(model, dimension)?;
             let h = hier_name(d, hierarchy);
             d.add_subset_elements(&h, name, elements)?;
+        }
+        Op::RemoveSubsetElements { dimension, hierarchy, name, elements } => {
+            let d = dim_mut_keeping_version(model, dimension)?;
+            let h = hier_name(d, hierarchy);
+            d.remove_subset_elements(&h, name, elements.as_deref())?;
         }
         Op::PlaceAttribute { dimension, name, after } => {
             dim_mut(model, dimension)?.place_attribute(name, after)?;
@@ -809,6 +817,17 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
             crate::dimension::add_to_static_subset(sub, elements)?;
         }
+        Op::RemovePrivateSubsetElements { user, dimension, hierarchy, name, elements } => {
+            let d = model.dimension(dimension)?.clone();
+            let h = d.hierarchy_or_err(&hier_name(&d, hierarchy))?;
+            let key = (NameKey::new(user), NameKey::new(d.name()), NameKey::new(h.name()));
+            let sub = model
+                .private_subsets
+                .get_mut(&key)
+                .and_then(|m| m.get_mut(&NameKey::new(name)))
+                .ok_or_else(|| Error::not_found("Subset", name.clone()))?;
+            sub.elements = crate::dimension::kept_in_static_subset(&d, h, sub, elements.as_deref())?;
+        }
         _ => unreachable!("stage_user_objects is given only its own operations"),
     }
     Ok(())
@@ -959,6 +978,15 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
                 .entry(NameKey::new(c.name()))
                 .or_default()
                 .insert(NameKey::new(&view.name), Arc::new(view.clone()));
+        }
+        Op::PatchView { cube, name, patch } => {
+            let c = model.cube(cube)?.clone();
+            let mut view = (*model.view(&c, name)?).clone();
+            patch.apply(&mut view)?;
+            if let crate::view::ViewKind::Native(n) = &view.kind {
+                n.check(model, &c)?;
+            }
+            model.views.entry(NameKey::new(c.name())).or_default().insert(NameKey::new(&view.name), Arc::new(view));
         }
         Op::SetProcess { process } => {
             validate_name("Process", &process.name)?;
