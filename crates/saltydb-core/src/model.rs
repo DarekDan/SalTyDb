@@ -58,8 +58,16 @@ pub struct Model {
     pub(crate) reservations: Vec<crate::reservation::Reservation>,
     /// Two-phase transactions prepared on this node's shards, by (id, shard).
     pub(crate) prepared: Arc<std::collections::BTreeMap<(String, u32), crate::checkpoint::PreparedTx>>,
-    /// The catalog's two-phase decisions (most recent last; bounded).
+    /// The catalog's two-phase decisions (most recent last; bounded, those
+    /// still awaited not counted).
     pub(crate) decisions: Arc<IndexMap<String, bool, FxBuildHasher>>,
+    /// Decisions some shard holding the transaction prepared has yet to
+    /// acknowledge, with those shards: kept whatever their number.
+    pub(crate) awaiting: Arc<std::collections::BTreeMap<String, Vec<u32>>>,
+    /// When the newest decision let go began (nanoseconds since 1970, from
+    /// its id; 0: none let go): one on a transaction begun before this
+    /// (or not long after) may have been made and let go.
+    pub(crate) decisions_dropped: u64,
     /// The rules of attribute cubes, by the dimension whose attributes they
     /// give (kept from `rules`: see `note_attribute_rules`).
     pub(crate) attribute_rules: Arc<FxHashMap<NameKey, Arc<crate::rules::CubeRules>>>,

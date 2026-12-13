@@ -1149,6 +1149,8 @@ impl Database {
             reservations: model.reservations.clone(),
             prepared: Vec::new(),
             decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            decisions_dropped: model.decisions_dropped,
             cluster: model.cluster.clone(),
             annotations: model.annotations.iter().cloned().collect(),
             sandboxes: sandboxes_now(&model),
@@ -1212,6 +1214,8 @@ impl Database {
                 .map(|((t, _), v)| (t.clone(), v.clone()))
                 .collect(),
             decisions: Vec::new(),
+            awaiting: Vec::new(),
+            decisions_dropped: 0,
             cluster: None,
             annotations: Vec::new(),
             sandboxes: Vec::new(),
@@ -3373,6 +3377,8 @@ fn image_header(
         reservations: model.reservations.clone(),
         prepared: model.prepared.iter().map(|((t, _), v)| (t.clone(), v.clone())).collect(),
         decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        decisions_dropped: model.decisions_dropped,
         cluster: model.cluster.clone(),
         annotations: model.annotations.iter().cloned().collect(),
         sandboxes,
@@ -3627,7 +3633,7 @@ mod broken_tests {
         });
     }
 
-    /// A transaction that began before the oldest decision kept is not
+    /// A transaction that began before the newest decision let go is not
     /// aborted for want of a decision: its decision may have been let go.
     #[test]
     fn no_abort_for_a_transaction_older_than_the_decisions_kept() {
@@ -3637,15 +3643,15 @@ mod broken_tests {
         let db = Database::open(c).unwrap();
         let hour: u128 = 3_600_000_000_000;
         let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
-        let abort = |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false }]);
+        let abort = |txid: String| db.execute(vec![Op::DecideTx { txid, commit: false, shards: Vec::new() }]);
         // While fewer decisions were made than are kept, none was let go.
-        abort(id(1, 0)).unwrap();
-        let decided: Vec<Op> = (0..twophase::KEEP_DECISIONS)
-            .map(|n| Op::DecideTx { txid: id(100 * hour + n as u128, n), commit: true })
+        abort(id(100 * hour, 0)).unwrap();
+        let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS)
+            .map(|n| Op::DecideTx { txid: id(100 * hour + n as u128, n), commit: true, shards: Vec::new() })
             .collect();
         db.execute(decided).unwrap();
         assert_eq!(db.model().decisions.len(), twophase::KEEP_DECISIONS);
-        // Began long before the oldest kept, and soon after it: not known.
+        // Began long before the newest let go, and soon after it: not known.
         for began in [50 * hour, 100 * hour + hour / 2] {
             let e = abort(id(began, 7)).unwrap_err().to_string();
             assert!(e.contains("whether it was committed is not known"), "{e}");
@@ -3656,6 +3662,65 @@ mod broken_tests {
         // One that is kept stands, and is said as before.
         let kept = id(100 * hour + 5, 5);
         assert!(abort(kept).unwrap_err().to_string().contains("already committed"));
+    }
+
+    /// A decision is kept, however many others are made after it, until
+    /// every shard it names has acknowledged it; then it is let go as the
+    /// oldest, and the others in their order. (Let go after 100,000 others
+    /// whatever a shard still held: robustness X4.)
+    #[test]
+    fn a_decision_is_kept_until_its_shards_acknowledged_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let hour: u128 = 3_600_000_000_000;
+        let id = |began: u128, n: usize| format!("B-{began:x}-{n}");
+        let awaited = id(hour, 0);
+        db.execute(vec![Op::DecideTx { txid: awaited.clone(), commit: true, shards: vec![2, 0] }]).unwrap();
+        let decided: Vec<Op> = (1..=twophase::KEEP_DECISIONS + 1)
+            .map(|n| Op::DecideTx { txid: id(hour + n as u128, n), commit: true, shards: Vec::new() })
+            .collect();
+        db.execute(decided).unwrap();
+        // The oldest not awaited went; the awaited one stays.
+        assert_eq!(db.transaction_decision(&awaited), Some(true));
+        assert_eq!(db.transaction_decision(&id(hour + 1, 1)), None);
+        assert_eq!(db.transaction_decision(&id(hour + 2, 2)), Some(true));
+        assert_eq!((db.model().decisions.len(), db.decisions_awaiting()), (twophase::KEEP_DECISIONS + 1, 1));
+        // Acknowledged by one of its shards (and by one it does not name).
+        let ack = |acks: Vec<(String, u32)>| db.execute(vec![Op::AckTx { acks }]).unwrap();
+        ack(vec![(awaited.clone(), 2), (awaited.clone(), 7), (id(hour + 2, 2), 0)]);
+        assert_eq!(db.transaction_decision(&awaited), Some(true));
+        // By the other: let go.
+        ack(vec![(awaited.clone(), 0)]);
+        assert_eq!(db.transaction_decision(&awaited), None);
+        assert_eq!((db.model().decisions.len(), db.decisions_awaiting()), (twophase::KEEP_DECISIONS, 0));
+        assert_eq!(db.transaction_decision(&id(hour + 2, 2)), Some(true));
+        // Kept through a restart: what is awaited, and what was let go.
+        db.execute(vec![Op::DecideTx { txid: id(2 * hour, 9), commit: true, shards: vec![1] }]).unwrap();
+        db.checkpoint().unwrap();
+        let dropped = db.model().decisions_dropped;
+        drop(db);
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        assert_eq!(db.decisions_awaiting(), 1);
+        assert_eq!(db.model().decisions_dropped, dropped);
+        assert!(dropped > 0);
+    }
+
+    /// The acknowledgements a node owes for the shards it leads: of the
+    /// decisions awaiting a shard led here whose copy no longer holds the
+    /// transaction prepared.
+    #[test]
+    fn acknowledgements_are_owed_for_shards_led_that_hold_nothing_prepared() {
+        let mut model = Model::default();
+        twophase::decide(&mut model, "T-1-0", true, &[0, 1, 2]);
+        twophase::decide(&mut model, "T-2-0", false, &[1]);
+        Arc::make_mut(&mut model.prepared)
+            .insert(("T-1-0".into(), 1), checkpoint::PreparedTx { shard: 1, writes: Vec::new(), since_ms: 0 });
+        let due = twophase::acks_due(&model, |s| s != 2);
+        assert_eq!(due, vec![("T-1-0".to_string(), 0), ("T-2-0".to_string(), 1)]);
     }
 
     /// A transaction of cell writes commits as one when the model has

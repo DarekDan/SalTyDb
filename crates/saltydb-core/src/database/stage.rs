@@ -146,6 +146,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::AbortTx { .. }
         | Op::CommitTx { .. }
         | Op::DecideTx { .. }
+        | Op::AckTx { .. }
         | Op::ReserveData { .. }
         | Op::ReleaseData { .. }
         | Op::SetHolds { .. } => stage_locks(model, op, effects, cache_limit, now),
@@ -877,7 +878,7 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
             Arc::make_mut(&mut model.prepared).remove(&key);
             twophase::stage_commit(model, &p, effects)?;
         }
-        Op::DecideTx { txid, commit } => match model.decisions.get(txid) {
+        Op::DecideTx { txid, commit, shards } => match model.decisions.get(txid) {
             Some(d) if d != commit => {
                 return Err(Error::invalid(format!(
                     "transaction {txid} was already {}",
@@ -885,19 +886,14 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
                 )))
             }
             Some(_) => {}
-            None if !*commit && twophase::decision_may_be_gone(&model.decisions, txid) => {
+            None if !*commit && twophase::decision_may_be_gone(model, txid) => {
                 return Err(Error::invalid(format!(
                     "transaction {txid} is older than the decisions kept: whether it was committed is not known, and no abort is recorded for it"
                 )))
             }
-            None => {
-                let d = Arc::make_mut(&mut model.decisions);
-                d.insert(txid.clone(), *commit);
-                while d.len() > twophase::KEEP_DECISIONS {
-                    d.shift_remove_index(0);
-                }
-            }
+            None => twophase::decide(model, txid, *commit, shards),
         },
+        Op::AckTx { acks } => twophase::acknowledged(model, acks),
         Op::ReserveData { cube, user, address, force, time } => {
             let address = reservation_address(model, cube, address)?;
             let c = model.cube(cube)?.name().to_string();

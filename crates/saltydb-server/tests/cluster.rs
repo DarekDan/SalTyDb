@@ -414,6 +414,11 @@ fn two_nodes_route_writes_reads_and_mdx() {
     wait_until("no prepared transactions left", || {
         a.db().prepared_transactions() == 0 && b.db().prepared_transactions() == 0
     });
+    // Every decision is acknowledged by the shards that held it prepared
+    // (kept until then, however many others are made).
+    wait_until("the shards acknowledged every decision", || {
+        a.db().decisions_awaiting() == 0 && b.db().decisions_awaiting() == 0
+    });
 
     // Errors from the remote node keep their REST mapping.
     let (s, v) = b.call("POST", "/Cubes", Some(cube("C0")));

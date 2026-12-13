@@ -41,25 +41,85 @@ fn began_ns(txid: &str) -> Option<u128> {
 }
 
 /// Whether a decision on `txid` may have been made and let go since: the
-/// catalog keeps the latest `KEEP_DECISIONS`, and this transaction began
-/// before (or not long after) the oldest of them did. Nothing kept says
-/// whether it was committed, and "no decision" is not "never decided": a
-/// shard that was without a quorum while the others committed, and came
-/// back after that many other transactions, recorded an abort for a
-/// committed transaction and dropped its part of it (robustness X4).
-pub(super) fn decision_may_be_gone(
-    decisions: &indexmap::IndexMap<String, bool, rustc_hash::FxBuildHasher>,
-    txid: &str,
-) -> bool {
-    if decisions.len() < KEEP_DECISIONS || decisions.contains_key(txid) {
+/// catalog lets the oldest decisions go past `KEEP_DECISIONS`, and this
+/// transaction began before (or not long after) the newest let go. Nothing
+/// kept says whether it was committed, and "no decision" is not "never
+/// decided" (robustness X4). Decisions a shard holding the transaction
+/// prepared has yet to acknowledge are not let go (see `let_go`): this is
+/// for a shard the decision did not name (its prepare got no answer).
+pub(super) fn decision_may_be_gone(model: &Model, txid: &str) -> bool {
+    if model.decisions_dropped == 0 || model.decisions.contains_key(txid) {
         return false;
     }
-    let oldest = decisions.get_index(0).and_then(|(id, _)| began_ns(id));
-    match (began_ns(txid), oldest) {
-        (Some(began), Some(oldest)) => began < oldest + DECIDED_WITHIN_NS,
+    match began_ns(txid) {
+        Some(began) => began < u128::from(model.decisions_dropped) + DECIDED_WITHIN_NS,
         // (Ids of another make: nothing to go by.)
-        _ => false,
+        None => false,
     }
+}
+
+/// Records a decision, kept until each of `shards` has acknowledged it.
+pub(super) fn decide(model: &mut Model, txid: &str, commit: bool, shards: &[u32]) {
+    Arc::make_mut(&mut model.decisions).insert(txid.to_string(), commit);
+    if !shards.is_empty() {
+        let mut awaited = shards.to_vec();
+        awaited.sort_unstable();
+        awaited.dedup();
+        Arc::make_mut(&mut model.awaiting).insert(txid.to_string(), awaited);
+    }
+    let_go(model);
+}
+
+/// Takes acknowledgements of decisions by the shards that held their
+/// transactions prepared (see `Op::AckTx`).
+pub(super) fn acknowledged(model: &mut Model, acks: &[(String, u32)]) {
+    if acks.iter().any(|(txid, _)| model.awaiting.contains_key(txid)) {
+        let awaiting = Arc::make_mut(&mut model.awaiting);
+        for (txid, shard) in acks {
+            if let Some(shards) = awaiting.get_mut(txid) {
+                shards.retain(|s| s != shard);
+                if shards.is_empty() {
+                    awaiting.remove(txid);
+                }
+            }
+        }
+    }
+    let_go(model);
+}
+
+/// Lets the oldest decisions go past `KEEP_DECISIONS` of those no shard
+/// awaits, and none a shard has yet to acknowledge: a shard that was without a quorum while the others
+/// committed, and came back after that many other transactions, found no
+/// decision, recorded an abort for a committed transaction and dropped its
+/// part of it (robustness X4).
+fn let_go(model: &mut Model) {
+    if model.decisions.len() <= KEEP_DECISIONS + model.awaiting.len() {
+        return;
+    }
+    let decisions = Arc::make_mut(&mut model.decisions);
+    while decisions.len() > KEEP_DECISIONS + model.awaiting.len() {
+        let Some(i) = decisions.keys().position(|t| !model.awaiting.contains_key(t)) else { break };
+        let (txid, _) = decisions.shift_remove_index(i).expect("a decision");
+        let began = began_ns(&txid).map_or(0, |b| u64::try_from(b).unwrap_or(u64::MAX));
+        model.decisions_dropped = model.decisions_dropped.max(began);
+    }
+}
+
+/// The acknowledgements due from the shards this node leads (`leads`): a
+/// decision awaits a shard whose copy here no longer holds its transaction
+/// prepared (committed or aborted there). Asked of the model as it is once
+/// the node is known to lead the shard, so that the copy has every entry
+/// committed before (a prepare among them).
+pub(super) fn acks_due(model: &Model, leads: impl Fn(u32) -> bool) -> Vec<(String, u32)> {
+    let mut due = Vec::new();
+    for (txid, shards) in model.awaiting.iter() {
+        for &shard in shards {
+            if leads(shard) && !model.prepared.contains_key(&(txid.clone(), shard)) {
+                due.push((txid.clone(), shard));
+            }
+        }
+    }
+    due
 }
 /// A prepared transaction older than this is finished by its shard leader.
 const RESOLVE_AFTER_MS: u64 = 5_000;
@@ -322,7 +382,7 @@ impl Database {
             return Err(e);
         }
         let mut decide = catalog;
-        decide.push(Op::DecideTx { txid: txid.clone(), commit: true });
+        decide.push(Op::DecideTx { txid: txid.clone(), commit: true, shards: prepared.clone() });
         for shard in &prepared {
             self.shards.saw_two_phase(*shard);
         }
@@ -401,7 +461,11 @@ impl Database {
         if prepared.is_empty() {
             return false;
         }
-        match remote.execute(self.name(), None, vec![Op::DecideTx { txid: txid.into(), commit: false }]) {
+        match remote.execute(
+            self.name(),
+            None,
+            vec![Op::DecideTx { txid: txid.into(), commit: false, shards: prepared.to_vec() }],
+        ) {
             Ok(_) => {
                 for shard in prepared {
                     let _ = remote.execute(
@@ -484,6 +548,34 @@ impl Database {
         Ok(Ok(lsn))
     }
 
+    /// Tells the catalog which decisions the shards this node leads no
+    /// longer hold prepared (see `acks_due`), all in one entry: each
+    /// decision is kept until every shard it names has said so.
+    fn acknowledge_decisions(&self, remote: &dyn Remote) {
+        let awaited: BTreeSet<u32> = self.model().awaiting.values().flatten().copied().collect();
+        if awaited.is_empty() {
+            return;
+        }
+        let led: BTreeSet<u32> =
+            awaited.into_iter().filter(|s| self.shards.is_local(*s) && remote.serves_reads(self.name(), *s)).collect();
+        if led.is_empty() {
+            return;
+        }
+        let acks = acks_due(&self.model(), |s| led.contains(&s));
+        if acks.is_empty() {
+            return;
+        }
+        if let Err(e) = remote.execute(self.name(), None, vec![Op::AckTx { acks }]) {
+            tracing::info!(error = %e, "two-phase commit: decisions not acknowledged yet");
+        }
+    }
+
+    /// Two-phase decisions the catalog keeps until a shard that held their
+    /// transactions prepared has acknowledged them.
+    pub fn decisions_awaiting(&self) -> usize {
+        self.model().awaiting.len()
+    }
+
     /// Finishes prepared transactions whose coordinator stopped (run by the
     /// maintenance thread on every node; only shard leaders act).
     pub(super) fn resolve_prepared(&self) {
@@ -491,6 +583,7 @@ impl Database {
             return;
         }
         let Some(remote) = self.remote.read().clone() else { return };
+        self.acknowledge_decisions(&*remote);
         let model = self.model();
         if model.prepared.is_empty() {
             return;
@@ -505,7 +598,7 @@ impl Database {
                 Some(true) => Op::CommitTx { txid: txid.clone(), shard: p.shard },
                 Some(false) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
                 // (Not aborted: left prepared, for someone to look at.)
-                None if decision_may_be_gone(&model.decisions, txid) => {
+                None if decision_may_be_gone(&model, txid) => {
                     static TOLD: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
                     let mut told = TOLD.lock();
                     if !told.contains(txid) {
@@ -515,7 +608,11 @@ impl Database {
                     continue;
                 }
                 None if age >= ABORT_AFTER_MS => {
-                    match remote.execute(self.name(), None, vec![Op::DecideTx { txid: txid.clone(), commit: false }]) {
+                    match remote.execute(
+                        self.name(),
+                        None,
+                        vec![Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![p.shard] }],
+                    ) {
                         Ok(_) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
                         // Committed meanwhile: commit on the next round.
                         Err(e) => {

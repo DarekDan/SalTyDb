@@ -191,6 +191,8 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
     model.reservations = data.reservations;
     model.prepared = Arc::new(data.prepared.into_iter().map(|(t, p)| ((t, p.shard), p)).collect());
     model.decisions = Arc::new(data.decisions.into_iter().collect());
+    model.awaiting = Arc::new(data.awaiting.into_iter().collect());
+    model.decisions_dropped = data.decisions_dropped;
     model.cluster = data.cluster;
     for d in data.dimensions {
         model.dimensions.insert(NameKey::new(d.name()), d);
