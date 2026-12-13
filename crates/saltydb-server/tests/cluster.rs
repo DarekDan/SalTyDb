@@ -548,7 +548,19 @@ fn peer_catches_up_after_restart() {
     let c = cl.start(2, dir.path());
     // (Its log as far as a's, and what it holds applied: under load the
     // second can trail the first.)
-    wait_until("catch-up", || c.db().last_lsn() == a.db().last_lsn() && c.db().model().dimension("Year").is_ok());
+    // (A failure says how far each side had got: it came and went under load.)
+    let shards = |n: &Node| n.db().shard_info().iter().map(|i| (i.id, i.last_lsn)).collect::<Vec<_>>();
+    wait_for("catch-up", || match c.db().last_lsn() == a.db().last_lsn() && c.db().model().dimension("Year").is_ok() {
+        true => Ok(()),
+        false => Err(format!(
+            "catalog LSN {} on c, {} on a; c has Year: {}; shards (id, LSN) on c {:?}, on a {:?}",
+            c.db().last_lsn(),
+            a.db().last_lsn(),
+            c.db().model().dimension("Year").is_ok(),
+            shards(&c),
+            shards(&a)
+        )),
+    });
     // The writes it received name who made them, as where they were made
     // (security R2). (A shard's come after the catalog's: waited for too.)
     let users = || {
@@ -561,7 +573,10 @@ fn peer_catches_up_after_restart() {
             .unwrap();
         users
     };
-    wait_until("the shards' writes", || !users().is_empty());
+    wait_for("the shards' writes", || match users().is_empty() {
+        false => Ok(()),
+        true => Err(format!("no change logged on c; shards (id, LSN) on c {:?}, on a {:?}", shards(&c), shards(&a))),
+    });
     let users = users();
     assert!(users.iter().all(Option::is_some), "{users:?}");
     let q = |cube: &str| {
@@ -1715,6 +1730,164 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     // committed, and has this write a moment after b has. Read at once it
     // answered 13 on a busy machine.)
     wait_until("the write to reach c", || c.mdx(q)[0] == json!(100));
+    a.stop();
+    b.stop();
+    c.stop();
+}
+
+/// A cube owned by a transaction on one node stays owned when the leader
+/// of its shard, which granted the ownership, stops and another node takes
+/// over: the new leader takes the ownership up before it takes a write, and
+/// a plain writer through it waits until the transaction ends. (Ownership
+/// lived in the old leader's memory: the new leader took writes of the cube
+/// until the owner's next renewal, up to a fifth of a lease later.)
+#[test]
+fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(3, 3);
+    let mut nodes: Vec<Node> = (0..3).map(|i| cl.start(i, dir.path())).collect();
+    nodes[0].ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    nodes[0].ok("POST", "/Cubes", cube("C0"));
+    wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
+    let shard = nodes[0].db().model().cube("C0").unwrap().shard();
+    let status = |n: &Node| n.ok("POST", "/saltydb.ClusterStatus", json!({}));
+    let led_here = |n: &Node| {
+        status(n)["Groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["Shard"] == json!(shard) && g["LedHere"] == json!(true))
+    };
+    let hold = |n: &Node, held: bool| n.registry.cluster().unwrap().hold_group("SalTyDB", shard, held).unwrap();
+    // a leads the shard.
+    hold(&nodes[1], true);
+    hold(&nodes[2], true);
+    wait_until("a to lead the shard", || led_here(&nodes[0]));
+    hold(&nodes[1], false);
+    hold(&nodes[2], false);
+    nodes[0].ok_again("POST", "/Cubes('C0')/tm1.Update", update("North", 1.0));
+
+    // A transaction on c owns the cube at a.
+    let c = nodes.pop().unwrap();
+    let db = c.db();
+    let mut tx = db.begin();
+    tx.lock_cube("C0").unwrap();
+    // a stops; b takes the shard over (c's member is held meanwhile).
+    hold(&c, true);
+    let a = nodes.remove(0);
+    let b = nodes.pop().unwrap();
+    a.stop();
+    wait_until("b to lead the shard", || led_here(&b));
+    hold(&c, false);
+    let written = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let (status, body) = b.call("POST", "/Cubes('C0')/tm1.Update", Some(update("North", 7.0)));
+            written.store(true, std::sync::atomic::Ordering::Release);
+            (status, body)
+        });
+        // Longer than a renewal's pause (a fifth of the lease, 3 s) and the
+        // time the new leader waits for a node that does not answer (a).
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            !written.load(std::sync::atomic::Ordering::Acquire),
+            "a plain write went through the new leader while the cube was owned"
+        );
+        tx.commit().unwrap();
+        let (status, body) = writer.join().unwrap();
+        assert_eq!(status, 204, "{body}");
+    });
+    let q = "SELECT {[Region].[Region].[North]} ON 0 FROM [C0] WHERE ([Measure].[Measure].[Sales])";
+    wait_until("the write read", || b.mdx(q) == vec![json!(7)]);
+    b.stop();
+    c.stop();
+}
+
+/// A replica that missed a cube's move, and is given an image of the
+/// catalog in place of the records it missed (the leader's log has let go
+/// of them), has the cube on its new shard with the cells the move brought
+/// and what was written and cleared after it: not the cells of the cube's
+/// old shard as it had them (architecture L-T8, on a running cluster).
+#[test]
+fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
+    let _turn = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cl = Cluster::new(3, 3);
+    cl.snapshot_every = 5;
+    let a = cl.start(0, dir.path());
+    let b = cl.start(1, dir.path());
+    let c = cl.start(2, dir.path());
+    a.ok("POST", "/Dimensions", dim("Region", &["North", "South", "East", "West"]));
+    a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
+    a.ok("POST", "/Cubes", cube("Mover"));
+    for (r, v) in [("North", 1.0), ("South", 2.0), ("East", 3.0)] {
+        a.ok_again("POST", "/Cubes('Mover')/tm1.Update", update(r, v));
+    }
+    let local = |n: &Node| -> Result<Vec<f64>, String> {
+        let model = n.db().model();
+        let cube = model.cube("Mover").map_err(|e| e.to_string())?;
+        let (region, measure) = (model.dimension("Region").unwrap(), model.dimension("Measure").unwrap());
+        let sales = measure.cell_element("Sales").unwrap();
+        let ids: Vec<[u32; 2]> =
+            ["North", "South", "East", "West"].iter().map(|r| [region.cell_element(r).unwrap(), sales]).collect();
+        let refs: Vec<&[u32]> = ids.iter().map(|k| &k[..]).collect();
+        let read = model.read_many_plain(cube, &refs).map_err(|e| e.to_string())?;
+        Ok(read.iter().map(|v| v.as_number().unwrap_or(0.0)).collect())
+    };
+    wait_for("the cells on c", || match local(&c)? {
+        v if v == [1.0, 2.0, 3.0, 0.0] => Ok(()),
+        v => Err(format!("{v:?}")),
+    });
+    let from = a.db().model().cube("Mover").unwrap().shard();
+    let to = (from + 1) % 3;
+    let purged = |n: usize| {
+        let file = dir.path().join(["a", "b", "c"][n]).join("raft").join("catalog").join("purged");
+        std::fs::metadata(file).and_then(|m| m.modified()).ok()
+    };
+    let purged_before = (purged(0), purged(1));
+    c.stop();
+
+    // The move, and writes after it (one cell cleared), while c is away.
+    let (status, body) = a.call("POST", "/Cubes('Mover')/saltydb.MoveToShard", Some(json!({ "Shard": to })));
+    assert_eq!(status, 204, "{body}");
+    wait_until("the move on b", || b.db().model().cube("Mover").unwrap().shard() == to);
+    b.ok_again("POST", "/Cubes('Mover')/tm1.Update", update("West", 4.0));
+    b.ok_again("POST", "/Cubes('Mover')/tm1.Update", update("South", 0.0));
+    b.ok_again("POST", "/Cubes('Mover')/tm1.Update", update("North", 10.0));
+    // Enough catalog entries for several snapshots: the log of the move is
+    // let go of, and c can only be given an image.
+    for i in 0..12 {
+        a.ok("POST", "/Dimensions", dim(&format!("D{i}"), &["x"]));
+    }
+    // (Purged by both since c left: whichever leads has let go of what c
+    // missed.)
+    wait_until("catalog log purge on a and b", || {
+        purged(0).is_some_and(|t| Some(t) != purged_before.0) && purged(1).is_some_and(|t| Some(t) != purged_before.1)
+    });
+
+    let c = cl.start(2, dir.path());
+    wait_for("c to catch up through an image", || {
+        let shard = c.db().model().cube("Mover").map(|k| k.shard()).map_err(|e| e.to_string())?;
+        let cells = local(&c)?;
+        if shard != to || cells != [10.0, 0.0, 3.0, 4.0] || c.db().model().dimension("D11").is_err() {
+            return Err(format!(
+                "shard {shard} (moved to {to}), cells {cells:?}, catalog LSN {} of {}",
+                c.db().last_lsn(),
+                a.db().last_lsn()
+            ));
+        }
+        Ok(())
+    });
+    // And after a restart of c, as it keeps them.
+    c.stop();
+    let c = cl.start(2, dir.path());
+    wait_for("c after a restart", || match local(&c)? {
+        v if v == [10.0, 0.0, 3.0, 4.0] => Ok(()),
+        v => Err(format!("{v:?}")),
+    });
+    assert_eq!(c.db().model().cube("Mover").unwrap().shard(), to);
     a.stop();
     b.stop();
     c.stop();

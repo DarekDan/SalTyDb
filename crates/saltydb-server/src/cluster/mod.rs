@@ -31,7 +31,7 @@ use openraft::raft::{
 };
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
 use parking_lot::{Mutex, RwLock};
-use saltydb_core::mdx::{self, AxisMember, AxisResult, CellResult, CellsetResult, MdxOptions};
+use saltydb_core::mdx::{self, AxisMember, AxisResult, CellsetResult, MdxOptions};
 use saltydb_core::{
     CellValue, ClusterMembership, Database, ElementId, Error, MemberNode, Model, Op, Remote, RemoteExecuted, Result,
 };
@@ -90,11 +90,9 @@ enum Msg {
         ops: Vec<Op>,
         holder: u64,
         /// Who made the change (logged with it where it is applied).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
-        #[serde(default)]
         catalog: u64,
     },
     Executed(RemoteExecuted),
@@ -108,7 +106,6 @@ enum Msg {
         lease_ms: u64,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
-        #[serde(default)]
         catalog: u64,
     },
     /// The shard log position the leader had applied when it granted a lock.
@@ -160,41 +157,34 @@ enum Msg {
         leader: Option<NodeId>,
     },
     /// `sandbox`: read as this sandbox shows the cells (owner, name and
-    /// the revision the asking node saw).
+    /// the revision the asking node saw). Answered `CellsAt`, with the
+    /// positions of the shards read.
     ReadCells {
         db: String,
         cube: String,
-        coords: Vec<Vec<ElementId>>,
+        coords: Addresses,
         sandbox: Option<(String, String, u64)>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
-        #[serde(default)]
         catalog: u64,
-        /// Answered with the positions of the shards read (a node of a
-        /// version before they were told neither asks nor tells).
-        #[serde(default)]
-        positions: bool,
     },
-    Cells(Vec<CellValue>),
     CellsAt {
         cells: Vec<CellValue>,
         positions: Vec<(u32, u64)>,
     },
+    /// Answered `LeavesAt`, as `ReadCells` is.
     LeafCells {
         db: String,
         cube: String,
         under: Vec<ElementId>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
-        #[serde(default)]
         catalog: u64,
-        /// As for `ReadCells`.
-        #[serde(default)]
-        positions: bool,
     },
-    Leaves(Vec<(Vec<ElementId>, f64)>),
     LeavesAt {
-        leaves: Vec<(Vec<ElementId>, f64)>,
+        /// The leaves' places, and their numbers in the same order.
+        places: Addresses,
+        values: Vec<f64>,
         positions: Vec<(u32, u64)>,
     },
     ExecuteMdx {
@@ -204,14 +194,11 @@ enum Msg {
         identity: Option<(String, Vec<String>, bool)>,
         /// The sandbox the query reads through: owner, name and the
         /// revision the asking node saw.
-        #[serde(default)]
         sandbox: Option<(String, String, u64)>,
         /// The subsets of the asking session.
-        #[serde(default)]
         session_subsets: Vec<crate::session_subsets::Entry>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
-        #[serde(default)]
         catalog: u64,
     },
     Cellset(WireCellset),
@@ -226,6 +213,14 @@ enum Msg {
     /// its system clock), to compare the nodes' clocks.
     Clock,
     ClockAt(u64),
+    /// The cubes of a shard the node asked knows to be owned (see
+    /// `Database::owners_of_shard`), asked by a new leader of the shard.
+    ShardOwners {
+        db: String,
+        shard: u32,
+    },
+    /// Cube, owner, and the milliseconds left of its lease.
+    Owners(Vec<(String, u64, u64)>),
     /// Whether the node asked has applied a shard's log to `index`.
     AppliedHere {
         db: String,
@@ -326,19 +321,24 @@ const BATCH_CELLS: usize = 100_000;
 /// command too large for one entry goes as pieces, an entry each (see
 /// `raft::Part`): it is applied with the last, whose answer is its own.
 async fn propose(raft: Raft, cmd: Cmd) -> Proposed {
-    let Some(pieces) = cmd.pieces(crate::raft::PART_BYTES) else {
-        return propose_entry(&raft, cmd, WRITE_TIMEOUT).await;
+    let mut pieces = match cmd.into_pieces(crate::raft::PART_BYTES) {
+        Ok(pieces) => pieces,
+        Err(cmd) => return propose_entry(&raft, cmd, WRITE_TIMEOUT).await,
     };
-    drop(cmd);
-    let of = pieces.len();
+    let of = pieces.of();
     let mut outcome = Proposed::Failed("a command of no pieces".into());
-    for (i, piece) in pieces.into_iter().enumerate() {
+    let mut i = 0;
+    while let Some(piece) = pieces.next_piece().await {
         // (The last piece is answered once the whole command is applied.)
         let wait = if i + 1 == of { WRITE_TIMEOUT + Duration::from_millis(of as u64 * 250) } else { WRITE_TIMEOUT };
         outcome = propose_entry(&raft, piece, wait).await;
+        i += 1;
         if !matches!(&outcome, Proposed::Reply(r) if r.error.is_none()) {
-            break;
+            return outcome;
         }
+    }
+    if i < of {
+        return Proposed::Failed(format!("only {i} pieces of {of} of a command could be written out"));
     }
     outcome
 }
@@ -457,6 +457,11 @@ pub struct Cluster {
     /// The groups a thread is retiring this node's member of (see
     /// `retire_later`).
     retiring: Mutex<std::collections::HashSet<(String, Group)>>,
+    /// Per shard this node leads, the term in which it took up the cube
+    /// ownerships granted before it led (see `settle_owners`).
+    settled: Mutex<HashMap<(String, u32), u64>>,
+    /// Held while a shard's are taken up.
+    settling: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
 }
 
 /// A follower out of touch with its leader for longer than this serves no
@@ -482,7 +487,8 @@ impl Cluster {
         sandbox: Option<(String, String, u64)>,
     ) -> Result<Vec<CellValue>> {
         let catalog = self.catalog_seen(database);
-        let msg = Msg::ReadCells { db: database.into(), cube: cube.into(), coords, sandbox, catalog, positions: true };
+        let coords = Addresses::of(&coords)?;
+        let msg = Msg::ReadCells { db: database.into(), cube: cube.into(), coords, sandbox, catalog };
         self.route(
             database,
             Some(shard),
@@ -494,7 +500,6 @@ impl Cluster {
                     self.saw_positions(database, &positions);
                     Ok(Routed::Done(cells))
                 }
-                Msg::Cells(v) => Ok(Routed::Done(v)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
                 other => Err(io_err(format!("unexpected reply {other:?}"))),
             },
@@ -569,6 +574,8 @@ impl Cluster {
             #[cfg(feature = "test-support")]
             retire_held: AtomicBool::new(false),
             retiring: Mutex::new(std::collections::HashSet::new()),
+            settled: Mutex::new(HashMap::new()),
+            settling: Mutex::new(HashMap::new()),
         });
         *cluster.this.lock() = Arc::downgrade(&cluster);
         cluster
@@ -1122,6 +1129,20 @@ impl Cluster {
         Ok(())
     }
 
+    /// Takes up the cube ownerships of every shard this node has come to
+    /// lead (see `settle_owners`): at once, not with the first write.
+    fn settle_led(&self) {
+        let led: Vec<(String, u32)> = self
+            .groups
+            .read()
+            .iter()
+            .filter_map(|((db, g), (raft, _))| g.filter(|_| self.is_leader(raft)).map(|s| (db.clone(), s)))
+            .collect();
+        for (db, shard) in led {
+            let _ = self.settle_owners(&db, shard);
+        }
+    }
+
     fn is_leader(&self, raft: &Raft) -> bool {
         let m = raft.metrics();
         let m = m.borrow();
@@ -1425,8 +1446,9 @@ impl Cluster {
                 },
                 None,
             ),
-            Some(_) => {
-                let (w, accepted) = db.prepare_shard(group.expect("shard group"), &ops, holder)?;
+            Some(shard) => {
+                self.settle_owners(db.name(), shard)?;
+                let (w, accepted) = db.prepare_shard(shard, &ops, holder)?;
                 (
                     Cmd {
                         timestamp_us: now_us(),
@@ -1518,6 +1540,7 @@ impl Cluster {
         if !self.is_leader(&raft) {
             return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
+        self.settle_owners(db.name(), c.shard())?;
         db.own_cube(c, holder, wait, Some(lease))?;
         Ok(Routed::Done(db.applied_lsn(Some(c.shard()))))
     }
@@ -1590,6 +1613,7 @@ impl Cluster {
         if c.shard() != shard {
             return Ok(Routed::Done(false));
         }
+        self.settle_owners(db.name(), shard)?;
         db.renew_cube(c, holder, lease)?;
         Ok(Routed::Done(true))
     }
@@ -1966,6 +1990,65 @@ impl Remote for Cluster {
         }
     }
 
+    /// Cube ownership is a lease in the memory of the shard's leader: a
+    /// node that has just been elected does not know the ones its
+    /// predecessor granted. Before it grants one or takes a write in a term
+    /// of its own, it asks every other node which cubes of the shard it
+    /// knows to be owned (the old leader, if it is up, what it granted; every
+    /// node, what its transactions own there) and takes them up for what is
+    /// left of their leases. (Taken up only with the owner's next renewal,
+    /// up to a fifth of a lease later, another writer got in between.) A
+    /// node that does not answer in time, or that this node could not reach
+    /// a moment ago, is not waited for: what its transactions own lapses
+    /// then, as when it is cut off from the leader. Done as soon as the node
+    /// leads (see `settle_led`); a grant or write that comes first waits.
+    fn settle_owners(&self, database: &str, shard: u32) -> Result<()> {
+        let Some(raft) = self.raft(database, Some(shard)) else { return Ok(()) };
+        let term = {
+            let m = raft.metrics();
+            let m = m.borrow();
+            if m.current_leader != Some(self.me) {
+                return Ok(());
+            }
+            m.current_term
+        };
+        let key = (database.to_string(), shard);
+        if self.settled.lock().get(&key) == Some(&term) {
+            return Ok(());
+        }
+        let one = self.settling.lock().entry(key.clone()).or_default().clone();
+        let _settling = one.lock();
+        if self.settled.lock().get(&key) == Some(&term) {
+            return Ok(());
+        }
+        let db = self.database(&self.registry_hint(), database)?;
+        let others: Vec<String> = {
+            let m = self.membership.read();
+            m.nodes.iter().filter(|n| n.id != self.me).map(|n| n.name.clone()).collect()
+        };
+        let msg = Msg::ShardOwners { db: database.into(), shard };
+        let down = |node: &String| {
+            let peer = self.peers.read().get(node).cloned();
+            peer.is_some_and(|p| p.down_until.lock().is_some_and(|until| Instant::now() < until))
+        };
+        let ask = |node: &String| match down(node) {
+            true => Vec::new(),
+            false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
+                Ok(Msg::Owners(owners)) => owners,
+                _ => Vec::new(),
+            },
+        };
+        let mut owners = db.owners_of_shard(shard);
+        let asked: Vec<Vec<(String, u64, u64)>> = std::thread::scope(|s| {
+            let asking: Vec<_> = others.iter().map(|n| s.spawn(|| ask(n))).collect();
+            asking.into_iter().map(|a| a.join().unwrap_or_default()).collect()
+        });
+        owners.extend(asked.into_iter().flatten());
+        db.adopt_owners(shard, &owners);
+        self.settled.lock().insert(key, term);
+        Ok(())
+    }
+
     fn serves_reads(&self, database: &str, shard: u32) -> bool {
         let group = Some(shard);
         let Some(raft) = self.raft(database, group) else { return false };
@@ -2025,7 +2108,7 @@ impl Remote for Cluster {
         under: Vec<ElementId>,
     ) -> Result<Vec<(Vec<ElementId>, f64)>> {
         let catalog = self.catalog_seen(database);
-        let msg = Msg::LeafCells { db: database.into(), cube: cube.into(), under, catalog, positions: true };
+        let msg = Msg::LeafCells { db: database.into(), cube: cube.into(), under, catalog };
         self.route(
             database,
             Some(shard),
@@ -2033,11 +2116,11 @@ impl Remote for Cluster {
             || Ok(Routed::NotLeader(None)),
             &msg,
             |m| match m {
-                Msg::LeavesAt { leaves, positions } => {
+                Msg::LeavesAt { places, values, positions } => {
+                    let leaves = places.zip(values)?;
                     self.saw_positions(database, &positions);
                     Ok(Routed::Done(leaves))
                 }
-                Msg::Leaves(v) => Ok(Routed::Done(v)),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
                 other => Err(io_err(format!("unexpected reply {other:?}"))),
             },
@@ -2048,6 +2131,27 @@ impl Remote for Cluster {
 impl Cluster {
     fn registry_hint(&self) -> Weak<Registry> {
         self.registry.lock().clone()
+    }
+}
+
+/// Sends a query's result from one end of a connection between nodes to
+/// the other, as a node answers another's query (tests: what the two ends
+/// hold meanwhile).
+#[cfg(feature = "test-support")]
+pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResult> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(io_err)?;
+    let at = listener.local_addr().map_err(io_err)?;
+    let sender = std::thread::spawn(move || -> Result<()> {
+        let (s, _) = listener.accept().map_err(io_err)?;
+        let msg = Msg::Cellset(WireCellset::from(result));
+        write_msg(&mut Wire::Plain(s), &msg)
+    });
+    let mut s = Wire::Plain(TcpStream::connect(at).map_err(io_err)?);
+    let reply = read_reply(&mut s, || None);
+    sender.join().map_err(|_| io_err("the sender failed"))??;
+    match reply? {
+        Msg::Cellset(w) => w.into_result(model),
+        other => Err(io_err(format!("unexpected reply {}", other.kind()))),
     }
 }
 
@@ -2063,6 +2167,79 @@ mod tests {
                 && !crate::auth::same_text("s3cret", "s3cre")
                 && !crate::auth::same_text("", "x")
         );
+    }
+
+    /// A message larger than a whole frame is written onto the connection
+    /// as it is encoded, with its length counted first; a message is read
+    /// from the connection as it arrives, and must be the whole frame.
+    #[test]
+    fn frames_are_written_and_read_as_they_go() {
+        let cells: Vec<CellValue> = (0..20_000).map(|i| CellValue::Number(f64::from(i) + 0.5)).collect();
+        let msg = Msg::CellsAt { cells: cells.clone(), positions: vec![(1, 2)] };
+        let mut whole = Vec::new();
+        write_frame(&mut whole, &msg, usize::MAX).unwrap();
+        // Larger than a whole frame: written out twice, the same bytes.
+        let mut streamed = Vec::new();
+        write_frame(&mut streamed, &msg, 1_000).unwrap();
+        assert!(whole.len() > 100_000 && streamed == whole);
+        let len = u32::from_le_bytes(whole[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, whole.len() - 4);
+        // Read as it arrives, a few bytes at a time.
+        struct Dribble<'a>(&'a [u8]);
+        impl Read for Dribble<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.0.len()).min(7);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut r = Dribble(&whole[4..]);
+        match decode_frame::<_, Msg>(&mut r, len, || None).unwrap() {
+            Msg::CellsAt { cells: back, positions } => assert!(back == cells && positions == [(1, 2)]),
+            other => panic!("{}", other.kind()),
+        }
+        // A frame longer than its message, one cut short, one that does not
+        // decode: refused (the connection is then dropped).
+        let mut longer = whole[4..].to_vec();
+        longer.push(0);
+        assert!(decode_frame::<_, Msg>(&mut Dribble(&longer), len + 1, || None).is_err());
+        assert!(decode_frame::<_, Msg>(&mut Dribble(&whole[4..len]), len, || None).is_err());
+        assert!(decode_frame::<_, Msg>(&mut Dribble(&[0xff; 64]), 64, || None).is_err());
+        // Nothing more of the connection than the frame is read.
+        let mut two = whole[4..].to_vec();
+        two.extend_from_slice(b"next");
+        let mut r = Dribble(&two);
+        assert!(decode_frame::<_, Msg>(&mut r, len, || None).is_ok());
+        assert_eq!(r.0, b"next");
+        // A wait given up while the frame comes says why.
+        struct Silent;
+        impl Read for Silent {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(ErrorKind::WouldBlock, "nothing yet"))
+            }
+        }
+        let e = decode_frame::<_, Msg>(&mut Silent, 10, || Some(io_err("the leader changed"))).unwrap_err();
+        assert!(e.to_string().contains("the leader changed"), "{e}");
+    }
+
+    /// Places of cells go as one block of ids, and come back as they went;
+    /// blocks that do not divide into places are refused.
+    #[test]
+    fn places_of_cells_go_as_one_block() {
+        let rows = vec![vec![1, 2, 3], vec![4, 5, 6]];
+        let a = Addresses::of(&rows).unwrap();
+        assert_eq!((a.width, a.ids.len()), (3, 6));
+        assert_eq!(a.rows().unwrap(), vec![&[1, 2, 3][..], &[4, 5, 6][..]]);
+        assert!(Addresses::of(&[vec![1], vec![1, 2]]).is_err());
+        assert!(Addresses { width: 4, ids: vec![1, 2, 3, 4, 5, 6] }.rows().is_err());
+        assert!(Addresses { width: 0, ids: vec![1] }.rows().is_err());
+        assert!(Addresses::of(&[]).unwrap().rows().unwrap().is_empty());
+        let leaves = vec![(vec![1, 2], 1.5), (vec![3, 4], -2.0)];
+        let (places, values) = Addresses::split(leaves.clone(), 2).unwrap();
+        assert_eq!(places.zip(values).unwrap(), leaves);
+        assert!(Addresses::split(leaves.clone(), 3).is_err());
+        assert!(Addresses { width: 2, ids: vec![1, 2, 3] }.zip(vec![1.0, 2.0]).is_err());
     }
 
     fn handshake_config(node: &str, secret: &str) -> ClusterConfig {

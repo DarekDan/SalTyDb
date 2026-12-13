@@ -259,6 +259,25 @@ fn all_read(nodes: &[&Node], q: &str, want: Value) {
     }
 }
 
+/// As `within`, saying on a hang what `progress` says.
+#[track_caller]
+fn within_saying<T: Send + 'static>(
+    secs: u64,
+    f: impl FnOnce() -> T + Send + 'static,
+    progress: impl Fn() -> String,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(p)) => std::panic::resume_unwind(p),
+        Err(_) => panic!("HANG: did not finish within {secs} s: {}", progress()),
+    }
+}
+
 /// Runs `f` on a thread joined with a deadline (a hang fails the test).
 #[track_caller]
 fn within<T: Send + 'static>(secs: u64, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -1016,49 +1035,81 @@ fn a_write_read_back_while_its_cube_moves_is_the_one_written() {
     let cl = Cluster::new(3, 2);
     let nodes = Arc::new(cl.model(dir.path(), 3, 1));
     let n2 = nodes.clone();
-    let (wrong, read, moves, last) = within(180, "writers reading back", move || {
-        let stop = AtomicBool::new(false);
-        let wrong = std::sync::Mutex::new(Vec::new());
-        let read = AtomicU64::new(0);
-        let (moves, last) = std::thread::scope(|sc| {
-            let writers: Vec<_> = (0..n2.len())
-                .map(|i| {
-                    let (nodes, stop, wrong, read) = (&n2, &stop, &wrong, &read);
-                    sc.spawn(move || {
-                        let (mut n, mut last) = (0u64, 0u64);
-                        let region = format!("R{i}");
-                        let q = cell_q("K0", &region, "Sales");
-                        while !stop.load(Ordering::Relaxed) {
-                            n += 1;
-                            match nodes[i].write("K0", &region, "Sales", n as f64) {
-                                204 => last = n,
-                                0 => panic!("the connection to node {i} broke"),
-                                _ => {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                    continue;
+    // (What a failure needs said: it came once under load, its message lost.)
+    let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+    let (p2, p3) = (progress.clone(), progress.clone());
+    let (wrong, read, moves, last) = within_saying(
+        180,
+        move || {
+            let progress = p2;
+            let stop = AtomicBool::new(false);
+            let wrong = std::sync::Mutex::new(Vec::new());
+            let read = AtomicU64::new(0);
+            let (moves, last) = std::thread::scope(|sc| {
+                let writers: Vec<_> = (0..n2.len())
+                    .map(|i| {
+                        let (nodes, stop, wrong, read, progress) = (&n2, &stop, &wrong, &read, &progress);
+                        sc.spawn(move || {
+                            let (mut n, mut last) = (0u64, 0u64);
+                            let region = format!("R{i}");
+                            let q = cell_q("K0", &region, "Sales");
+                            while !stop.load(Ordering::Relaxed) {
+                                n += 1;
+                                match nodes[i].write("K0", &region, "Sales", n as f64) {
+                                    204 => {
+                                        last = n;
+                                        progress[0].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    0 => panic!("the connection to node {i} broke"),
+                                    _ => {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                        continue;
+                                    }
+                                }
+                                // (A read that fails during a move says nothing.)
+                                if let Some(v) = nodes[i].try_mdx(&q).and_then(|v| v.first().and_then(Value::as_f64)) {
+                                    read.fetch_add(1, Ordering::Relaxed);
+                                    progress[1].fetch_add(1, Ordering::Relaxed);
+                                    if v as u64 != n {
+                                        wrong.lock().unwrap().push((region.clone(), n, v));
+                                    }
                                 }
                             }
-                            // (A read that fails during a move says nothing.)
-                            if let Some(v) = nodes[i].try_mdx(&q).and_then(|v| v.first().and_then(Value::as_f64)) {
-                                read.fetch_add(1, Ordering::Relaxed);
-                                if v as u64 != n {
-                                    wrong.lock().unwrap().push((region.clone(), n, v));
-                                }
-                            }
-                        }
-                        last
+                            last
+                        })
                     })
-                })
-                .collect();
-            let moves = moving(&n2, "K0", 3000);
-            stop.store(true, Ordering::Relaxed);
-            let last: Vec<u64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
-            (moves, last)
-        });
-        (wrong.into_inner().unwrap(), read.into_inner(), moves, last)
-    });
-    assert!(moves >= 3, "{moves} moves were made");
-    assert!(read > 50, "{read} writes were read back");
+                    .collect();
+                // (Moves go on until enough writes were read back: on a busy
+                // machine three seconds of moves saw some thirty.)
+                let began = Instant::now();
+                let mut moves = moving(&n2, "K0", 3000);
+                while (moves < 3 || progress[1].load(Ordering::Relaxed) <= 60)
+                    && began.elapsed() < Duration::from_secs(90)
+                {
+                    moves += moving(&n2, "K0", 1000);
+                }
+                progress[2].store(moves + 1, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                let last: Vec<u64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+                (moves, last)
+            });
+            (wrong.into_inner().unwrap(), read.into_inner(), moves, last)
+        },
+        move || {
+            let [written, read, moved] = &*p3;
+            format!(
+                "writers reading back: {} writes acknowledged, {} read back, {}",
+                written.load(Ordering::Relaxed),
+                read.load(Ordering::Relaxed),
+                match moved.load(Ordering::Relaxed) {
+                    0 => "the moves still under way".to_string(),
+                    m => format!("{} moves made, the writers not stopping", m - 1),
+                }
+            )
+        },
+    );
+    assert!(moves >= 3, "{moves} moves were made ({} writes acknowledged, {read} read back)", last.iter().sum::<u64>());
+    assert!(read > 50, "{read} writes were read back ({moves} moves, last writes acknowledged {last:?})");
     assert!(
         wrong.is_empty(),
         "{} of {read} writes read back as another value ({moves} moves); the first (region, written, read): {:?}",

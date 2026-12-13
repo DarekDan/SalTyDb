@@ -203,8 +203,15 @@ cubes that exceed one machine.
   the cube): the leader holds every other writer of the cube off until the owner commits, the
   owner's writes carry its id so they pass, and a node that locked a cube first waits for its
   replica to apply what the leader had applied at the grant, so its reads are current. An
-  ownership held by another node lapses after `LockLeaseSeconds`; it is not replicated, so a
-  leader change while a cube is owned lets the next writer through early.
+  ownership held by another node lapses after `LockLeaseSeconds`. It is not replicated: a node
+  newly elected leader of a shard, before it grants an ownership or takes a write in its term,
+  asks every other node which cubes of the shard it knows to be owned (the old leader, if it is
+  up, what it granted; every node, what its own transactions own there) and takes them up for
+  what is left of their leases, so the next writer waits for the owner as it did at the old
+  leader. This is done as soon as the node leads; a grant or write that comes first waits for it.
+  A node that does not answer within 2 s, or that the new leader could not reach a moment
+  before, is not waited for: what its transactions own lapses then, as it does when such a node
+  is cut off from the leader for longer than a lease.
 
 ## Consensus and failover
 
@@ -231,21 +238,32 @@ cubes that exceed one machine.
   A request forwarded to a leader is given up when this node's own member of the group learns
   of another leader, or the connection notices a silent peer (three seconds). A read is then
   sent to the new leader. A change is not: the old leader may have applied it, so the client
-  is told (`503`: sent and not confirmed) and decides. Sending it again by itself would need
-  the leaders to recognize a change they have already applied, which they do not yet.
+  is told (`503`: sent and not confirmed) and decides. This stays so by design. Sending the
+  change again safely needs a new leader to recognize a change already applied: every change
+  would carry an id of its request, and every replica would keep the ids of the changes it
+  applied as part of its replicated state (in the shard's log records, checkpoints, snapshots
+  and catalog images, and dropped by the entries' times, as pieces of large commands are), so
+  that every leader to come answers a change sent again from that table. That is a stored
+  format of its own on every node and a lookup on every write, for a case the client is told
+  about and can settle: most changes set cells to values, and sending one of those again is
+  safe; an increment or a process that is not is for the client to look at first.
 * Cube ownership (a process's cubes, `Synchronized`) held for a transaction on another node
   is a lease of `Engine.LockLeaseSeconds` (15) that the owning node renews several times per
   lease while the transaction lives: a node that dies frees its cubes within the lease.
-  Ownership lives in the leader's memory: after a change of leader it is taken up again at
-  the new leader with the next renewal, and another writer can get in between.
+  Ownership lives in the leader's memory; a new leader takes it up from the other nodes
+  before it grants one or takes a write (see above).
 * Recommended implementation: the `openraft` crate (MIT/Apache-2.0), with our own log storage
   (the existing CRC-framed CBOR segments) and network layer.
 
 ## Inter-node protocol
 
-A dedicated peer port speaking length-prefixed CBOR frames over TCP (TLS later): Raft
+A dedicated peer port speaking length-prefixed CBOR frames over TCP (or TLS): Raft
 messages, cell fetch / cell update batches, snapshot streaming, forwarded REST requests and
-cellset routing. JSON REST stays the client-facing API.
+cellset routing. JSON REST stays the client-facing API. A frame is decoded from the connection
+as it arrives (never read into a buffer first), and a message larger than 1 MiB is written onto
+the connection as it is encoded, its length counted by encoding it once before. A query's
+result goes as its columns (`mdx::Cells`), and cells' places as one block of ids with a width.
+Nodes of different versions do not talk to each other: a cluster is upgraded all at once.
 
 ## S2 implementation notes
 

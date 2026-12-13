@@ -342,3 +342,154 @@ fn message_log_entries_are_filtered_as_they_are_read() {
     );
     assert!(peak < 1 << 20 && filtered < 4 << 20, "{peak} {filtered}");
 }
+
+/// A query's result sent from one node to another is written onto the
+/// connection column by column and read back into columns: neither end
+/// holds a structure a cell or the whole message as bytes (peak memory
+/// #7, #29). It was a copy of about 120 bytes a cell on each end, and the
+/// whole frame on each end beside it.
+#[test]
+fn a_result_sent_to_another_node_is_held_as_its_columns() {
+    use saltydb_core::mdx::{CellResult, Cells, CellsetResult};
+    use saltydb_core::CellValue;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = saltydb_core::DatabaseConfig::in_dir("Wire", dir.path().join("data"));
+    cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+    let db = saltydb_core::Database::open(cfg).unwrap();
+    let model = db.model();
+    const N: u32 = 1_000_000;
+    let result = || CellsetResult {
+        database: None,
+        cube: "C".into(),
+        axes: Vec::new(),
+        cells: (0..N)
+            .map(|i| CellResult {
+                value: CellValue::Number(f64::from(i) * 1.5),
+                is_null: false,
+                coords: Some(vec![i % 5000, i / 5000, 7].into()),
+                consolidated: false,
+                calculated: false,
+                rule_derived: false,
+                picklist: None,
+                format_string: "#,##0.00".into(),
+                hidden: false,
+                restricted: false,
+                annotated: false,
+            })
+            .collect::<Cells>(),
+        cell_properties: None,
+        flags_pending: false,
+    };
+    let columns = result().cells.bytes();
+    let (back, peak) = least_peak(|| {
+        let r = result();
+        let before = LIVE.load(Ordering::Relaxed);
+        let back = saltydb_server::cluster::send_cellset(r, &model).unwrap();
+        (back, before)
+    });
+    let (back, _) = back;
+    assert_eq!(back.cells.len(), N as usize);
+    assert_eq!(back.cells.coords(4321), Some(&[4321, 0, 7][..]));
+    assert_eq!(back.cells.value(N as usize - 1), Some(CellValue::Number(f64::from(N - 1) * 1.5)));
+    // (The peak counts the result made to be sent too: the columns once
+    // on each end, and what a column's growth holds for a moment.)
+    let sent = peak.saturating_sub(columns);
+    println!(
+        "a result of {N} cells: columns {:.1} MB, peak over them while sent {:.1} MB",
+        columns as f64 / MB,
+        sent as f64 / MB
+    );
+    assert!(sent < 3 * columns, "{sent} bytes held to send {columns} bytes of columns");
+}
+
+/// A command too large for one consensus entry is cut into pieces as they
+/// are proposed: what is held besides the command is a few pieces, not
+/// its whole encoding (peak memory #23). A write of cells gains little:
+/// its cells are written out as one block (`ops::cell_frame`), built for
+/// a moment each time the command is, and that block is most of the peak.
+#[test]
+fn a_large_commands_pieces_are_held_a_few_at_a_time() {
+    use saltydb_core::{CellValue, CellWrite, ElementType, Op};
+    use saltydb_server::raft::{Cmd, PART_BYTES};
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    struct Count;
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let command = |ops: Vec<Op>| Cmd { timestamp_us: 1, ops, shard: None, batch: Vec::new(), part: None, user: None };
+    // (Peaks over what was held before: the command made counts, and what
+    // writing it out takes by itself.)
+    let measure = |what: &str, make: &dyn Fn() -> Cmd| -> (usize, usize) {
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&make(), &mut encoded).unwrap();
+        let encoded = encoded.len();
+        let ((of, bytes), peak) = least_peak(|| {
+            let pieces = make().into_pieces(PART_BYTES).expect("larger than a piece");
+            let of = pieces.of();
+            let bytes: usize = pieces.map(|p| p.part.unwrap().bytes.0.len()).sum();
+            (of, bytes)
+        });
+        assert_eq!(bytes, encoded);
+        let (_, written) = least_peak(|| ciborium::into_writer(&make(), &mut Count).unwrap());
+        // As the pieces were held before: written out straight into all of
+        // them at once, beside the command.
+        struct Cut(Vec<Vec<u8>>);
+        impl std::io::Write for Cut {
+            fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len();
+                while !buf.is_empty() {
+                    if self.0.last().is_none_or(|p| p.len() == PART_BYTES) {
+                        self.0.push(Vec::with_capacity(PART_BYTES));
+                    }
+                    let piece = self.0.last_mut().unwrap();
+                    let take = buf.len().min(PART_BYTES - piece.len());
+                    piece.extend_from_slice(&buf[..take]);
+                    buf = &buf[take..];
+                }
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_, whole) = least_peak(|| {
+            let cmd = make();
+            let mut cut = Cut(Vec::new());
+            ciborium::into_writer(&cmd, &mut cut).unwrap();
+            cut.0.len()
+        });
+        println!(
+            "{what}: {:.1} MB in {of} pieces; peak {:.1} MB (written out alone {:.1} MB; all pieces held {:.1} MB)",
+            encoded as f64 / MB,
+            peak as f64 / MB,
+            written as f64 / MB,
+            whole as f64 / MB
+        );
+        assert!(peak < written + 4 * PART_BYTES + (1 << 20), "{what}: {peak} bytes held ({written} to write it out)");
+        (peak, whole)
+    };
+    let elements = || {
+        command(
+            (0..300_000)
+                .map(|i| Op::AddElement {
+                    dimension: "Wide".into(),
+                    hierarchy: String::new(),
+                    name: format!("element number {i}"),
+                    element_type: ElementType::Numeric,
+                })
+                .collect(),
+        )
+    };
+    let (peak, whole) = measure("a model change", &elements);
+    assert!(peak + (4 << 20) < whole, "{peak} bytes against {whole} with every piece held");
+    let cells: Vec<CellWrite> = (0..1_000_000u32)
+        .map(|i| CellWrite { coords: vec![i, i % 7, 3], value: CellValue::Number(f64::from(i)) })
+        .collect();
+    measure("a write of cells", &|| command(vec![Op::WriteCells { cube: "C".into(), cells: cells.clone() }]));
+}

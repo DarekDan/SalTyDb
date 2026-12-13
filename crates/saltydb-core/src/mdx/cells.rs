@@ -26,7 +26,7 @@ pub(crate) const ANNOTATED: u8 = 64;
 pub(crate) const STRING: u8 = 128;
 
 /// Where the cells' coordinates are in the column of them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 enum Places {
     /// No cell yet.
     #[default]
@@ -40,7 +40,12 @@ enum Places {
 }
 
 /// The cells of a result (see the module).
-#[derive(Debug, Clone, Default)]
+///
+/// Written (to another node) column by column as they are, and read back
+/// into columns: no cell is put together on either side. Columns read
+/// that do not fit together are refused (see `Columns`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Columns")]
 pub struct Cells {
     /// A number; of a string cell, which string it is (see `string`).
     values: Vec<f64>,
@@ -55,6 +60,63 @@ pub struct Cells {
     text: String,
     ends: Vec<usize>,
     picklists: HashMap<u32, Vec<String>>,
+}
+
+/// The columns of [`Cells`] as they are read, before they are known to
+/// fit together.
+#[derive(serde::Deserialize)]
+struct Columns {
+    values: Vec<f64>,
+    flags: Vec<u8>,
+    coords: Vec<ElementId>,
+    places: Places,
+    format: Vec<u16>,
+    formats: Vec<Arc<str>>,
+    text: String,
+    ends: Vec<usize>,
+    picklists: HashMap<u32, Vec<String>>,
+}
+
+impl TryFrom<Columns> for Cells {
+    type Error = String;
+
+    /// The columns, if every cell can be read from them as `Cells` reads
+    /// one (lengths, the places of coordinates, formats and strings).
+    fn try_from(c: Columns) -> std::result::Result<Cells, String> {
+        let n = c.values.len();
+        let places = match &c.places {
+            Places::Unset => n == 0,
+            Places::Uniform(w) => w.checked_mul(n) == Some(c.coords.len()),
+            Places::Indexed { at, len } => {
+                at.len() == n
+                    && len.len() == n
+                    && at.iter().zip(len).all(|(a, l)| *a == u32::MAX || *a as usize + *l as usize <= c.coords.len())
+            }
+        };
+        let strings = c.ends.windows(2).all(|w| w[0] <= w[1])
+            && c.ends.iter().all(|e| *e <= c.text.len() && c.text.is_char_boundary(*e));
+        let fits = c.flags.len() == n
+            && places
+            && (n == 0 || !c.formats.is_empty())
+            && (c.format.is_empty() || c.format.len() == n)
+            && c.format.iter().all(|f| (*f as usize) < c.formats.len())
+            && strings
+            && c.picklists.keys().all(|k| (*k as usize) < n);
+        if !fits {
+            return Err("cells whose columns do not fit together".into());
+        }
+        Ok(Cells {
+            values: c.values,
+            flags: c.flags,
+            coords: c.coords,
+            places: c.places,
+            format: c.format,
+            formats: c.formats,
+            text: c.text,
+            ends: c.ends,
+            picklists: c.picklists,
+        })
+    }
 }
 
 /// A cell's value, borrowed from the columns.
@@ -544,6 +606,61 @@ mod tests {
                 }
                 assert!(cells.get(n).is_none() && cells.view(n).is_none() && cells.coords(n).is_none());
             }
+        }
+    }
+
+    /// Cells written out and read back are the cells written, column by
+    /// column; columns that do not fit together are refused.
+    #[test]
+    fn cells_written_out_read_back_as_they_were() {
+        for n in [0, 1, 4, 500] {
+            for from in [0, 3] {
+                let made: Vec<CellResult> = (from..from + n).map(cell).collect();
+                let cells: Cells = made.iter().cloned().collect();
+                let mut bytes = Vec::new();
+                ciborium::into_writer(&cells, &mut bytes).unwrap();
+                let back: Cells = ciborium::from_reader(&bytes[..]).unwrap();
+                assert_eq!(back.len(), n);
+                for (i, c) in made.iter().enumerate() {
+                    assert_eq!(format!("{:?}", all(&back.at(i))), format!("{:?}", all(c)), "cell {i} of {n}");
+                }
+            }
+        }
+        // A grid: its coordinates, a run of ids.
+        let grid: Cells =
+            (0..100).map(|i| CellResult { coords: Some(Coords::from(vec![i as ElementId, 1])), ..cell(2) }).collect();
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&grid, &mut bytes).unwrap();
+        let back: Cells = ciborium::from_reader(&bytes[..]).unwrap();
+        assert!(matches!(back.places, Places::Uniform(2)));
+        assert_eq!(back.coords(99), Some(&[99, 1][..]));
+        // Columns that do not fit together.
+        let broken: [fn(&mut Cells); 9] = [
+            |c| {
+                c.flags.pop();
+            },
+            |c| c.places = Places::Uniform(3),
+            |c| c.places = Places::Unset,
+            |c| c.formats.clear(),
+            |c| c.format = vec![7; c.values.len()],
+            |c| c.format = vec![0; 3],
+            |c| c.ends.push(c.text.len() + 1),
+            |c| {
+                c.picklists.insert(c.values.len() as u32, Vec::new());
+            },
+            |c| {
+                if let Places::Indexed { at, .. } = &mut c.places {
+                    at[0] = c.coords.len() as u32;
+                }
+            },
+        ];
+        for (k, f) in broken.iter().enumerate() {
+            let mut cells: Cells = (0..40).map(cell).collect();
+            assert!(matches!(cells.places, Places::Indexed { .. }));
+            f(&mut cells);
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&cells, &mut bytes).unwrap();
+            assert!(ciborium::from_reader::<Cells, _>(&bytes[..]).is_err(), "broken columns {k} were read");
         }
     }
 

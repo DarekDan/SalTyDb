@@ -2662,24 +2662,24 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "Append": { "db": DB, "group": 77, "req": old_append } }),
         json!({ "CubeCount": { "db": DB, "cube": "Nowhere" } }),
         json!({ "CubeCells": { "db": DB, "cube": "Nowhere", "start": 0, "limit": 10 } }),
-        json!({ "LockCube": { "db": DB, "cube": "Nowhere", "holder": 7, "wait_ms": 0, "lease_ms": 1000 } }),
-        json!({ "ReadCells": { "db": DB, "cube": "Nowhere", "coords": [], "sandbox": null } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": [[999999, 0]], "sandbox": null } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": [[0]], "sandbox": null } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": [[0, 0, 0, 0]], "sandbox": null } }),
-        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": [[4294967295u32, 4294967295u32]], "sandbox": null } }),
-        json!({ "LeafCells": { "db": DB, "cube": "Nowhere", "under": [] } }),
-        json!({ "ExecuteMdx": { "db": DB, "mdx": "SELECT FROM WHERE", "strict_names": false, "identity": null } }),
-        json!({ "ExecuteMdx": { "db": DB, "mdx": cell_q("Nowhere", "R0", "Sales"), "strict_names": false, "identity": null } }),
-        json!({ "ExecuteMdx": { "db": "Nowhere", "mdx": cell_q("K0", "R0", "Sales"), "strict_names": false, "identity": null } }),
-        json!({ "Execute": { "db": "Nowhere", "group": null, "ops": [], "holder": 0 } }),
+        json!({ "LockCube": { "db": DB, "cube": "Nowhere", "holder": 7, "wait_ms": 0, "lease_ms": 1000, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "Nowhere", "coords": { "width": 0, "ids": [] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": [999999, 0] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 1, "ids": [0] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 4, "ids": [0, 0, 0, 0] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "ReadCells": { "db": DB, "cube": "K0", "coords": { "width": 2, "ids": [4294967295u32, 4294967295u32] }, "sandbox": null, "catalog": 0 } }),
+        json!({ "LeafCells": { "db": DB, "cube": "Nowhere", "under": [], "catalog": 0 } }),
+        json!({ "ExecuteMdx": { "db": DB, "mdx": "SELECT FROM WHERE", "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
+        json!({ "ExecuteMdx": { "db": DB, "mdx": cell_q("Nowhere", "R0", "Sales"), "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
+        json!({ "ExecuteMdx": { "db": "Nowhere", "mdx": cell_q("K0", "R0", "Sales"), "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
+        json!({ "Execute": { "db": "Nowhere", "group": null, "ops": [], "holder": 0, "user": null, "catalog": 0 } }),
         json!("Ok"),
         json!({ "ClockAt": 5 }),
         json!({ "Count": 1 }),
         json!({ "Applied": true }),
         json!({ "CatalogAt": 3 }),
         json!({ "NotLeader": { "leader": null } }),
-        json!({ "Cells": [] }),
+        json!({ "CellsAt": { "cells": [], "positions": [] } }),
     ];
     for ask in &errors {
         let answer = raw.ask(ask);
@@ -2768,7 +2768,7 @@ fn a_cube_owned_for_a_time_no_clock_can_hold() {
     let other = IDS[(leader + 1) % 3];
     let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
     assert!(raw.send(
-        &json!({ "LockCube": { "db": DB, "cube": "K0", "holder": 7, "wait_ms": u64::MAX, "lease_ms": u64::MAX } })
+        &json!({ "LockCube": { "db": DB, "cube": "K0", "holder": 7, "wait_ms": u64::MAX, "lease_ms": u64::MAX, "catalog": 0 } })
     ));
     let answer = raw.recv();
     let answered = matches!(&answer, Ok(Some(a)) if a.get("Locked").is_some() || a.get("Error").is_some());
@@ -2984,10 +2984,10 @@ fn leaves_asked_for_under_elements_that_do_not_exist_are_answered() {
     let other = IDS[(leader + 1) % 3];
     for under in [json!([999999, 0]), json!([0, 999999]), json!([4294967295u32, 4294967295u32])] {
         let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
-        let ask = json!({ "LeafCells": { "db": DB, "cube": "K0", "under": under } });
+        let ask = json!({ "LeafCells": { "db": DB, "cube": "K0", "under": under, "catalog": 0 } });
         assert!(raw.send(&ask));
         let answer = raw.recv();
-        let answered = matches!(&answer, Ok(Some(a)) if a.get("Leaves").is_some() || a.get("Error").is_some());
+        let answered = matches!(&answer, Ok(Some(a)) if a.get("LeavesAt").is_some() || a.get("Error").is_some());
         assert!(answered, "{ask} was answered {answer:?}");
         assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some(), "after {ask}");
     }
@@ -3007,10 +3007,10 @@ fn leaves_asked_for_under_a_place_of_the_wrong_size_are_answered() {
     let other = IDS[(leader + 1) % 3];
     for under in [json!([0]), json!([]), json!([0, 0, 0, 0])] {
         let mut raw = Raw::admitted(t.cl.peer_ports[leader], other);
-        let ask = json!({ "LeafCells": { "db": DB, "cube": "K0", "under": under } });
+        let ask = json!({ "LeafCells": { "db": DB, "cube": "K0", "under": under, "catalog": 0 } });
         assert!(raw.send(&ask));
         let answer = raw.recv();
-        let answered = matches!(&answer, Ok(Some(a)) if a.get("Leaves").is_some() || a.get("Error").is_some());
+        let answered = matches!(&answer, Ok(Some(a)) if a.get("LeavesAt").is_some() || a.get("Error").is_some());
         assert!(answered, "{ask} was answered {answer:?}");
         assert!(raw.ask(&json!("Clock"))["ClockAt"].as_u64().is_some(), "after {ask}");
     }

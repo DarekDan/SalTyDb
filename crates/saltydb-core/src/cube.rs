@@ -755,6 +755,27 @@ impl Cube {
         }
     }
 
+    /// The owning transaction and how much longer its lease runs (`None`:
+    /// until it lets go), if it has one.
+    pub(crate) fn owner_lease(&self) -> Option<(u64, Option<std::time::Duration>)> {
+        let owner = self.owner.lock();
+        match Self::live_owner(&owner) {
+            0 => None,
+            tx => Some((tx, owner.1.map(|until| until.saturating_duration_since(std::time::Instant::now())))),
+        }
+    }
+
+    /// Makes `tx` the owner, for `lease`, if the cube has no other: an
+    /// ownership another node's leader granted, taken up by this one (see
+    /// `Database::adopt_owners`). Writes already taken are not waited for:
+    /// they were taken by this leader with no owner known.
+    pub(crate) fn adopt_owner(&self, tx: u64, lease: std::time::Duration) {
+        let mut owner = self.owner.lock();
+        if Self::live_owner(&owner) == 0 {
+            *owner = (tx, Some(std::time::Instant::now() + lease));
+        }
+    }
+
     /// The owning transaction, if any (call with the commit lock held).
     pub(crate) fn owner(&self) -> u64 {
         Self::live_owner(&self.owner.lock())

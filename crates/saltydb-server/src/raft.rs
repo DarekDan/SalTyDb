@@ -160,26 +160,78 @@ impl Cmd {
     }
 
     /// The command as pieces of at most `max` bytes each, when it is
-    /// larger than that (`None`: it goes as one entry).
-    pub fn pieces(&self, max: usize) -> Option<Vec<Cmd>> {
+    /// larger than that (`Err`: it goes as one entry, and is given back).
+    ///
+    /// The pieces are written out as they are taken, not all at once: the
+    /// command is written out once to count its bytes (how many pieces
+    /// there are, which every piece says), then again on a thread of its
+    /// own a piece at a time, at most two ahead of the one taken. A command
+    /// of a million cells was held as its whole encoding besides itself
+    /// while its pieces were proposed one by one.
+    pub fn into_pieces(self, max: usize) -> std::result::Result<Pieces, Cmd> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let max = max.max(1);
         if self.part.is_some() || self.weight() < PART_WEIGHT.min(max) {
-            return None;
+            return Err(self);
         }
-        // Written out straight into the pieces (the command is not held
-        // a second time as one run of bytes).
-        struct Cut(Vec<Vec<u8>>, usize);
+        let mut counted = Counted(0);
+        if ciborium::into_writer(&self, &mut counted).is_err() {
+            return Err(self);
+        }
+        let of = counted.0.div_ceil(max);
+        let Ok(of) = u32::try_from(of) else { return Err(self) };
+        if of <= 1 {
+            return Err(self);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let id = now.rotate_left(20)
+            ^ u64::from(std::process::id())
+            ^ NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let at = self.timestamp_us;
+        // Written straight into the pieces, each sent once it is full (the
+        // command is not held a second time as one run of bytes).
+        struct Cut {
+            piece: Vec<u8>,
+            max: usize,
+            seq: u32,
+            of: u32,
+            id: u64,
+            at: u64,
+            tx: tokio::sync::mpsc::Sender<Cmd>,
+        }
+        impl Cut {
+            fn send(&mut self) -> std::io::Result<()> {
+                let bytes = std::mem::replace(&mut self.piece, Vec::with_capacity(self.max.min(1 << 20)));
+                let cmd = Cmd {
+                    timestamp_us: self.at,
+                    ops: Vec::new(),
+                    shard: None,
+                    batch: Vec::new(),
+                    part: Some(Part {
+                        id: self.id,
+                        started_us: self.at,
+                        seq: self.seq,
+                        of: self.of,
+                        bytes: Bytes(bytes),
+                    }),
+                    user: None,
+                };
+                self.seq += 1;
+                // (Nobody takes them any more: the command was given up.)
+                self.tx.blocking_send(cmd).map_err(|_| std::io::Error::other("the pieces are no longer taken"))
+            }
+        }
         impl Write for Cut {
             fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
                 let n = buf.len();
                 while !buf.is_empty() {
-                    if self.0.last().is_none_or(|p| p.len() == self.1) {
-                        self.0.push(Vec::with_capacity(self.1.min(1 << 20)));
-                    }
-                    let piece = self.0.last_mut().expect("pushed");
-                    let take = buf.len().min(self.1 - piece.len());
-                    piece.extend_from_slice(&buf[..take]);
+                    let take = buf.len().min(self.max - self.piece.len());
+                    self.piece.extend_from_slice(&buf[..take]);
                     buf = &buf[take..];
+                    if self.piece.len() == self.max {
+                        self.send()?;
+                    }
                 }
                 Ok(n)
             }
@@ -187,31 +239,70 @@ impl Cmd {
                 Ok(())
             }
         }
-        let mut cut = Cut(Vec::new(), max.max(1));
-        ciborium::into_writer(self, &mut cut).ok()?;
-        let bytes = cut.0;
-        if bytes.len() <= 1 {
-            return None;
-        }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        let id = now.rotate_left(20)
-            ^ u64::from(std::process::id())
-            ^ NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let of = bytes.len() as u32;
-        Some(
-            bytes
-                .into_iter()
-                .enumerate()
-                .map(|(seq, piece)| Cmd {
-                    timestamp_us: self.timestamp_us,
-                    ops: Vec::new(),
-                    shard: None,
-                    batch: Vec::new(),
-                    part: Some(Part { id, started_us: self.timestamp_us, seq: seq as u32, of, bytes: Bytes(piece) }),
-                    user: None,
-                })
-                .collect(),
-        )
+        let mut cut = Cut { piece: Vec::with_capacity(max.min(1 << 20)), max, seq: 0, of, id, at, tx };
+        let cmd = self;
+        std::thread::Builder::new()
+            .name("saltydb-pieces".into())
+            .spawn(move || {
+                if ciborium::into_writer(&cmd, &mut cut).is_ok() && !cut.piece.is_empty() {
+                    let _ = cut.send();
+                }
+                // (Written out twice, the same both times: as many pieces as
+                // counted. Fewer, and the command is not applied: see
+                // `Pieces`.)
+                debug_assert!(cut.seq == cut.of || cut.tx.is_closed(), "{} pieces of {}", cut.seq, cut.of);
+            })
+            .expect("a thread to write out a command's pieces");
+        Ok(Pieces { of, rx })
+    }
+
+    /// [`Self::into_pieces`], all of them at once.
+    #[cfg(test)]
+    pub fn pieces(&self, max: usize) -> Option<Vec<Cmd>> {
+        self.clone().into_pieces(max).ok().map(Iterator::collect)
+    }
+}
+
+/// Counts bytes written.
+struct Counted(usize);
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The pieces of a command (see [`Cmd::into_pieces`]), written out as
+/// they are taken. Dropped before the last, the rest are not written. They
+/// end early only if the command could not be written out: whoever takes
+/// them must then not take the command for applied (it is not: its last
+/// piece never comes).
+pub struct Pieces {
+    of: u32,
+    rx: tokio::sync::mpsc::Receiver<Cmd>,
+}
+
+impl Pieces {
+    /// How many pieces there are.
+    pub fn of(&self) -> usize {
+        self.of as usize
+    }
+
+    /// The next piece (from async code).
+    pub async fn next_piece(&mut self) -> Option<Cmd> {
+        self.rx.recv().await
+    }
+}
+
+/// The pieces in turn (from code that is not async: it waits for each).
+impl Iterator for Pieces {
+    type Item = Cmd;
+    fn next(&mut self) -> Option<Cmd> {
+        self.rx.blocking_recv()
     }
 }
 
@@ -2014,6 +2105,38 @@ mod tests {
         assert!(pieces[0].pieces(16).is_none());
         // Another command has another id.
         assert_ne!(cmd.pieces(4_096).unwrap()[0].part.as_ref().unwrap().id, pieces[0].part.as_ref().unwrap().id);
+    }
+
+    /// A large command's pieces are written out as they are taken: no more
+    /// than one waits ahead of the one taken, and pieces given up stop the
+    /// writing (peak memory #23: all of them were held while the first was
+    /// proposed).
+    #[test]
+    fn pieces_are_written_out_as_they_are_taken() {
+        let mut ops = vec![Op::CreateDimension { name: "Wide".into() }];
+        ops.extend(elements("Wide", 0..20_000));
+        let cmd = Cmd { timestamp_us: 5, ops, shard: None, batch: Vec::new(), part: None, user: None };
+        let mut whole = Vec::new();
+        ciborium::into_writer(&cmd, &mut whole).unwrap();
+        let mut pieces = cmd.clone().into_pieces(4_096).expect("larger than a piece");
+        let of = pieces.of();
+        assert!(of > 50 && of == whole.len().div_ceil(4_096));
+        let first = pieces.next().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(pieces.rx.len() <= 1, "{} pieces written ahead", pieces.rx.len());
+        let mut together = first.part.unwrap().bytes.0;
+        let mut seen = 1;
+        for p in pieces.by_ref() {
+            let part = p.part.unwrap();
+            assert_eq!((part.seq as usize, part.of as usize), (seen, of));
+            together.extend_from_slice(&part.bytes.0);
+            seen += 1;
+        }
+        assert!(seen == of && together == whole);
+        // Given up after one: the rest are not written.
+        let mut pieces = cmd.into_pieces(4_096).expect("larger than a piece");
+        pieces.next().unwrap();
+        drop(pieces);
     }
 
     /// A transaction's write sent to the catalog with what its ids meant
