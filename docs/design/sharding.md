@@ -182,6 +182,13 @@ cubes that exceed one machine.
   last heard from this one (twice `Cluster.ElectionTimeoutMs`; the lease is three fifths of it),
   so no other node can have been elected in that time. A leader cut off from the others still takes
   itself for the leader; without the lease it would answer from the past while they go on.
+  Known limit: the lease rests on clocks and on the consensus task running on time. The age of the
+  majority's last acknowledgement is worked out when the consensus task publishes its state, so a
+  leader whose consensus task is held up for longer than the lease (a machine starved of CPU, a
+  paused process or VM) still sees the last, fresh-looking age. In that time the others may elect
+  a new leader and commit writes, and the old leader can answer reads from before them until its
+  task runs again. Confirming leadership with a majority before each read would close this at
+  up to a heartbeat (about 100 ms) a read; it is not done, so that leader reads stay fast.
   A leader just elected serves reads once it has applied the first entry of its term, and with it
   everything committed before. Both are waited for up to 600 ms; then the read fails (`503`).
 * **Increments** (`CellIncrementN`) are their own operation: the value is added where the write
