@@ -152,7 +152,9 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
         (Some(Node::Hierarchy(d, h)), "Edges") => {
             let (p, c) = (str_field(body, "ParentName")?, str_field(body, "ComponentName")?);
             if let Some(n) = [p, c].into_iter().find(|n| d.lookup(h, n).is_err()) {
-                return Err(bad_request(format!("Could not find element \"{n}\". Edge creation failed.")));
+                return Err(
+                    bad_request(format!("Could not find element \"{n}\". Edge creation failed.")).retried_if_behind()
+                );
             }
             ops.push(Op::AddEdge {
                 dimension: d.name().into(),
@@ -198,7 +200,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
                 .iter()
                 .any(|v| saltydb_core::NameKey::new(&v.name) == saltydb_core::NameKey::new(&name))
             {
-                return Err(Reply::error(409, "278", format!("View '{name}' already exists.")));
+                return Err(Reply::error(409, "278", format!("View '{name}' already exists.")).retried_if_behind());
             }
             let view = parse_view(&db.model(), c, body)?;
             ops.push(Op::CreateView { cube: c.name().into(), view });
@@ -209,7 +211,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
             let name = view.name.clone();
             let user = principal().user.clone();
             if db.model().private_view(&user, c, &name).is_ok() {
-                return Err(Reply::error(409, "278", format!("View '{name}' already exists.")));
+                return Err(Reply::error(409, "278", format!("View '{name}' already exists.")).retried_if_behind());
             }
             ops.push(Op::CreatePrivateView { user, cube: c.name().into(), view });
             name
@@ -272,7 +274,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
         // (An edge to what is not an element of a dimension posted is a bad
         // request, as on the reference server, not a missing resource.)
         Error::NotFound { kind: "Element", .. } if parent.is_none() && coll == "Dimensions" => {
-            bad_request(e.to_string())
+            bad_request(e.to_string()).retried_if_behind()
         }
         e => Reply::from(e),
     })?;
@@ -751,7 +753,8 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
         for (p, c, _) in edges {
             for n in [p, c] {
                 if !known(n) {
-                    return Err(bad_request(format!("Could not find element \"{n}\". Edge creation failed.")));
+                    return Err(bad_request(format!("Could not find element \"{n}\". Edge creation failed."))
+                        .retried_if_behind());
                 }
             }
         }

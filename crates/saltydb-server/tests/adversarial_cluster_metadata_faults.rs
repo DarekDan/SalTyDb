@@ -4889,3 +4889,72 @@ fn a_hierarchy_destroyed_and_made_again_with_other_members() {
     all_answer(&fleet, hq, &[num(12.0)]);
     fleet.agree(&["K0"]);
 }
+
+/// Regression: a request naming what a node's catalog does not hold yet
+/// (an element made a moment before through the leader of the catalog), or
+/// naming as new what it still holds (a view, a process deleted so), while
+/// the leader's replication to that node is held back. The node answered
+/// 400 "Could not find element" to an edge, 409 to the view and 400 to the
+/// process at once: only a 404 was answered again once its catalog had come
+/// as far as the leader's. Now each is taken once the replication is let go
+/// (a moment after the request came).
+#[test]
+fn a_request_through_a_node_held_behind_is_answered_once_its_catalog_caught_up() {
+    let fleet = Fleet::new(3, 3);
+    fleet.model(3, 1, 4);
+    let cat = fleet.leader(None);
+    let lag = fleet.others(cat)[0];
+    let (a, l) = (fleet.n(cat), fleet.n(lag));
+    let view = |r: usize| json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Look", "MDX": q("K0", &format!("R{r}"), "Sales") });
+    let process = |k: usize| json!({ "Name": "Spare", "PrologProcedure": format!("x = {k};") });
+    soon(&a, "POST", "/Cubes('K0')/Views", view(0));
+    soon(&a, "POST", "/Processes", process(0));
+    fleet.settle();
+    // The change through the leader with its replication to `lag` held,
+    // then the request through `lag`, the replication let go 150 ms after
+    // the request was sent (well inside the wait for the catalog).
+    let behind = |change: &dyn Fn(), held: &dyn Fn(&Node) -> bool, method: &str, path: &str, body: Value| {
+        fleet.net.stall[cat][lag].store(true, Ordering::SeqCst);
+        change();
+        assert!(held(&l), "{} holds the change already", IDS[lag]);
+        let (s, v) = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                fleet.net.stall[cat][lag].store(false, Ordering::SeqCst);
+            });
+            l.call(method, path, Some(body))
+        });
+        assert!((200..300).contains(&s), "{method} {path} through {} held behind: {s} {v}", IDS[lag]);
+        fleet.settle();
+    };
+    behind(
+        &|| {
+            a.ok("POST", ELEMENTS, elem("Fresh"));
+        },
+        &|n| n.db().model().dimension("Region").unwrap().lookup("Region", "Fresh").is_err(),
+        "POST",
+        EDGES,
+        edge("Total", "Fresh", 1.0),
+    );
+    behind(
+        &|| {
+            let (s, v) = a.call("DELETE", "/Cubes('K0')/Views('Look')", None);
+            assert_eq!(s, 204, "{v}");
+        },
+        &|n| n.call("GET", "/Cubes('K0')/Views('Look')", None).0 == 200,
+        "POST",
+        "/Cubes('K0')/Views",
+        view(1),
+    );
+    behind(
+        &|| {
+            let (s, v) = a.call("DELETE", "/Processes('Spare')", None);
+            assert_eq!(s, 204, "{v}");
+        },
+        &|n| n.db().model().process("Spare").is_ok(),
+        "POST",
+        "/Processes",
+        process(1),
+    );
+    fleet.agree(&["K0"]);
+}

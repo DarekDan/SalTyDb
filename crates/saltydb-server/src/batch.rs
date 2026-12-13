@@ -481,7 +481,7 @@ fn run_group(
                 .enumerate()
                 .map(|(i, _)| {
                     if i == at {
-                        Reply { status: error.status, body: clone_body(&error.body), headers: error.headers.clone() }
+                        Reply { headers: error.headers.clone(), ..Reply::new(error.status, clone_body(&error.body)) }
                     } else {
                         Reply::error(
                             424,
@@ -496,10 +496,7 @@ fn run_group(
             Ok(_) => replies,
             Err(e) => {
                 let r = Reply::from(e);
-                group
-                    .iter()
-                    .map(|_| Reply { status: r.status, body: clone_body(&r.body), headers: Vec::new() })
-                    .collect()
+                group.iter().map(|_| Reply::new(r.status, clone_body(&r.body))).collect()
             }
         },
     }

@@ -71,7 +71,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let v = parse_body(body)?;
             let chore = parse(&model, &v, None)?;
             if model.chore(&chore.name).is_ok() {
-                return Err(bad_request(format!("Chore '{}' already exists.", chore.name)));
+                return Err(bad_request(format!("Chore '{}' already exists.", chore.name)).retried_if_behind());
             }
             db.execute(vec![Op::SetChore { chore: chore.clone() }])?;
             let mut out = render(&model, &chore, &QueryOptions::default())?;
@@ -195,7 +195,7 @@ pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) 
 /// failed.
 fn run(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore, user: &str, security_access: bool) -> R<bool> {
     let env = crate::process::run_env(db, logs, user, security_access);
-    let outcomes = ti::execute_chore(db, chore, &env).map_err(Reply::from)?;
+    let outcomes = ti::execute_chore(db, chore, &env).map_err(crate::process::ran)?;
     for t in &outcomes {
         if let Some(o) = &t.outcome {
             for log in o.child_logs.iter().chain(o.log.as_ref()) {

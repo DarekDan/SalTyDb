@@ -181,7 +181,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let p = parse(&v, None)?;
             crate::rest::refuse_signs(&p.name)?;
             if model.process(&p.name).is_ok() {
-                return Err(bad_request(format!("Process '{}' already exists.", p.name)));
+                return Err(bad_request(format!("Process '{}' already exists.", p.name)).retried_if_behind());
             }
             db.execute(vec![Op::SetProcess { process: p.clone() }])?;
             let mut out = render(&p);
@@ -377,11 +377,19 @@ pub(crate) fn run(db: &mut dyn Backend, svc: &Services, p: &Process, body: &Valu
     env.security_access = principal().admin || p.has_security_access;
     // Run inside a sandbox (`!sandbox=`): its cell functions work there.
     env.sandbox = db.sandbox();
-    let outcome = ti::execute_definition(&database, p, &args, &env).map_err(Reply::from)?;
+    let outcome = ti::execute_definition(&database, p, &args, &env).map_err(ran)?;
     for log in &outcome.child_logs {
         svc.error_logs.add(log);
     }
     Ok(outcome)
+}
+
+/// The answer to a run (of a process or a chore) that failed: never answered
+/// again where the node's catalog was behind, though it may name what was not
+/// found or was taken, since the run may have committed, written files or run
+/// commands before it failed.
+pub(crate) fn ran(e: Error) -> Reply {
+    Reply::from(e).never_retried()
 }
 
 fn environment(db: &Arc<Database>, svc: &Services) -> ti::Env {

@@ -52,11 +52,27 @@ pub struct Reply {
     pub body: Body,
     /// Extra response headers (`ETag`, `Location`).
     pub headers: Vec<(&'static str, String)>,
+    /// Whether a node of a cluster answers the request again once its
+    /// catalog has caught up with its leader's (see `dispatch`). Not sent.
+    pub(crate) retry: Retry,
+}
+
+/// When a reply is answered again on a node whose catalog was behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// By its status: a `404`, or a query that failed.
+    ByStatus,
+    /// The request was refused for what this node's model holds or lacks (a
+    /// name it does not know, one it holds as taken), whatever its status.
+    IfBehind,
+    /// Never: code ran for it (a process, a chore), and may have committed
+    /// or done what cannot be done twice before it failed.
+    Never,
 }
 
 impl Reply {
     pub fn new(status: u16, body: Body) -> Reply {
-        Reply { status, body, headers: Vec::new() }
+        Reply { status, body, headers: Vec::new(), retry: Retry::ByStatus }
     }
 
     pub fn json(status: u16, v: Value) -> Reply {
@@ -70,6 +86,19 @@ impl Reply {
     /// Error body: `{"error":{"code":"278","message":"..."}}`.
     pub fn error(status: u16, code: &str, message: impl Into<String>) -> Reply {
         Reply::json(status, json!({ "error": { "code": code, "message": message.into() } }))
+    }
+
+    /// The same reply, answered again where the node's catalog was behind
+    /// (see `Retry::IfBehind`).
+    pub(crate) fn retried_if_behind(mut self) -> Reply {
+        self.retry = Retry::IfBehind;
+        self
+    }
+
+    /// The same reply, never answered again (see `Retry::Never`).
+    pub(crate) fn never_retried(mut self) -> Reply {
+        self.retry = Retry::Never;
+        self
     }
 
     pub(crate) fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Reply {
@@ -630,8 +659,12 @@ impl From<Error> for Reply {
                 Reply::error(404, "278", "No such edge: an edge is named by its parent and its component.")
             }
             Error::NotFound { .. } => Reply::error(404, "278", e.to_string()),
-            Error::AlreadyExists { kind: "Dimension", .. } => Reply::error(400, "52", e.to_string()),
-            Error::AlreadyExists { .. } => Reply::error(400, "278", e.to_string()),
+            // (A name taken in this node's model may have been freed through
+            // another node a moment before.)
+            Error::AlreadyExists { kind: "Dimension", .. } => {
+                Reply::error(400, "52", e.to_string()).retried_if_behind()
+            }
+            Error::AlreadyExists { .. } => Reply::error(400, "278", e.to_string()).retried_if_behind(),
             Error::InvalidName { .. } => Reply::error(400, "54", e.to_string()),
             Error::Cycle { .. } => Reply::error(400, "29", e.to_string()),
             Error::DuplicateEdge { .. } => Reply::error(400, "24", e.to_string()),
@@ -1181,8 +1214,10 @@ fn collection_context_path(parent: &Option<Node>, name: &str) -> String {
 }
 
 /// Answers a request. One that names what a node of a cluster does not know
-/// is answered again where its catalog was behind: a cube made through
-/// another node a moment before was not found here until the change came.
+/// (or names as new what it still holds) is answered again where its
+/// catalog was behind: a cube made through another node a moment before was
+/// not found here until the change came, an edge to an element made so was
+/// refused, and so was a view of a name freed so as taken.
 pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     // (A node alone has nothing to be behind; a transaction goes on with
     // the model it began with. A request not found has changed nothing.)
@@ -1203,11 +1238,20 @@ pub fn dispatch(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     }
 }
 
-/// Whether a request named something that is not there (a query says so of
-/// its cube and members as of any other mistake in it).
+/// Whether a request named something that is not there, or was refused for
+/// what the model holds (a query says so of its cube and members as of any
+/// other mistake in it). One that ran code is never answered again: a
+/// process or chore that failed (a name it made taken by then, one it named
+/// not found) may have committed, written files or run commands first.
 fn not_found(reply: &Reply, req: &Request) -> bool {
-    reply.status == 404
-        || reply.status == 400 && req.path.trim_matches('/').to_ascii_lowercase().starts_with("executemdx")
+    match reply.retry {
+        Retry::Never => false,
+        Retry::IfBehind => true,
+        Retry::ByStatus => {
+            reply.status == 404
+                || reply.status == 400 && req.path.trim_matches('/').to_ascii_lowercase().starts_with("executemdx")
+        }
+    }
 }
 
 fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
@@ -1259,7 +1303,7 @@ fn sandbox_of(db: &dyn Backend, req: &Request) -> Result<Option<(String, String)
     match db.model().sandbox(&principal().user, &name) {
         Some(s) => Ok(Some((s.owner.clone(), s.name.clone()))),
         // (A bad request, as the reference server answers it, not a missing resource.)
-        None => Err(Reply::error(400, "248", format!("Sandbox \"{name}\" not found."))),
+        None => Err(Reply::error(400, "248", format!("Sandbox \"{name}\" not found.")).retried_if_behind()),
     }
 }
 
@@ -2489,6 +2533,31 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(p, (String::new(), Vec::new(), false));
+    }
+
+    /// Regression: a process or chore run that failed for a name not found
+    /// or taken was answered again on a node whose catalog had moved (its
+    /// `404`, and the `400` every "already exists" was marked with), so it ran
+    /// twice, though it may have committed or written files before failing.
+    /// A refusal for a name is answered again; a run is not.
+    #[test]
+    fn a_failed_run_is_never_answered_again() {
+        let req = |path| Request {
+            method: "POST",
+            path,
+            query: None,
+            body: b"",
+            upload: None,
+            conditions: Conditions::default(),
+        };
+        let exists = || Error::exists("Dimension", "D");
+        let missing = || Error::not_found("Dimension", "D");
+        assert!(not_found(&Reply::from(exists()), &req("Dimensions")));
+        assert!(not_found(&Reply::from(missing()), &req("Dimensions")));
+        let run = req("Processes('p')/tm1.ExecuteWithReturn");
+        assert!(!not_found(&crate::process::ran(exists()), &run));
+        assert!(!not_found(&crate::process::ran(missing()), &run));
+        assert!(!not_found(&crate::process::ran(Error::invalid("x")), &req("ExecuteMDX")));
     }
 
     #[test]
