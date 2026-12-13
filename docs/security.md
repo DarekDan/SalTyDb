@@ -299,7 +299,7 @@ change anything through its visitor:
   another site at all.
 
 The result of a request answered later (`Prefer: respond-async`) is its sender's: another user
-asking for it by its id is told there is none. The documents under `Contents('Blobs')` are
+asking for it by its id is told there is none, a user made later under the name of a deleted sender among them. The documents under `Contents('Blobs')` are
 listed and read by those who may put them there (`ADMIN`, `DataAdmin`).
 
 ## Cell security

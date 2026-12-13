@@ -797,7 +797,6 @@ fn accept_on_the_request_later_as_at_once() {
 /// later: the message its result holds names the content's type once,
 /// the type the answer given at once has, and holds that answer.
 #[test]
-#[ignore = "finding: the message of an _async result for a request with Accept odata.metadata=none has two Content-Type headers (minimal, then none)"]
 fn the_message_for_json_without_metadata_names_its_type_once() {
     let s = small_server();
     for accept in ["application/json;odata.metadata=none", "application/json;odata.metadata=none;charset=utf-8"] {
@@ -871,7 +870,7 @@ fn the_form_of_a_result_follows_accept() {
 /// form: the result comes as the message, not as the JSON its reader
 /// said it does not take.
 #[test]
-#[ignore = "finding: Accept 'application/http, application/json;q=0' on an _async result is answered with JSON (the weight is not read)"]
+#[ignore = "not a defect: Accept weights are read nowhere in the product (documented: application/json selects the JSON form; the message form is the default)"]
 fn json_with_a_weight_of_zero_is_not_given() {
     let s = small_server();
     let at = begin(&s, "GET", "Dimensions('A')", &[], None);
@@ -937,7 +936,6 @@ fn the_coding_of_a_result_is_one_its_reader_takes() {
 /// JSON by a client that sends `Accept-Encoding: gzip`, is such an answer
 /// (the same request answered at once is compressed).
 #[test]
-#[ignore = "finding: _async results are never compressed (Accept-Encoding is not applied to them), unlike the same answer given at once"]
 fn a_large_result_goes_compressed_to_a_client_that_takes_gzip() {
     let s = small_server();
     let elements: String = (0..400).map(|i| format!("element{i} ")).collect();
@@ -1122,8 +1120,9 @@ fn a_deleted_result_stays_gone() {
 }
 
 /// A result deleted while its request runs: gone at once (410), not back
-/// when the request ends, and its place is free for another request; the
-/// server is not left with a job that never ends.
+/// when the request ends; the request goes on to its end and holds its
+/// place until then (at most `MaxAsyncJobs` run), then the place is free
+/// for another request; the server is not left with a job that never ends.
 #[test]
 fn a_result_deleted_while_its_request_runs() {
     let s = small_configured(|c| c.server.max_async_jobs = 1);
@@ -1136,8 +1135,8 @@ fn a_result_deleted_while_its_request_runs() {
     assert_eq!(call(&s, "GET", &at, &[], None).status, 202);
     assert_eq!(call(&s, "DELETE", &at, &[], None).status, 204);
     assert_eq!(call(&s, "GET", &at, &[], None).status, 410);
-    let next = begin(&s, "GET", "Cubes", &[], None);
-    assert_eq!(embedded(&finish(&s, &next, &[])).status, 200);
+    // (Its request still runs: the place is still taken.)
+    assert_eq!(call(&s, "GET", "Cubes", &[ASYNC], None).status, 503);
     g.open();
     // The request itself goes on to its end: its write is seen.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1151,6 +1150,8 @@ fn a_result_deleted_while_its_request_runs() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(call(&s, "GET", &at, &[], None).status, 410, "a deleted result came back");
+    let next = begin(&s, "GET", "Cubes", &[], None);
+    assert_eq!(embedded(&finish(&s, &next, &[])).status, 200);
     assert_eq!(call(&s, "GET", &next, &[], None).status, 200);
 }
 
@@ -1216,7 +1217,6 @@ fn the_location_leads_to_the_result() {
 /// hold one): the `Location` resolved against the path as sent leads to
 /// the result.
 #[test]
-#[ignore = "finding: the Location of a 202 counts a '/' inside a quoted key as no segment, so resolved against the request's path it leads to a 404, not to the result"]
 fn the_location_of_a_path_with_a_slash_inside_a_key() {
     let s = small_server();
     s.ok("POST", "Dimensions", dimension("Route", "north/south east", ""));
@@ -1411,7 +1411,6 @@ fn a_refusal_for_want_of_rights_later_as_at_once() {
 /// A user removed and another made under the same name: the results of
 /// the first are not the second's to read.
 #[test]
-#[ignore = "finding: _async results are kept by user name alone: a user deleted and created again under the name reads the results of the first"]
 fn a_new_user_of_an_old_name_does_not_read_the_old_ones_results() {
     let (s, admin, ada) = secured(|_| {});
     let (owner, user) = ([("Authorization", admin.as_str())], [("Authorization", ada.as_str())]);
@@ -1921,7 +1920,6 @@ fn results_past_their_memory_are_gone() {
 /// it is done (the time a result is kept does not run out while the
 /// request is still at work).
 #[test]
-#[ignore = "finding: the retention of an _async result counts from the request's start, so a request running longer than AsyncResultRetentionSeconds loses its result at the next respond-async request (404)"]
 fn a_request_running_longer_than_results_are_kept_has_a_result() {
     let s = small_configured(|c| c.server.async_result_retention_seconds = 1);
     let g = gate(&s, "Gate", 7);

@@ -707,8 +707,14 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 };
                 let session = new_session.clone().or_else(|| crate::auth::session_id(&headers));
                 let mut response = if let Some(id) = async_id(resource) {
-                    hosted.jobs.respond(&method, &id, &raw_path, json_accepted(&headers), &identity.user)
+                    let asker = Asker { user: &identity.user, principal: principal_of(&hosted.db, &identity.user) };
+                    hosted.jobs.respond(&method, &id, &raw_path, json_accepted(&headers), &asker, coding)
                 } else {
+                    // (The slashes of the address as sent, after `api/v1`:
+                    // a client resolves the `Location` of a job by those,
+                    // and a quoted key or an escaped `%2F` may hold one.)
+                    let before = path[..path.len() - resource.len()].matches('/').count();
+                    let depth = raw_path.matches('/').count().saturating_sub(before + 1);
                     let work = Work {
                         hosted: hosted.clone(),
                         registry: registry.clone(),
@@ -732,7 +738,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         },
                     };
                     if prefers_async(&headers) {
-                        hosted.jobs.start(work)
+                        hosted.jobs.start(work, depth)
                     } else {
                         // Engine calls may block (fsync, large scans): keep
                         // them off the async reactor threads.
@@ -1431,10 +1437,14 @@ fn http_message(reply: &Reply) -> Vec<u8> {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut out = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
     let body = reply.body_bytes();
-    match reply.content_type() {
+    // (A reply that names its own type, as JSON without metadata does, is
+    // sent with that type alone, as the answer given at once is.)
+    let own = reply.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Type")).map(|(_, v)| v.as_str());
+    match own.or(reply.content_type()) {
         Some(ct) => {
+            let ct: String = ct.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
             out.push_str(&format!("Content-Length: {}\r\nContent-Type: {ct}\r\n", body.len()));
-            for (k, v) in &reply.headers {
+            for (k, v) in reply.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("Content-Type")) {
                 // (A header is one line: no value starts another.)
                 let v: String = v.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
                 out.push_str(&format!("{k}: {v}\r\n"));
@@ -1497,9 +1507,9 @@ impl std::io::Write for Counter {
     }
 }
 
-/// Lets the oldest finished results go until those kept hold no more than
-/// `memory` bytes (security M7): read afterwards, they answer `410` as a
-/// deleted one does.
+/// Lets the oldest finished results (by when they were finished) go until
+/// those kept hold no more than `memory` bytes (security M7): read
+/// afterwards, they answer `410` as a deleted one does.
 fn release_oldest(jobs: &mut HashMap<String, Job>, memory: usize) {
     let mut total: usize = jobs.values().filter(|j| matches!(j.state, JobState::Done(_))).map(|j| j.bytes).sum();
     if total <= memory {
@@ -1508,7 +1518,7 @@ fn release_oldest(jobs: &mut HashMap<String, Job>, memory: usize) {
     let mut done: Vec<(Instant, String)> = jobs
         .iter()
         .filter(|(_, j)| matches!(j.state, JobState::Done(_)))
-        .map(|(id, j)| (j.created, id.clone()))
+        .map(|(id, j)| (j.finished, id.clone()))
         .collect();
     done.sort();
     for (_, id) in done {
@@ -1579,17 +1589,40 @@ impl Drop for Turn<'_> {
 
 enum JobState {
     Running,
-    Done(Reply),
+    Done(Arc<Reply>),
     Deleted,
 }
 
 struct Job {
     state: JobState,
-    created: Instant,
+    /// Whether its work still runs (a job deleted while it runs holds its
+    /// place until its work has ended).
+    working: bool,
+    /// When its work ended (when it was started, while it runs): its
+    /// result is kept for the retention from then.
+    finished: Instant,
     /// What its finished result holds, in bytes (0 while it runs).
     bytes: usize,
     /// Who started it: its result is theirs alone.
     user: String,
+    /// Which user of that name (see `principal_of`): one made later under
+    /// the name of a deleted one is somebody else.
+    principal: Option<saltydb_core::dimension::ElementId>,
+}
+
+/// Who asks for a job's result.
+struct Asker<'a> {
+    user: &'a str,
+    principal: Option<saltydb_core::dimension::ElementId>,
+}
+
+/// The user of that name as the database has them now: their element
+/// among the users, whose id is never given to another (`None`: the
+/// database has no users, or none of that name).
+fn principal_of(db: &saltydb_core::Database, user: &str) -> Option<saltydb_core::dimension::ElementId> {
+    let model = db.model();
+    let clients = model.dimension(saltydb_core::security::CLIENTS).ok()?;
+    clients.lookup_in(clients.default_hierarchy()?, user).ok()
 }
 
 struct AsyncJobs {
@@ -1629,19 +1662,24 @@ impl AsyncJobs {
         out
     }
 
-    fn start(&self, work: Work) -> Response<AxumBody> {
+    /// Starts `work` as a job; `depth`: the slashes of the address it was
+    /// sent to after the first one past `api/v1`.
+    fn start(&self, work: Work, depth: usize) -> Response<AxumBody> {
         // Like the reference server, the Location is relative to the request URL.
-        let depth = crate::odata::parse_path(work.resource.trim_matches('/')).map(|s| s.len()).unwrap_or(1);
-        let prefix = "../".repeat(depth.saturating_sub(1));
+        let prefix = "../".repeat(depth);
         let id = {
             let mut jobs = self.jobs.lock();
             let retention = self.retention;
-            jobs.retain(|_, j| matches!(j.state, JobState::Running) || j.created.elapsed() < retention);
-            // (One deleted or let go holds no place: what is kept of it
-            // tells a client asking for it, for as many as fit.)
-            let mut gone = jobs.values().filter(|j| matches!(j.state, JobState::Deleted)).count();
+            // (Kept for the retention from when the work ended: a request
+            // that ran longer than that has a result all the same.)
+            jobs.retain(|_, j| j.working || j.finished.elapsed() < retention);
+            // (One deleted or let go holds no place once its work has
+            // ended: what is kept of it tells a client asking for it, for
+            // as many as fit.)
+            let gone_now = |j: &Job| matches!(j.state, JobState::Deleted) && !j.working;
+            let mut gone = jobs.values().filter(|j| gone_now(j)).count();
             if gone > self.max {
-                jobs.retain(|_, j| !matches!(j.state, JobState::Deleted));
+                jobs.retain(|_, j| !gone_now(j));
                 gone = 0;
             }
             if jobs.len() - gone >= self.max {
@@ -1649,7 +1687,10 @@ impl AsyncJobs {
             }
             let id = self.new_id();
             let user = work.identity.user.clone();
-            jobs.insert(id.clone(), Job { state: JobState::Running, created: Instant::now(), bytes: 0, user });
+            let principal = principal_of(&work.hosted.db, &user);
+            let job =
+                Job { state: JobState::Running, working: true, finished: Instant::now(), bytes: 0, user, principal };
+            jobs.insert(id.clone(), job);
             id
         };
         let jobs = self.jobs.clone();
@@ -1663,8 +1704,10 @@ impl AsyncJobs {
             let bytes = held(&mut reply);
             let mut jobs = jobs.lock();
             if let Some(job) = jobs.get_mut(&job_id) {
+                job.working = false;
+                job.finished = Instant::now();
                 if matches!(job.state, JobState::Running) {
-                    job.state = JobState::Done(reply);
+                    job.state = JobState::Done(Arc::new(reply));
                     job.bytes = bytes;
                 }
             }
@@ -1679,59 +1722,93 @@ impl AsyncJobs {
         resp
     }
 
-    fn respond(&self, method: &str, id: &str, raw_path: &str, json: Option<bool>, user: &str) -> Response<AxumBody> {
+    /// Answers a request for a job (`coding`: how its result may be
+    /// compressed for the client).
+    fn respond(
+        &self,
+        method: &str,
+        id: &str,
+        raw_path: &str,
+        json: Option<bool>,
+        asker: &Asker<'_>,
+        coding: Option<Coding>,
+    ) -> Response<AxumBody> {
         let mut jobs = self.jobs.lock();
         let not_found = || response_of(&Reply::error(404, "278", format!("Resource '{raw_path}' not found")));
         // (Another user's result is not there for this one.)
-        let Some(job) = jobs.get_mut(id).filter(|job| job.user.eq_ignore_ascii_case(user)) else {
+        let Some(job) = jobs.get_mut(id).filter(|job| job.user.eq_ignore_ascii_case(asker.user)) else {
             return not_found();
         };
-        match method {
-            "GET" => match &job.state {
-                JobState::Running => {
-                    let mut resp = empty_response(StatusCode::ACCEPTED);
-                    resp.headers_mut()
-                        .insert(header::LOCATION, HeaderValue::from_str(&format!("_async('{id}')")).expect("ascii id"));
-                    resp
-                }
-                JobState::Done(reply) if json.is_some() => {
-                    // The finished request's own response.
-                    match (&reply.body, json) {
-                        (crate::rest::Body::Json(v), Some(true)) => {
-                            let mut v = v.clone();
-                            rest::strip_etags(&mut v);
-                            let mut plain = Reply::json(reply.status, v);
-                            plain.headers = reply
-                                .headers
-                                .iter()
-                                .filter(|(k, _)| !k.eq_ignore_ascii_case("ETag"))
-                                .cloned()
-                                .collect();
-                            fetched(response_of(&plain))
-                        }
-                        _ => fetched(response_of(reply)),
-                    }
-                }
-                JobState::Done(reply) => {
-                    let mut resp = Response::new(AxumBody::from(http_message(reply)));
-                    let h = resp.headers_mut();
-                    h.insert("Content-Transfer-Encoding", HeaderValue::from_static("binary"));
-                    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/http"));
-                    h.insert("OData-Version", HeaderValue::from_static("4.0"));
-                    resp
-                }
-                JobState::Deleted => {
-                    response_of(&Reply::error(410, "278", "The asynchronous result is no longer available."))
-                }
-            },
-            "DELETE" => {
-                if matches!(job.state, JobState::Deleted) {
-                    return not_found();
-                }
-                job.state = JobState::Deleted;
-                empty_response(StatusCode::NO_CONTENT)
+        // A result past its retention is gone, whether or not another job
+        // was started since (only those swept the old ones out).
+        if !job.working && job.finished.elapsed() >= self.retention {
+            jobs.remove(id);
+            return not_found();
+        }
+        // The user who started it was deleted (the one of that name now,
+        // if any, is another): what it gives is nobody's any more.
+        if job.principal.is_some() && job.principal != asker.principal {
+            job.state = JobState::Deleted;
+            job.bytes = 0;
+            return not_found();
+        }
+        let reply = match (method, &job.state) {
+            ("GET", JobState::Running) => {
+                let mut resp = empty_response(StatusCode::ACCEPTED);
+                resp.headers_mut()
+                    .insert(header::LOCATION, HeaderValue::from_str(&format!("_async('{id}')")).expect("ascii id"));
+                return resp;
             }
-            m => response_of(&Reply::error(405, "278", format!("{m} not allowed on _async resources."))),
+            ("GET", JobState::Done(reply)) => reply.clone(),
+            ("GET", JobState::Deleted) => {
+                return response_of(&Reply::error(410, "278", "The asynchronous result is no longer available."))
+            }
+            ("DELETE", JobState::Deleted) => return not_found(),
+            ("DELETE", _) => {
+                // (Only its result is discarded: a job still at work goes
+                // on to its end, as its request would, and holds its
+                // place until then.)
+                job.state = JobState::Deleted;
+                job.bytes = 0;
+                return empty_response(StatusCode::NO_CONTENT);
+            }
+            (m, _) => return response_of(&Reply::error(405, "278", format!("{m} not allowed on _async resources."))),
+        };
+        // (Written and compressed with the table let go.)
+        drop(jobs);
+        match json {
+            // The finished request's own response.
+            Some(plain) => match (&reply.body, plain) {
+                (crate::rest::Body::Json(v), true) => {
+                    let mut v = v.clone();
+                    rest::strip_etags(&mut v);
+                    let mut plain = Reply::json(reply.status, v);
+                    plain.headers =
+                        reply.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("ETag")).cloned().collect();
+                    fetched(response_with(&plain, coding))
+                }
+                _ => fetched(response_with(&reply, coding)),
+            },
+            None => {
+                let message = http_message(&reply);
+                let (body, packed) = match coding.filter(|_| message.len() >= COMPRESS_FROM_BYTES) {
+                    Some(c) => match pack(&message, c) {
+                        Some(p) => (p, Some(c)),
+                        None => (message, None),
+                    },
+                    None => (message, None),
+                };
+                let mut resp = Response::new(AxumBody::from(body));
+                let h = resp.headers_mut();
+                if let Some(c) = packed {
+                    h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(c.name()));
+                    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                }
+                h.insert("Content-Transfer-Encoding", HeaderValue::from_static("binary"));
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/http"));
+                h.insert("OData-Version", HeaderValue::from_static("4.0"));
+                resp
+            }
         }
     }
 }
@@ -2049,21 +2126,23 @@ mod tests {
     fn finished_async_results_past_their_memory_are_let_go_oldest_first() {
         let mut jobs = HashMap::new();
         let start = Instant::now();
-        for (i, bytes) in [400usize, 300, 200].into_iter().enumerate() {
-            jobs.insert(
-                format!("j{i}"),
-                Job {
-                    state: JobState::Done(Reply::json(200, serde_json::json!({}))),
-                    created: start + Duration::from_millis(i as u64),
-                    bytes,
-                    user: "rowan".into(),
-                },
-            );
+        let job = |state, finished, bytes| Job {
+            state,
+            working: false,
+            finished,
+            bytes,
+            user: "rowan".into(),
+            principal: None,
+        };
+        // (By when they were finished, not started: the second finished first.)
+        for (i, (bytes, at)) in [(400usize, 2u64), (300, 0), (200, 1)].into_iter().enumerate() {
+            let done = JobState::Done(Arc::new(Reply::json(200, serde_json::json!({}))));
+            jobs.insert(format!("j{i}"), job(done, start + Duration::from_millis(at), bytes));
         }
-        jobs.insert("running".into(), Job { state: JobState::Running, created: start, bytes: 0, user: "rowan".into() });
+        jobs.insert("running".into(), Job { working: true, ..job(JobState::Running, start, 0) });
         release_oldest(&mut jobs, 600);
-        assert!(matches!(jobs["j0"].state, JobState::Deleted));
-        assert!(matches!(jobs["j1"].state, JobState::Done(_)) && matches!(jobs["j2"].state, JobState::Done(_)));
+        assert!(matches!(jobs["j1"].state, JobState::Deleted));
+        assert!(matches!(jobs["j0"].state, JobState::Done(_)) && matches!(jobs["j2"].state, JobState::Done(_)));
         assert!(matches!(jobs["running"].state, JobState::Running));
         // A streamed reply is kept as what it wrote.
         let mut reply = Reply::new(200, crate::rest::Body::Stream(Arc::new(|w| w.write_all(b"[1,2,3]"))));

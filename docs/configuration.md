@@ -29,8 +29,8 @@ only (by default it uses AVX2 on processors that have it; the results are the sa
 | `DefaultDatabase` | first database | Database served at the unprefixed `/api/v1` path. |
 | `MaxBatchRequests` | `1000` | Maximum number of requests in one `$batch`. |
 | `BatchParallelReads` | `8` | Most threads the reads of one `$batch` run on (1 to 64); `1` runs a batch's requests one after another. Changed while the server runs with `PATCH ActiveConfiguration`, and for one batch with `Prefer: saltydb.batch=serial` (see [rest-api.md](rest-api.md#batch-requests)). |
-| `AsyncResultRetentionSeconds` | `3600` | How long `Prefer: respond-async` results are kept. |
-| `MaxAsyncJobs` | `10000` | Maximum pending or retained asynchronous requests per database. |
+| `AsyncResultRetentionSeconds` | `3600` | How long `Prefer: respond-async` results are kept, from when their request ended. |
+| `MaxAsyncJobs` | `10000` | Maximum pending or retained asynchronous requests per database (one deleted while it runs counts until it ends). |
 | `AllowedOrigins` | `[]` | Origins (`"https://tools.example.com"`) whose pages may send requests that change something, beside the server's own address: a request naming any other `Origin` is refused (see [security.md](security.md#requests-from-web-pages)). |
 | `CellsetRetentionSeconds` | `1200` | How long cellsets created by `ExecuteMDX` are kept. |
 | `MaxCellsetCells` | `20000000` | Most cells one cellset may have; a larger one fails its query (`500`, code 88) before its cells are made. |

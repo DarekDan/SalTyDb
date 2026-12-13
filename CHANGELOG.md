@@ -42,6 +42,12 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 ### Fixed
 
 - Rules: a row of operators at the limit (about 2,000), read for a total through the kernels, ran a thread of 1 MB of stack off it, which ends the server (the kernels' index of the expression, among other walks of it a level at a time, asks for no room as it goes). An evaluation now keeps room for the rules' longest row before it starts, as their compilation does.
+- Asynchronous requests: a result is kept for `AsyncResultRetentionSeconds` from when its request ended, where it was from when it was sent: a request that ran longer lost its result to the next `respond-async` request, before anyone read it. A result past its retention is no longer served (it was until another job was started), and results past `AsyncResultMemoryMb` are let go oldest finished first.
+- Asynchronous requests: a result is its sender's and no other user's of the same name: a user deleted and made again under the name read the first one's results. A deleted user's results are let go.
+- Asynchronous requests: the message of a result for a request with `odata.metadata=none` names its content type once, the type the answer given at once has (it gave the default type, then that one).
+- Asynchronous requests: the `Location` of a `202` counts the slashes of the address as sent, so a key with a `/` in it (quoted, or as `%2F`) no longer leads one level too high, to a `404`.
+- Asynchronous requests: results of 1 KB or more go compressed to clients that take it (`CompressResponses`), in either form, as the answer given at once does.
+- Asynchronous requests: a job deleted while it runs holds its place until its work ends: deleting running jobs let any number run at once past `MaxAsyncJobs`.
 
 ### Changed
 

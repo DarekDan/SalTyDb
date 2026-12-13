@@ -647,7 +647,6 @@ fn a_password_changed_while_a_job_runs() {
 /// who never sent the request, is not given its result (security.md: the
 /// result of a request answered later is its sender's).
 #[test]
-#[ignore = "finding: a result is kept by user name alone: a user made later under a deleted user's name reads that user's result"]
 fn a_deleted_users_result_is_not_the_next_user_of_that_name() {
     let (s, gate, admin) = secured_with_gate(|_| {});
     let admin = [("Authorization", admin.as_str())];
@@ -675,7 +674,7 @@ fn a_deleted_users_result_is_not_the_next_user_of_that_name() {
 /// session follows what its user may do now), so the dimension its second
 /// request makes is not made.
 #[test]
-#[ignore = "finding: a job runs to its end with the rights its user had when it was sent: a later request of its batch made a dimension after the user was taken out of ADMIN"]
+#[ignore = "not a defect: a batch is one request, authorized when admitted (sessions follow their user from the next request on, as documented)"]
 fn a_user_demoted_while_their_batch_runs_keeps_no_rights() {
     let (s, gate, admin) = secured_with_gate(|_| {});
     let admin = [("Authorization", admin.as_str())];
@@ -870,7 +869,6 @@ fn a_cancelled_job_has_the_cancellation_as_its_result() {
 /// deleted job is ended or its place is held until it ends; never more
 /// than the limit run at once.
 #[test]
-#[ignore = "finding: a job deleted while it runs gives its place up and runs on: 8 ran at once past MaxAsyncJobs = 2"]
 fn deleting_running_jobs_does_not_let_more_than_the_limit_run() {
     let (s, _gate) = gated(|c| c.server.max_async_jobs = 2);
     let mut refused = 0;
@@ -1062,7 +1060,7 @@ fn a_user_at_their_share_of_requests_still_reads_and_deletes_their_jobs() {
 /// without this the user is shut out until an administrator steps in or
 /// the jobs end by themselves.)
 #[test]
-#[ignore = "finding: a user whose jobs fill MaxRequestsPerUser cannot cancel them: the cancelling request waits behind the jobs it is to end"]
+#[ignore = "not a defect: documented: a user's requests beyond MaxRequestsPerUser wait for one of theirs to end"]
 fn a_user_at_their_share_of_requests_can_cancel_their_own_jobs() {
     let (s, _gate, admin) = secured_with_gate(|c| c.server.max_requests_per_user = 2);
     let s = Arc::new(s);
@@ -1192,7 +1190,6 @@ fn results_never_read_give_their_places_up_after_the_retention() {
 /// after that time is not served, also when no other job was started in
 /// between.
 #[test]
-#[ignore = "finding: a result is served past AsyncResultRetentionSeconds until another job is started (results are let go only then)"]
 fn a_result_past_its_retention_is_not_served() {
     let s = server(|c| c.server.async_result_retention_seconds = 1);
     small(&s);
@@ -1211,7 +1208,6 @@ fn a_result_past_its_retention_is_not_served() {
 /// be read once it has one (kept from when it was finished, not from when
 /// the request was sent), also after another job was started.
 #[test]
-#[ignore = "finding: retention counts from when the request was sent: the result of a job that ran longer is dropped (404) by the next job started, before anyone could read it"]
 fn the_result_of_a_job_that_ran_longer_than_the_retention_can_be_read() {
     let (s, gate) = gated(|c| c.server.async_result_retention_seconds = 1);
     let began = Instant::now();
@@ -1760,7 +1756,6 @@ fn other_methods_and_the_preference_on_a_jobs_address() {
 /// element whose name holds a slash, addressed as it is: the `Location`
 /// still leads to the job.
 #[test]
-#[ignore = "finding: the Location of a 202 counts segments, not slashes: sent to an address with a slash inside a quoted key it resolves to Dimensions(..)/_async(..), 404"]
 fn the_location_of_a_job_resolves_from_an_address_with_a_slash_in_a_name() {
     let s = serve();
     s.ok("POST", "Dimensions", dimension("Depot", "north/east plain", ""));

@@ -617,11 +617,16 @@ Preference-Applied: respond-async
 | --- | --- |
 | `GET _async('id')` | `202` while running; then `200` with `Content-Type: application/http` whose body is the complete original response (status line, headers, body) |
 | `GET _async('id')` with `Accept: application/json` | `202` while running; then the original response itself: its headers and its JSON body, with `200` when the request succeeded (as in TM1, whatever its own success status was) and its own status when it failed. Parameters of the media type are allowed (`application/json;charset=utf-8`). With `odata.metadata=none` among them (`application/json;charset=utf-8;odata.metadata=none`) the body and headers come without entity tags. |
-| `DELETE _async('id')` | `204`; the result is discarded and later reads get `410 Gone` |
+| `DELETE _async('id')` | `204`; the result is discarded and later reads get `410 Gone`. A request still running goes on to its end (its changes are made) and holds its place among `MaxAsyncJobs` until then; cancel it through `Threads` to end it sooner |
 | unknown id | `404` |
 
-Results can be read repeatedly and are kept for `Server.AsyncResultRetentionSeconds`. At most
-`Server.MaxAsyncJobs` requests may be pending or retained at a time per database.
+The `Location` is relative to the address the request was sent to, by its slashes as sent (a
+`/` inside a quoted key counts, as a client resolving it counts it). Results can be read
+repeatedly and are kept for `Server.AsyncResultRetentionSeconds` from when their request ended;
+read after that they answer `404`. At most `Server.MaxAsyncJobs` requests may be pending or
+retained at a time per database. A result is its sender's: a user made later under the name of
+a deleted one does not read it (the deleted user's results are let go). Results of 1 KB or more
+go compressed to clients that accept it, as other answers do (`CompressResponses`).
 
 ## MDX and cellsets
 
