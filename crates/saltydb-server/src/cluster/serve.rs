@@ -173,8 +173,12 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
     cluster.handle.spawn(async move {
         let mut metrics = watched.metrics();
         // (Whether this member was found left out of the group: see
-        // `Cluster::retire_if_removed`. Asked once; the catalog asks again
-        // when it places the shard elsewhere after the group's change.)
+        // `Cluster::retire_if_removed`. Asked as it is found left out, again
+        // each time after it was taken back in; the catalog asks again when
+        // it places the shard elsewhere after the group's change. A member
+        // started from its log as the shard is placed back here is found
+        // left out at once, and kept: were that the only time asked, a later
+        // change dropping it again would leave it running.)
         let mut left = false;
         loop {
             if metrics.changed().await.is_err() {
@@ -183,12 +187,13 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             let state = metrics.borrow().running_state.clone();
             match state {
                 Ok(()) => {
-                    if group.is_some() && !left {
+                    if group.is_some() {
                         if let Some(c) = stopping.upgrade() {
-                            if c.removed_from(&watched) {
-                                left = true;
+                            let now = c.removed_from(&watched);
+                            if now && !left {
                                 c.retire_later(&database, group);
                             }
+                            left = now;
                         }
                     }
                 }

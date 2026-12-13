@@ -985,6 +985,26 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     for n in &nodes {
         assert_eq!(n.mdx(&q), vec![json!(23)]);
     }
+
+    // d joins again (afresh): b gives shard 1 up a second time, and its
+    // member, started again from its log, is shut down again. (It was
+    // found left out of the group as it started, from its log: asked only
+    // then, it was left running after the second change.)
+    std::fs::remove_dir_all(dir.path().join("d")).unwrap();
+    nodes.push(cl.start(3, dir.path()));
+    let (s, body) = nodes[0].call(
+        "POST",
+        "/saltydb.AddNode",
+        Some(json!({ "Id": "d", "Address": format!("127.0.0.1:{}", cl.peer_ports[3]) })),
+    );
+    assert_eq!(s, 204, "{body}");
+    let again = nodes[0].registry.cluster().unwrap().membership();
+    assert!(!again.shards[1].contains(&b), "b gave shard 1 up again: {again:?}");
+    wait_until("b's member of shard 1 shut down again", || shard_of(&nodes[1], 1)["Term"] == json!(0));
+    nodes[1].ok_again("POST", &path, update("East", 30.0));
+    for n in &nodes {
+        wait_until("the write read back", || n.mdx(&q) == vec![json!(33)]);
+    }
     for n in nodes {
         n.stop();
     }

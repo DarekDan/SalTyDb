@@ -908,7 +908,11 @@ impl Cluster {
                         Some(io_err(format!("node {node} did not answer in {limit:?}")))
                     }
                     Wait::Leading(db, group, target) => {
-                        let leader = self.raft(db, group).and_then(|r| r.metrics().borrow().current_leader);
+                        // (Where it may be taken for one: a member here
+                        // that led and stepped down still names itself, and
+                        // a request sent on to the new leader was cut off
+                        // and a write answered as not confirmed.)
+                        let leader = self.raft(db, group).and_then(|r| self.raft_leader(&r));
                         leader
                             .filter(|l| *l != target)
                             .map(|_| io_err(format!("node {node} no longer leads {}", group_name(db, group))))
@@ -1105,14 +1109,36 @@ impl Cluster {
     }
 
     /// Whether this node's member of a group has applied a change of members
-    /// that leaves this node out.
+    /// that leaves this node out: the members the change ends with, or (not
+    /// where it leads) the joint ones on the way there, whose new half
+    /// leaves it out. (A follower voted out hears no more of the group once
+    /// its leader has the new members: it kept the joint ones, still took
+    /// itself for a voter, and called elections, its term rising, without
+    /// end.)
     fn removed_from(&self, raft: &Raft) -> bool {
+        self.left_out(raft).is_some()
+    }
+
+    /// How this node's member of a group was left out (see `removed_from`):
+    /// `Some(true)` by the joint members on the way to ones without it.
+    fn left_out(&self, raft: &Raft) -> Option<bool> {
         let m = raft.metrics();
         let m = m.borrow();
         let config = &m.membership_config;
-        config.log_id().is_some()
-            && *config.log_id() <= m.last_applied
-            && !config.membership().nodes().any(|(id, _)| *id == self.me)
+        if config.log_id().is_none() || *config.log_id() > m.last_applied {
+            return None;
+        }
+        let members = config.membership();
+        let joint = members.get_joint_config();
+        if joint.last().is_some_and(|v| v.contains(&self.me)) {
+            return None;
+        }
+        if !members.nodes().any(|(id, _)| *id == self.me) {
+            return Some(false);
+        }
+        // (A leader on its way out still has the final members to commit.)
+        let voted_out = joint.len() > 1 && joint.iter().any(|v| v.contains(&self.me));
+        (voted_out && m.state != openraft::ServerState::Leader).then_some(true)
     }
 
     /// Shuts down this node's member of a shard group once the group has
@@ -1154,8 +1180,18 @@ impl Cluster {
     fn retire_later(&self, db: &str, group: Group) {
         let Some(this) = self.this.lock().upgrade() else { return };
         let db = db.to_string();
-        let started =
-            std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || this.retire_if_removed(&db, group));
+        // Left out by joint members: given a few election timeouts first,
+        // in which the leader commits the final members (were it to fail
+        // before that, the next leader needs the old members' majority, this
+        // node's vote among them).
+        let joint = self.raft(&db, group).and_then(|r| self.left_out(&r)).unwrap_or(false);
+        let grace = Duration::from_millis(self.config.election_timeout_ms() * 4);
+        let started = std::thread::Builder::new().name("saltydb-retire".into()).spawn(move || {
+            if joint {
+                std::thread::sleep(grace);
+            }
+            this.retire_if_removed(&db, group)
+        });
         if let Err(e) = started {
             tracing::warn!(error = %e, "a group this node left is not shut down: its thread could not be started");
         }
