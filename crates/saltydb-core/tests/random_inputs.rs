@@ -203,7 +203,7 @@ fn rules_changed_at_random() {
         "SKIPCHECK;\n['Sales'] = N: ['Units'] * ['Price'];\nFEEDERS;\n['Units'] => ['Sales'];",
         "['Sales'] = N: IF(['Units'] > 5, ['Units'] * DB('Rates', !Region, !Month), 0); C: ConsolidateChildren('Region');",
         "['Price'] = N: IF(!Month @= 'Feb', DB('Sales', !Region, 'Jan', 'Price') * 1.1, STET);\n['Comment'] = S: IF(['Units'] > 0, 'sold ' | STR(['Units'], 6, 0), '');",
-        "[{'North', 'South'}, 'Sales'] = N: ['Units'] \\ ['Price'] + ELLEV('Region', !Region) - DNEXT('Month', !Month) @= 'Feb';\n['Sales'] = C: ['Sales', 'Total'] / 2;",
+        "[{'North', 'South'}, 'Sales'] = N: ['Units'] \\ ['Price'] + ELLEV('Region', !Region) - IF(DNEXT('Month', !Month) @= 'Feb', 1, 0);\n['Sales'] = C: ['Sales', 'Total'] / 2;",
         "#Region\n['Total', 'Sales'] = ['North', 'Sales'] + ['South', 'Sales'];\n['Sales'] = N: ATTRN('Region', !Region, 'Weight') * ['Units'] + ROUNDP(['Price'], 2) + MAX(1, MIN(2, ABS(-3)));",
         "['Sales'] = N: ['Units'] * (['Price'] + DB('Sales', ELPAR('Region', !Region, 1), !Month, 'Price'));\n['Units', 'Q1'] = C: ['Units', 'Jan'] * 2;",
     ];
