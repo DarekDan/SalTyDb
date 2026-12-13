@@ -55,6 +55,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Logs: `AuditLogEntries` and `MessageLogEntries` apply `$filter`, `$skip` and `$top` as the logs are read, as `TransactionLogEntries` does (with `$orderby` and `$top`, only what can be on the page is kept): every audit entry, and the latest 100,000 lines of the event log, were made into maps and held before any was filtered. A page of an audit log of 30,000 entries holds 0.02 MB at most.
 - Checkpoints: a sandbox cube's cells are written from the batches they were written in where no cell is in two of them (written once, or opened from an image): a list of every cell's latest value was made for each cube first. A sandbox of 300,000 cells took 54 MB at most to write, now 2.6 MB.
 
+### Faster
+
+- Rules: of the parts of a product, a part made of stored cells (`DB('Demand', !Product, !Plant, !Month)`) narrows the many keys another part listed (16,384 or more) by looking each key's cell up, where listing it would make more keys than there are, or a sample says it leaves out an eighth or more: what parts take of every material in every plant and month is no longer worked out where nothing is demanded (the supply-chain reproducer, 100 materials: 2.6 times fewer cells consolidated, 567,000 to 215,000 for what was used every month; the same totals).
+
 ### Added
 
 - Security: `Server.TrustedProxies` names the reverse proxies in front of the server (addresses or `address/bits` networks); a request from one of them is taken as from the client its `X-Forwarded-For` names. Wrong passwords then hold off that client, not every user behind the proxy, and the audit log and the access line name the client's address. The header is never read from anyone else.

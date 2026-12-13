@@ -29,6 +29,9 @@ pub(in crate::rules) enum Step {
     /// A part of this cube's own cells was applied to the keys listed so
     /// far without being listed itself.
     Projected { part: usize, before: usize, after: usize },
+    /// The keys listed so far were each looked up in the part's stored
+    /// sources, and those where none holds a value dropped.
+    LookedUp { part: usize, before: usize, after: usize },
     /// A sample of what was listed lies mostly inside the part: listing it
     /// would narrow little.
     SampledInside { part: usize },
@@ -55,6 +58,7 @@ impl std::fmt::Display for Step {
             Step::GaveUp { part, cells, at_least: false } => write!(f, "part {part} gave up: at most {cells}"),
             Step::Unbounded { part } => write!(f, "part {part} unbounded"),
             Step::Projected { part, before, after } => write!(f, "part {part} projected: {before} -> {after} keys"),
+            Step::LookedUp { part, before, after } => write!(f, "part {part} looked up: {before} -> {after} keys"),
             Step::SampledInside { part } => write!(f, "part {part} skipped: sample inside it"),
             Step::Boxed { part } => write!(f, "part {part} skipped: listed keys hold boxes"),
             Step::NotSmaller { part, least, have } => {
@@ -201,15 +205,32 @@ pub(in crate::rules) fn choose_parts(
             // A second part is listed only unless a sample of what
             // the first gave lies mostly inside it too: parts over
             // the same cells (`['Units'] * ['Price']`) would list
-            // them twice for nothing.
-            if let Some(a) = acc.as_ref() {
+            // them twice for nothing. Of many keys, a part that the
+            // sample says leaves out an eighth or more is looked up key
+            // by key instead (what parts take of every material in
+            // every plant and month, 476,000 keys, against what is
+            // demanded, a third of them: three times the cells were
+            // consolidated).
+            let mut look = None;
+            if let Some(a) = acc.as_mut() {
                 if !a.boxes().is_empty() {
                     why.push(Step::Boxed { part: i });
                     break;
                 }
-                if sampled_inside(model, cube, compiled, dims, p, region, a) == Some(true) {
-                    why.push(Step::SampledInside { part: i });
-                    break;
+                look = PartLookup::new(model, cube, compiled, dims, p, region);
+                if let Some((l, (inside, picks))) = look.as_mut().and_then(|l| l.sample(a).map(|s| (l, s))) {
+                    if inside * 2 >= picks {
+                        if a.len() > INTERSECT_ABOVE && inside * 8 < picks * 7 {
+                            let before = a.len();
+                            l.retain(a);
+                            why.push(Step::LookedUp { part: i, before, after: a.len() });
+                            used |= 1 << i;
+                            tried += 1;
+                            continue;
+                        }
+                        why.push(Step::SampledInside { part: i });
+                        break;
+                    }
                 }
             }
             // A part made of this cube's own cells is applied to the
@@ -225,8 +246,18 @@ pub(in crate::rules) fn choose_parts(
             }
             // Listing a part that makes at least as many keys as
             // there are to narrow costs more than it can save.
-            if let (Some(a), Some(&(least, true))) = (acc.as_ref(), known.get(&i)) {
+            // (Of many keys, such a part is looked up key by key if it
+            // can be.)
+            if let (Some(a), Some(&(least, true))) = (acc.as_mut(), known.get(&i)) {
                 if least >= a.len() {
+                    if let Some(l) = look.as_mut().filter(|_| a.len() > INTERSECT_ABOVE) {
+                        let before = a.len();
+                        l.retain(a);
+                        why.push(Step::LookedUp { part: i, before, after: a.len() });
+                        used |= 1 << i;
+                        tried += 1;
+                        continue;
+                    }
                     why.push(Step::NotSmaller { part: i, least, have: a.len() });
                     continue;
                 }
@@ -346,6 +377,141 @@ mod tests {
         // (A part skipped as lying inside is not one of those used.)
         assert_eq!(choice.used, if every == 1 { 0b01 } else { 0b11 });
         choice.why
+    }
+
+    /// What a product takes of a material (60 products, six materials
+    /// each of 100), times what is demanded of the product in a plant and
+    /// month (12 by 36) where `demanded` says: the steps `choose_parts`
+    /// takes for the whole cube, the keys it gives, and the cells that can
+    /// be non-zero, counted here. `shifted`: the demand of the month after
+    /// is read, named by an attribute.
+    fn demand_steps(demanded: fn(usize, usize, usize) -> bool, shifted: bool) -> (Vec<Step>, Option<usize>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Inter", dir.path());
+        c.storage.sync_mode = crate::config::SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let add = |d: &str, n: String| Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: n,
+            element_type: ElementType::Numeric,
+        };
+        let (products, materials, plants, months) = (60usize, 100usize, 12usize, 36usize);
+        let mut ops = Vec::new();
+        for (d, prefix, n) in
+            [("Product", "f", products), ("Material", "r", materials), ("Plant", "p", plants), ("Month", "m", months)]
+        {
+            ops.push(Op::CreateDimension { name: d.into() });
+            ops.extend((0..n).map(|i| add(d, format!("{prefix}{i}"))));
+        }
+        ops.push(Op::AddAttribute {
+            dimension: "Month".into(),
+            name: "Next".into(),
+            kind: crate::AttributeKind::String,
+        });
+        ops.extend((1..months).map(|m| Op::SetAttribute {
+            dimension: "Month".into(),
+            hierarchy: String::new(),
+            element: format!("m{}", m - 1),
+            attribute: "Next".into(),
+            value: Some(crate::AttrValue::Text(format!("m{m}"))),
+        }));
+        ops.push(Op::CreateCube {
+            name: "Need".into(),
+            dimensions: vec!["Product".into(), "Material".into(), "Plant".into(), "Month".into()],
+        });
+        ops.push(Op::CreateCube {
+            name: "Demand".into(),
+            dimensions: vec!["Product".into(), "Plant".into(), "Month".into()],
+        });
+        ops.push(Op::CreateCube { name: "Parts".into(), dimensions: vec!["Product".into(), "Material".into()] });
+        ops.push(Op::SetRules {
+            cube: "Need".into(),
+            rules: Some(format!(
+                "[] = N: DB('Demand', !Product, !Plant, {}) * DB('Parts', !Product, !Material);\n",
+                if shifted { "ATTRS('Month', !Month, 'Next')" } else { "!Month" }
+            )),
+        });
+        db.execute(ops).unwrap();
+        let (mut d, mut p) = (Vec::new(), Vec::new());
+        {
+            let model = db.model();
+            let (demand, parts) = (model.cube("Demand").unwrap(), model.cube("Parts").unwrap());
+            for f in 0..products {
+                for pl in 0..plants {
+                    for m in (0..months).filter(|m| demanded(f, pl, *m)) {
+                        let names = [format!("f{f}"), format!("p{pl}"), format!("m{m}")];
+                        let names: Vec<ElementSpec> = names.iter().map(|n| ElementSpec::new(n.as_str())).collect();
+                        d.push(CellWrite { coords: model.resolve(demand, &names).unwrap(), value: 2.0.into() });
+                    }
+                }
+                for k in 0..6 {
+                    let names = [format!("f{f}"), format!("r{}", (f * 17 + k * 67) % materials)];
+                    let names: Vec<ElementSpec> = names.iter().map(|n| ElementSpec::new(n.as_str())).collect();
+                    p.push(CellWrite { coords: model.resolve(parts, &names).unwrap(), value: 3.0.into() });
+                }
+            }
+        }
+        db.execute(vec![
+            Op::WriteCells { cube: "Demand".into(), cells: d },
+            Op::WriteCells { cube: "Parts".into(), cells: p },
+        ])
+        .unwrap();
+        let model = db.model();
+        let cube = model.cube("Need").unwrap();
+        let dims = model.cube_dimensions(cube).unwrap();
+        let compiled = model.cube_rules(cube).unwrap().compiled(&model, cube);
+        let compiled = compiled.as_ref().as_ref().unwrap();
+        let statement = &compiled.statements[0];
+        let Support::Inter(parts) = &statement.support else { panic!("not an intersection") };
+        let region: Region = vec![None; dims.len()];
+        let ranked = rank_parts(&model, cube, compiled, &dims, parts.iter().collect(), &region);
+        let choice =
+            choose_parts(&model, cube, compiled, &dims, &statement.support, parts, ranked, &[], &region, 0, None)
+                .unwrap();
+        // (Counted: the materials of each product by what is demanded of it.)
+        let need = (0..products)
+            .map(|f| {
+                let materials: std::collections::BTreeSet<usize> =
+                    (0..6).map(|k| (f * 17 + k * 67) % materials).collect();
+                let asked = (0..plants).flat_map(|pl| (0..months).map(move |m| (pl, m)));
+                let read = |pl: usize, m: usize| {
+                    if shifted {
+                        m + 1 < months && demanded(f, pl, m + 1)
+                    } else {
+                        demanded(f, pl, m)
+                    }
+                };
+                materials.len() * asked.filter(|(pl, m)| read(*pl, *m)).count()
+            })
+            .sum();
+        (choice.why, choice.keys.map(|k| k.len()), need)
+    }
+
+    /// What a product takes, listed for every plant and month (155,520
+    /// keys), is narrowed by what is demanded, looked up key by key: where
+    /// a third is demanded (listing the demand would make more keys than
+    /// there are to narrow), and where three quarters are (a sample lies
+    /// mostly inside the demand). Where all is demanded nothing is looked
+    /// up. The keys are those counted. The same where the demand is read
+    /// at the month after, named by an attribute.
+    #[test]
+    fn many_keys_are_narrowed_by_a_part_looked_up() {
+        let third: fn(usize, usize, usize) -> bool = |f, pl, m| (pl + f) % 5 < 2 && (m + f + pl) % 5 != 0;
+        let (why, keys, need) = demand_steps(third, false);
+        assert_eq!(keys, Some(need));
+        assert_eq!(need, 49_248);
+        assert!(why.contains(&Step::LookedUp { part: 0, before: 155_520, after: need }), "{why:?}");
+        let (why, keys, need) = demand_steps(|f, pl, m| (m + f + pl) % 4 != 0, false);
+        assert_eq!(keys, Some(need));
+        assert_eq!(need, 116_640);
+        assert!(why.contains(&Step::LookedUp { part: 0, before: 155_520, after: need }), "{why:?}");
+        let (why, keys, need) = demand_steps(third, true);
+        assert_eq!(keys, Some(need));
+        assert!(why.contains(&Step::LookedUp { part: 0, before: 155_520, after: need }), "{why:?}");
+        let (why, keys, need) = demand_steps(|_, _, _| true, false);
+        assert_eq!((keys, need), (Some(155_520), 155_520));
+        assert!(why.contains(&Step::SampledInside { part: 0 }), "{why:?}");
     }
 
     /// The units are listed; a price on every cell lies inside them, so it

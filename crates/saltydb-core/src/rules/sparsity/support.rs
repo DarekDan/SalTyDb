@@ -5,135 +5,280 @@
 use super::*;
 
 /// Keys of a part an intersection listed that are looked up in the next
-/// part (see [`sampled_inside`]).
+/// part (see [`PartLookup::sample`]).
 pub(in crate::rules) const INTERSECT_SAMPLE: usize = 64;
 
-/// Whether most of an even sample of `listed` lies inside `part`, found by
-/// looking each sampled key up: `None` (not known) unless every source of
-/// `part` reads stored leaf cells no rule adds to, of this cube or of
+/// Where a source's coordinates come from: an element, or a position of the
+/// reading cube's key (by name in the source's dimension).
+enum Coord<'e> {
+    Id(ElementId),
+    Of(usize),
+    /// An argument computed from one position (an attribute).
+    Map(usize, &'e CExpr),
+}
+
+/// A position's element as a source's dimension has it, kept by element
+/// here: not worked out yet, none there, or not known (see
+/// [`PartLookup::address`]).
+const UNSEEN: ElementId = ElementId::MAX;
+const MISSING: ElementId = ElementId::MAX - 1;
+const UNKNOWN: ElementId = ElementId::MAX - 2;
+
+/// One source of a part: its cube, dimensions and coordinates, whether it
+/// holds text, and its elements by element here, per coordinate taken by
+/// name (filled as they come up).
+struct Source<'a> {
+    cube: &'a Cube,
+    dims: Vec<Arc<Dimension>>,
+    coords: Vec<Coord<'a>>,
+    texts: bool,
+    names: Vec<Vec<ElementId>>,
+}
+
+/// Whether a part of an intersection can be non-zero at a key, found by
+/// looking the key's source cells up: made only where every source of the
+/// part reads stored leaf cells no rule adds to, of this cube or of
 /// another addressed by element names and `!dim` (a rate by the reading
 /// cube's product: `['Units'] * DB('Rates', !Product, 'Price')`).
-pub(in crate::rules) fn sampled_inside(
-    model: &Model,
-    cube: &Cube,
-    compiled: &Compiled,
-    dims: &[Arc<Dimension>],
-    part: &Support,
-    region: &Region,
-    listed: &KeySet,
-) -> Option<bool> {
-    /// Where a source's coordinates come from: an element, or a position
-    /// of the reading cube's key (by name in the source's dimension).
-    enum Coord<'e> {
-        Id(ElementId),
-        Of(usize),
-        /// An argument computed from one position (an attribute).
-        Map(usize, &'e CExpr),
-    }
-    let Support::Gen(gens) = part else { return None };
-    let mut sources: Vec<(&Cube, Vec<Arc<Dimension>>, Vec<Coord<'_>>)> = Vec::with_capacity(gens.len());
-    for g in gens {
-        match g {
-            Gen::Same(subst) => {
-                if !subst.iter().all(|(p, id)| dims[*p].element_type(*id).is_leaf()) {
-                    return None;
-                }
-                let mut src = region.clone();
-                for (p, id) in subst {
-                    src[*p] = Some(Arc::new(std::iter::once(*id).collect()));
-                }
-                if !rule_free(compiled, dims, &src) {
-                    return None;
-                }
-                let coords = (0..dims.len())
-                    .map(|p| subst.iter().find(|(q, _)| *q == p).map_or(Coord::Of(p), |(_, id)| Coord::Id(*id)))
-                    .collect();
-                sources.push((cube, dims.to_vec(), coords));
-            }
-            Gen::Other { cube: name, args } => {
-                let other = model.cube(name).ok()?;
-                if routed(|r| r.is_some_and(|r| !r.local(other))) {
-                    return None;
-                }
-                let odims = model.cube_dimensions(other).ok()?;
-                let mut coords = Vec::with_capacity(args.len());
-                let mut src: Region = Vec::with_capacity(args.len());
-                for (a, od) in args.iter().zip(&odims) {
-                    match a {
-                        DbArg::Lit(n) => {
-                            let id = lookup(od, n).filter(|id| od.element_type(*id).is_leaf())?;
-                            src.push(Some(Arc::new(std::iter::once(id).collect())));
-                            coords.push(Coord::Id(id));
-                        }
-                        DbArg::Dim(p) => {
-                            src.push(None);
-                            coords.push(Coord::Of(*p));
-                        }
-                        DbArg::Map { pos, expr } => {
-                            src.push(None);
-                            coords.push(Coord::Map(*pos, expr));
-                        }
-                        DbArg::Any => return None,
-                    }
-                }
-                if let Some(rules) = model.cube_rules(other) {
-                    let oc = rules.compiled(model, other);
-                    let Ok(oc) = oc.as_ref() else { return None };
-                    if !rule_free(oc, &odims, &src) {
+pub(in crate::rules) struct PartLookup<'a> {
+    model: &'a Model,
+    cube: &'a Cube,
+    compiled: &'a Compiled,
+    dims: &'a [Arc<Dimension>],
+    sources: Vec<Source<'a>>,
+    at: Vec<ElementId>,
+    eval_at: Vec<ElementId>,
+}
+
+impl<'a> PartLookup<'a> {
+    pub(in crate::rules) fn new(
+        model: &'a Model,
+        cube: &'a Cube,
+        compiled: &'a Compiled,
+        dims: &'a [Arc<Dimension>],
+        part: &'a Support,
+        region: &Region,
+    ) -> Option<PartLookup<'a>> {
+        let Support::Gen(gens) = part else { return None };
+        let mut sources: Vec<(&'a Cube, Vec<Arc<Dimension>>, Vec<Coord<'a>>)> = Vec::with_capacity(gens.len());
+        for g in gens {
+            match g {
+                Gen::Same(subst) => {
+                    if !subst.iter().all(|(p, id)| dims[*p].element_type(*id).is_leaf()) {
                         return None;
                     }
+                    let mut src = region.clone();
+                    for (p, id) in subst {
+                        src[*p] = Some(Arc::new(std::iter::once(*id).collect()));
+                    }
+                    if !rule_free(compiled, dims, &src) {
+                        return None;
+                    }
+                    let coords = (0..dims.len())
+                        .map(|p| subst.iter().find(|(q, _)| *q == p).map_or(Coord::Of(p), |(_, id)| Coord::Id(*id)))
+                        .collect();
+                    sources.push((cube, dims.to_vec(), coords));
                 }
-                sources.push((other, odims, coords));
-            }
-            Gen::Bounded(_) => return None,
-        }
-    }
-    let n = listed.len();
-    if n == 0 {
-        return None;
-    }
-    let picks = INTERSECT_SAMPLE.min(n);
-    let mut at: Vec<ElementId> = Vec::new();
-    let mut eval_at = vec![0 as ElementId; dims.len()];
-    // (A computed argument naming a consolidated element or failing: not known.)
-    let mut unknown = false;
-    let inside = (0..picks)
-        .filter(|i| {
-            let k = listed.key(i * n / picks);
-            sources.iter().any(|(c, odims, coords)| {
-                at.clear();
-                for (q, co) in coords.iter().enumerate() {
-                    match co {
-                        Coord::Id(id) => at.push(*id),
-                        Coord::Of(p) if std::ptr::eq(*c, cube) => at.push(k[*p]),
-                        Coord::Of(p) => match lookup(&odims[q], dims[*p].element_name(k[*p])) {
-                            Some(id) => at.push(id),
-                            None => return false,
-                        },
-                        Coord::Map(p, expr) => {
-                            eval_at.copy_from_slice(&k);
-                            let ctx = Ctx { model, cube, compiled, dims, coords: &eval_at, leaf: false, totals: None };
-                            let Ok(v) = eval(&ctx, expr) else {
-                                unknown = true;
-                                return false;
-                            };
-                            let _ = p;
-                            match lookup(&odims[q], &v.text()) {
-                                Some(id) if odims[q].element_type(id).is_leaf() => at.push(id),
-                                Some(_) => {
-                                    unknown = true;
-                                    return false;
-                                }
-                                None => return false,
+                Gen::Other { cube: name, args } => {
+                    let other = model.cube(name).ok()?;
+                    if routed(|r| r.is_some_and(|r| !r.local(other))) {
+                        return None;
+                    }
+                    let odims = model.cube_dimensions(other).ok()?;
+                    let mut coords = Vec::with_capacity(args.len());
+                    let mut src: Region = Vec::with_capacity(args.len());
+                    for (a, od) in args.iter().zip(&odims) {
+                        match a {
+                            DbArg::Lit(n) => {
+                                let id = lookup(od, n).filter(|id| od.element_type(*id).is_leaf())?;
+                                src.push(Some(Arc::new(std::iter::once(id).collect())));
+                                coords.push(Coord::Id(id));
                             }
+                            DbArg::Dim(p) => {
+                                src.push(None);
+                                coords.push(Coord::Of(*p));
+                            }
+                            DbArg::Map { pos, expr } => {
+                                src.push(None);
+                                coords.push(Coord::Map(*pos, expr));
+                            }
+                            DbArg::Any => return None,
                         }
                     }
+                    if let Some(rules) = model.cube_rules(other) {
+                        let oc = rules.compiled(model, other);
+                        let Ok(oc) = oc.as_ref() else { return None };
+                        if !rule_free(oc, &odims, &src) {
+                            return None;
+                        }
+                    }
+                    sources.push((other, odims, coords));
                 }
-                c.with_store(|store| store.get_number(&at)) != 0.0
+                Gen::Bounded(_) => return None,
+            }
+        }
+        let sources = sources
+            .into_iter()
+            .map(|(c, odims, coords): (&'a Cube, Vec<Arc<Dimension>>, Vec<Coord<'a>>)| {
+                let names = coords
+                    .iter()
+                    .map(|co| match co {
+                        Coord::Of(p) | Coord::Map(p, _) if !std::ptr::eq(c, cube) => {
+                            vec![UNSEEN; dims[*p].id_capacity()]
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                Source { cube: c, texts: c.holds_text(), dims: odims, coords, names }
             })
-        })
-        .count();
-    (!unknown).then_some(inside * 2 >= picks)
+            .collect();
+        Some(PartLookup { model, cube, compiled, dims, sources, at: Vec::new(), eval_at: vec![0; dims.len()] })
+    }
+
+    /// Puts in `at` the cell of source `s` key `k` reads: `Some(false)`
+    /// where there is none (an element not in its dimension), `None` where
+    /// it is not known (a name of a consolidation there, whose leaves would
+    /// have to be summed; a computed argument that fails).
+    fn address(&mut self, s: usize, k: &[ElementId]) -> Option<bool> {
+        let PartLookup { model, cube, compiled, dims, sources, at, eval_at } = self;
+        let Source { cube: c, dims: odims, coords, names, .. } = &mut sources[s];
+        at.clear();
+        for (q, co) in coords.iter().enumerate() {
+            let p = match co {
+                Coord::Id(id) => {
+                    at.push(*id);
+                    continue;
+                }
+                Coord::Of(p) if std::ptr::eq(*c, *cube) => {
+                    at.push(k[*p]);
+                    continue;
+                }
+                Coord::Of(p) | Coord::Map(p, _) => *p,
+            };
+            let slot = names[q].get_mut(k[p] as usize)?;
+            if *slot == UNSEEN {
+                let name;
+                let name = match co {
+                    Coord::Map(_, expr) => {
+                        eval_at.copy_from_slice(k);
+                        let ctx = Ctx { model, cube, compiled, dims, coords: eval_at, leaf: false, totals: None };
+                        match eval(&ctx, expr) {
+                            Ok(v) => {
+                                name = v.text();
+                                Some(name.as_str())
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    _ => Some(dims[p].element_name(k[p])),
+                };
+                *slot = match name.map(|n| lookup(&odims[q], n)) {
+                    Some(Some(id)) if odims[q].element_type(id).is_leaf() => id,
+                    Some(None) => MISSING,
+                    _ => UNKNOWN,
+                };
+            }
+            match *slot {
+                MISSING => return Some(false),
+                UNKNOWN => return None,
+                id => at.push(id),
+            }
+        }
+        Some(true)
+    }
+
+    /// Whether source `s` holds a value (a number not zero, or a text not
+    /// empty) at the cell in `at`.
+    fn holds(&self, store: &crate::store::StoreView<'_>, s: usize) -> bool {
+        store.get_number(&self.at) != 0.0 || (self.sources[s].texts && !store.get_text(&self.at).is_empty())
+    }
+
+    /// Whether a source of the part holds a value at the cell key `k`
+    /// reads: `None` where that is not known (see [`Self::address`]).
+    pub(in crate::rules) fn inside(&mut self, k: &[ElementId]) -> Option<bool> {
+        let mut unknown = false;
+        for s in 0..self.sources.len() {
+            match self.address(s, k) {
+                Some(true) => {
+                    if self.sources[s].cube.with_store(|store| self.holds(store, s)) {
+                        return Some(true);
+                    }
+                }
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
+    /// Keeps the keys of `listed` a source of the part holds a value at,
+    /// or where that is not known: each source's cells are read under one
+    /// look at its store.
+    pub(in crate::rules) fn retain(&mut self, listed: &mut KeySet) {
+        // By key: 0 not found yet, 1 held, 2 not known.
+        let mut found = vec![0u8; listed.len()];
+        for s in 0..self.sources.len() {
+            let (c, texts) = (self.sources[s].cube, self.sources[s].texts);
+            if self.sources[s].coords.iter().any(|co| matches!(co, Coord::Map(..))) {
+                // (A computed argument may read cells: worked out before
+                // the store is looked at.)
+                // (Flat: the keys' places, and their cells one after another.)
+                let (mut places, mut cells): (Vec<usize>, Vec<ElementId>) = (Vec::new(), Vec::new());
+                for (i, f) in found.iter_mut().enumerate().filter(|(_, f)| **f != 1) {
+                    match self.address(s, &listed.key(i)) {
+                        Some(true) => {
+                            places.push(i);
+                            cells.extend_from_slice(&self.at);
+                        }
+                        Some(false) => {}
+                        None => *f = 2,
+                    }
+                }
+                let arity = self.sources[s].dims.len();
+                c.with_store(|store| {
+                    for (i, at) in places.into_iter().zip(cells.chunks_exact(arity)) {
+                        if store.get_number(at) != 0.0 || (texts && !store.get_text(at).is_empty()) {
+                            found[i] = 1;
+                        }
+                    }
+                });
+                continue;
+            }
+            c.with_store(|store| {
+                for (i, f) in found.iter_mut().enumerate() {
+                    if *f == 1 {
+                        continue;
+                    }
+                    match self.address(s, &listed.key(i)) {
+                        Some(true) if self.holds(store, s) => *f = 1,
+                        Some(_) => {}
+                        None => *f = 2,
+                    }
+                }
+            });
+        }
+        let mut i = 0;
+        listed.retain(|_| {
+            i += 1;
+            found[i - 1] != 0
+        });
+    }
+
+    /// How many of an even sample of `listed` lie inside the part, of how
+    /// many sampled: `None` when one of them is not known.
+    pub(in crate::rules) fn sample(&mut self, listed: &KeySet) -> Option<(usize, usize)> {
+        let n = listed.len();
+        if n == 0 {
+            return None;
+        }
+        let picks = INTERSECT_SAMPLE.min(n);
+        let mut inside = 0;
+        for i in 0..picks {
+            let k = listed.key(i * n / picks);
+            inside += usize::from(self.inside(&k)?);
+        }
+        Some((inside, picks))
+    }
 }
 
 /// Keeps the keys of `listed` that a part made of this cube's own cells
