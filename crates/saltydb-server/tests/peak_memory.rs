@@ -258,3 +258,81 @@ fn a_cellsets_long_axes_are_written_as_they_are_sent() {
     );
     assert!(peak < plain + bytes / 4, "{peak} bytes held to send {bytes} (the cells alone: {plain})");
 }
+
+/// The audit log's entries are filtered and paged as they are read: every
+/// entry was made into a map and held first.
+#[test]
+fn audit_log_entries_are_filtered_as_they_are_read() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let db = server().1.registry.databases().next().unwrap().clone();
+    let entries = 30_000;
+    let before = json_of("GET", api, "AuditLogEntries?$count=true&$top=0", None).1["@odata.count"].as_u64().unwrap();
+    for i in 0..entries {
+        db.audit_event("admin", "Cube", &format!("Cube {i}"), format!("A change of cube number {i}"));
+    }
+    let (status, v) = json_of("GET", api, "AuditLogEntries?$count=true&$top=2&$skip=1", None);
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["@odata.count"], before + entries, "{v}");
+    assert_eq!(v["value"].as_array().unwrap().len(), 2, "{v}");
+    // The count is of the entries the filter lets through.
+    let path =
+        "AuditLogEntries?$filter=ObjectName eq 'Cube 7' or ObjectName eq 'Cube 9'&$count=true&$orderby=ObjectName desc";
+    let (_, v) = json_of("GET", api, path, None);
+    assert_eq!(v["@odata.count"], 2, "{v}");
+    assert_eq!(
+        (v["value"][0]["ObjectName"].as_str(), v["value"][1]["Description"].as_str()),
+        (Some("Cube 9"), Some("A change of cube number 7")),
+        "{v}"
+    );
+    let ((status, bytes), peak) =
+        least_peak(|| send("GET", api, "AuditLogEntries?$top=5&$filter=UserName eq 'admin'", None));
+    assert_eq!(status, 200);
+    let ((_, _), ordered) = least_peak(|| send("GET", api, "AuditLogEntries?$top=5&$orderby=ID desc", None));
+    println!(
+        "audit log of {entries} entries: page of {bytes} bytes, peak {:.2} MB; latest five, peak {:.2} MB",
+        peak as f64 / MB,
+        ordered as f64 / MB
+    );
+    assert!(peak < 1 << 20 && ordered < 4 << 20, "{peak} {ordered}");
+}
+
+/// The event log's entries are filtered and paged as they are read: its
+/// latest 100,000 lines were made into maps and held first.
+#[test]
+fn message_log_entries_are_filtered_as_they_are_read() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let lines = 100_010;
+    let mut text = String::new();
+    for i in 0..lines {
+        text.push_str(&format!(
+            "{{\"timestamp\":\"2026-12-01T00:00:00Z\",\"level\":\"INFO\",\"fields\":{{\"message\":\"line {i}\",\"database\":\"Peak\"}},\"target\":\"saltydb_server\"}}\n"
+        ));
+    }
+    std::fs::write(dir.path().join("saltydb-events.log"), text).unwrap();
+    saltydb_server::logs::install(saltydb_server::logs::EventLog {
+        directory: dir.path().to_path_buf(),
+        set_filter: Box::new(|_| Ok(())),
+        base: "info".into(),
+    });
+    // The latest 100,000: an entry's ID is its line in the log.
+    let (status, v) = json_of("GET", api, "MessageLogEntries?$top=1&$count=true", None);
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((v["@odata.count"].as_u64(), v["value"][0]["ID"].as_u64()), (Some(100_000), Some(10)), "{v}");
+    assert_eq!(v["value"][0]["Message"], "line 10 database=Peak", "{v}");
+    let (_, v) = json_of("GET", api, "MessageLogEntries?$filter=ID ge 100008&$count=true", None);
+    assert_eq!(v["@odata.count"], 2, "{v}");
+    assert_eq!(v["value"][1]["Message"], "line 100009 database=Peak", "{v}");
+    let ((status, _), peak) = least_peak(|| send("GET", api, "MessageLogEntries?$top=5&$skip=50000", None));
+    assert_eq!(status, 200);
+    let (_, filtered) =
+        least_peak(|| send("GET", api, "MessageLogEntries?$filter=Level eq 'Info'&$top=5&$orderby=ID desc", None));
+    println!(
+        "event log of {lines} lines: a page, peak {:.2} MB; the latest five, peak {:.2} MB",
+        peak as f64 / MB,
+        filtered as f64 / MB
+    );
+    assert!(peak < 1 << 20 && filtered < 4 << 20, "{peak} {filtered}");
+}

@@ -152,51 +152,144 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     if what == "transactionlogentries" {
         return transaction_entries(db, opts, prefix);
     }
-    let items: Vec<Map<String, Value>> = match what.as_str() {
+    let mut gather = Gather::new(opts, usize::MAX);
+    match what.as_str() {
         "auditlogentries" => {
             let database = db.database().cloned().ok_or_else(|| bad_request("not available inside a change set"))?;
-            database
-                .audit_log(|_| true)
-                .into_iter()
-                .map(|e| {
-                    json!({
-                        "ID": e.id,
-                        "TimeStamp": crate::rest::iso_seconds(e.time),
-                        "UserName": e.user,
-                        "Description": e.description,
-                        "ObjectType": e.object_type,
-                        "ObjectName": e.object_name,
-                    })
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default()
-                })
-                .collect()
+            database.audit_log_each(|e| {
+                let mut m = Map::new();
+                m.insert("ID".into(), e.id.into());
+                m.insert("TimeStamp".into(), crate::rest::iso_seconds(e.time).into());
+                m.insert("UserName".into(), e.user.into());
+                m.insert("Description".into(), e.description.into());
+                m.insert("ObjectType".into(), e.object_type.into());
+                m.insert("ObjectName".into(), e.object_name.into());
+                gather.offer(m)
+            });
         }
-        _ if runs_the_server(svc) => message_entries(),
+        _ if runs_the_server(svc) => message_entries(|_| true, |m| gather.offer(m)),
         // (Lines that name this database: `database=<name>` among their
         // fields.)
         _ => {
-            let mine = format!(" database={}", svc.database);
-            message_entries()
-                .into_iter()
-                .filter(|e| {
-                    e.get("Message").and_then(Value::as_str).is_some_and(|m| {
-                        m.to_ascii_lowercase().split(' ').any(|w| format!(" {w}") == mine.to_ascii_lowercase())
-                    })
-                })
-                .collect()
+            let mine = format!(" database={}", svc.database).to_ascii_lowercase();
+            let names_this = |m: &str| m.to_ascii_lowercase().split(' ').any(|w| format!(" {w}") == mine);
+            message_entries(names_this, |m| gather.offer(m));
         }
-    };
-    let total = items.len();
-    let items = crate::process::query_json(items, opts)?;
-    let mut out = Map::new();
-    out.insert("@odata.context".into(), format!("{prefix}$metadata#{}", segs[0].name).into());
-    if opts.count {
-        out.insert("@odata.count".into(), total.into());
     }
-    out.insert("value".into(), Value::Array(items.into_iter().map(Value::Object).collect()));
-    Ok(Reply::json(200, Value::Object(out)))
+    gather.finish(&format!("{prefix}$metadata#{}", segs[0].name), |_| unreachable!("no bound"))
+}
+
+/// Log entries as they are read: `$filter` is applied to each, and only
+/// what can be on the page asked for is kept. In log order (no
+/// `$orderby`) the entries before `$skip` and after `$top` are counted,
+/// not held, and reading stops once the page is full (unless a count is
+/// asked for); in another order with a page asked for, once twice as many
+/// as can be on it are held they are put in order and the rest let go (the
+/// order keeps equal entries as the log has them, so what is let go is what
+/// a sort of all of them would have left out). (Every entry of the audit
+/// log, and the latest 100,000 of the event log, were made into maps and
+/// held before any was filtered: peak memory audit 24, 26; the transaction
+/// log's, memory audit 17.)
+struct Gather<'a> {
+    opts: &'a QueryOptions,
+    in_order: bool,
+    skip: usize,
+    top: usize,
+    /// Ordered with a page asked for: how many entries can be on it.
+    keep: Option<usize>,
+    pruned: QueryOptions,
+    /// Entries `$filter` let through.
+    matched: usize,
+    items: Vec<Map<String, Value>>,
+    /// The most entries held at once.
+    most: usize,
+    invalid: bool,
+    too_many: bool,
+}
+
+impl<'a> Gather<'a> {
+    fn new(opts: &'a QueryOptions, most: usize) -> Gather<'a> {
+        let in_order = opts.orderby.is_empty();
+        let skip = opts.skip.unwrap_or(0);
+        let keep = if in_order { None } else { opts.top.map(|top| skip.saturating_add(top)) };
+        Gather {
+            opts,
+            in_order,
+            skip,
+            top: opts.top.unwrap_or(usize::MAX),
+            keep,
+            pruned: QueryOptions { filter: None, skip: None, top: keep, select: None, ..opts.clone() },
+            matched: 0,
+            items: Vec::new(),
+            most,
+            invalid: false,
+            too_many: false,
+        }
+    }
+
+    /// Takes the next entry; false once no more need be read.
+    fn offer(&mut self, m: Map<String, Value>) -> bool {
+        if let Some(f) = &self.opts.filter {
+            match crate::filter::evaluate(f, &crate::process::JsonTarget(&m)) {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(_) => {
+                    self.invalid = true;
+                    return false;
+                }
+            }
+        }
+        self.matched += 1;
+        if self.in_order {
+            if self.matched > self.skip && self.items.len() < self.top {
+                self.items.push(m);
+            }
+            // (Read on only for the rest of the page, or to count.)
+            if self.items.len() >= self.top && !self.opts.count {
+                return false;
+            }
+        } else {
+            self.items.push(m);
+            if self.keep.is_some_and(|keep| self.items.len() >= keep.saturating_mul(2).saturating_add(PRUNE_SLACK)) {
+                match crate::process::query_json(std::mem::take(&mut self.items), &self.pruned) {
+                    Ok(kept) => self.items = kept,
+                    Err(_) => {
+                        self.invalid = true;
+                        return false;
+                    }
+                }
+            }
+        }
+        if self.items.len() >= self.most {
+            self.too_many = true;
+            return false;
+        }
+        true
+    }
+
+    /// The answer: the page, under `context` (`too_many`: the refusal
+    /// where more entries matched than may be held).
+    fn finish(self, context: &str, too_many: impl FnOnce(usize) -> Reply) -> R<Reply> {
+        if self.invalid {
+            return Err(bad_request("The request is not valid."));
+        }
+        if self.too_many {
+            return Err(too_many(self.most));
+        }
+        let paged = if self.in_order {
+            QueryOptions { filter: None, skip: None, top: None, ..self.opts.clone() }
+        } else {
+            QueryOptions { filter: None, ..self.opts.clone() }
+        };
+        let items = crate::process::query_json(self.items, &paged)?;
+        let mut out = Map::new();
+        out.insert("@odata.context".into(), context.into());
+        if self.opts.count {
+            out.insert("@odata.count".into(), self.matched.into());
+        }
+        out.insert("value".into(), Value::Array(items.into_iter().map(Value::Object).collect()));
+        Ok(Reply::json(200, Value::Object(out)))
+    }
 }
 
 /// Most entries a transaction log query gathers (narrow it with `$filter`).
@@ -214,22 +307,7 @@ const PRUNE_SLACK: usize = 1024;
 /// gone. `$filter` is applied while the logs are read.
 fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) -> R<Reply> {
     let database = db.database().cloned().ok_or_else(|| bad_request("not available inside a change set"))?;
-    // In log order (no `$orderby`), only the page asked for is kept: the
-    // entries before `$skip` and after `$top` are counted, not held (a
-    // million maps were gathered for a count or a late page: memory audit
-    // 17).
-    let in_order = opts.orderby.is_empty();
-    let (skip, top) = (opts.skip.unwrap_or(0), opts.top.unwrap_or(usize::MAX));
-    let mut matched = 0usize;
-    let mut items: Vec<Map<String, Value>> = Vec::new();
-    // Ordered with a page asked for: only the entries that can be on the
-    // page are kept. Once twice as many are held they are put in order and
-    // the rest let go (the order keeps equal entries as the log has them,
-    // so what is let go is what a sort of all of them would have left out).
-    let keep = if in_order { None } else { opts.top.map(|top| skip.saturating_add(top)) };
-    let pruned = QueryOptions { filter: None, skip: None, top: keep, select: None, ..opts.clone() };
-    let mut invalid = false;
-    let mut too_many = false;
+    let mut gather = Gather::new(opts, MAX_ENTRIES);
     // The latest by time or by LSN, a page of them, nothing filtered or
     // counted: only the end of each log can be on the page.
     let by = match opts.orderby.as_slice() {
@@ -240,7 +318,7 @@ fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) 
         },
         _ => None,
     };
-    let latest = keep.zip(by).filter(|_| opts.filter.is_none() && !opts.count);
+    let latest = gather.keep.zip(by).filter(|_| opts.filter.is_none() && !opts.count);
     let mut visit = |c: saltydb_core::LoggedChange| {
         let mut m = Map::new();
         m.insert("LSN".into(), c.lsn.into());
@@ -267,70 +345,16 @@ fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) 
         if let Some(user) = c.user {
             m.insert("User".into(), user.into());
         }
-        if let Some(f) = &opts.filter {
-            match crate::filter::evaluate(f, &crate::process::JsonTarget(&m)) {
-                Ok(true) => {}
-                Ok(false) => return true,
-                Err(_) => {
-                    invalid = true;
-                    return false;
-                }
-            }
-        }
-        matched += 1;
-        if in_order {
-            if matched > skip && items.len() < top {
-                items.push(m);
-            }
-            // (Read on only for the rest of the page, or to count.)
-            if items.len() >= top && !opts.count {
-                return false;
-            }
-        } else {
-            items.push(m);
-            if keep.is_some_and(|keep| items.len() >= keep.saturating_mul(2).saturating_add(PRUNE_SLACK)) {
-                match crate::process::query_json(std::mem::take(&mut items), &pruned) {
-                    Ok(kept) => items = kept,
-                    Err(_) => {
-                        invalid = true;
-                        return false;
-                    }
-                }
-            }
-        }
-        if items.len() >= MAX_ENTRIES {
-            too_many = true;
-            return false;
-        }
-        true
+        gather.offer(m)
     };
     match latest {
         Some((most, by_time)) => database.logged_changes_latest(most, by_time, &mut visit),
         None => database.logged_changes(&mut visit),
     }
     .map_err(Reply::from)?;
-    if invalid {
-        return Err(bad_request("The request is not valid."));
-    }
-    if too_many {
-        return Err(bad_request(format!(
-            "more than {MAX_ENTRIES} entries: narrow the query with $filter (on LSN or TimeStamp)"
-        )));
-    }
-    let total = matched;
-    let paged = if in_order {
-        QueryOptions { filter: None, skip: None, top: None, ..opts.clone() }
-    } else {
-        QueryOptions { filter: None, ..opts.clone() }
-    };
-    let items = crate::process::query_json(items, &paged)?;
-    let mut out = Map::new();
-    out.insert("@odata.context".into(), format!("{prefix}$metadata#TransactionLogEntries").into());
-    if opts.count {
-        out.insert("@odata.count".into(), total.into());
-    }
-    out.insert("value".into(), Value::Array(items.into_iter().map(Value::Object).collect()));
-    Ok(Reply::json(200, Value::Object(out)))
+    gather.finish(&format!("{prefix}$metadata#TransactionLogEntries"), |most| {
+        bad_request(format!("more than {most} entries: narrow the query with $filter (on LSN or TimeStamp)"))
+    })
 }
 
 /// The most entries of the event log one request is answered from: the
@@ -339,11 +363,15 @@ fn transaction_entries(db: &mut dyn Backend, opts: &QueryOptions, prefix: &str) 
 /// request: the memory of a server grew with its age.)
 const MESSAGE_ENTRIES: usize = 100_000;
 
-/// The server's event log, oldest first (its latest `MESSAGE_ENTRIES`
-/// entries; an entry's `ID` is its place in the whole log).
-fn message_entries() -> Vec<Map<String, Value>> {
-    use std::io::BufRead;
-    let Some(log) = EVENT_LOG.get() else { return Vec::new() };
+/// The server's event log, oldest first: of its latest `MESSAGE_ENTRIES`
+/// lines, the entries whose message `wanted` takes, each given to `visit`
+/// until it answers false. An entry's `ID` is its line in the whole log.
+/// (The lines are counted first and only the latest are read into
+/// entries: the latest 100,000 were made into maps and held, then
+/// filtered.)
+fn message_entries(mut wanted: impl FnMut(&str) -> bool, mut visit: impl FnMut(Map<String, Value>) -> bool) {
+    use std::io::{BufRead, Read};
+    let Some(log) = EVENT_LOG.get() else { return };
     let mut files: Vec<PathBuf> = std::fs::read_dir(&log.directory)
         .map(|d| {
             d.flatten()
@@ -353,12 +381,30 @@ fn message_entries() -> Vec<Map<String, Value>> {
         })
         .unwrap_or_default();
     files.sort();
-    let mut out = std::collections::VecDeque::new();
+    let lines_of = |f: &PathBuf| -> usize {
+        let Ok(mut file) = std::fs::File::open(f) else { return 0 };
+        let (mut lines, mut last) = (0, b'\n');
+        let mut buf = vec![0u8; 1 << 16];
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            lines += buf[..n].iter().filter(|b| **b == b'\n').count();
+            last = buf[n - 1];
+        }
+        lines + usize::from(last != b'\n')
+    };
+    let total: usize = files.iter().map(lines_of).sum();
+    let first = total.saturating_sub(MESSAGE_ENTRIES);
     let mut id = 0usize;
     for f in files {
         let Ok(file) = std::fs::File::open(&f) else { continue };
         for line in std::io::BufReader::new(file).lines() {
             let Ok(line) = line else { break };
+            id += 1;
+            if id <= first {
+                continue;
+            }
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             let mut message = v["fields"]["message"].as_str().unwrap_or_default().to_string();
             if let Some(fields) = v["fields"].as_object() {
@@ -368,27 +414,22 @@ fn message_entries() -> Vec<Map<String, Value>> {
                     }
                 }
             }
-            if out.len() == MESSAGE_ENTRIES {
-                out.pop_front();
+            if !wanted(&message) {
+                continue;
             }
-            out.push_back(
-                json!({
-                    "ID": id,
-                    "ThreadID": 0,
-                    "SessionID": 0,
-                    "Level": level_name(v["level"].as_str().unwrap_or("info")),
-                    "TimeStamp": v["timestamp"].as_str().unwrap_or_default(),
-                    "Logger": v["target"].as_str().unwrap_or_default(),
-                    "Message": message.trim(),
-                })
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-            );
-            id += 1;
+            let mut m = Map::new();
+            m.insert("ID".into(), (id - 1).into());
+            m.insert("ThreadID".into(), 0.into());
+            m.insert("SessionID".into(), 0.into());
+            m.insert("Level".into(), level_name(v["level"].as_str().unwrap_or("info")).into());
+            m.insert("TimeStamp".into(), v["timestamp"].as_str().unwrap_or_default().into());
+            m.insert("Logger".into(), v["target"].as_str().unwrap_or_default().into());
+            m.insert("Message".into(), message.trim().into());
+            if !visit(m) {
+                return;
+            }
         }
     }
-    out.into()
 }
 
 fn logger_json(name: &str) -> Value {
