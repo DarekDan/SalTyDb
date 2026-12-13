@@ -102,6 +102,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::SetHierarchyProperties { .. }
         | Op::SortDimension { .. }
         | Op::ReorderElements { .. }
+        | Op::ReplaceHierarchy { .. }
         | Op::PlaceElements { .. }
         | Op::AddEdge { .. }
         | Op::DeleteEdge { .. }
@@ -110,6 +111,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::DeleteSubset { .. }
         | Op::AddSubsetElements { .. }
         | Op::RemoveSubsetElements { .. }
+        | Op::SetSubsetAll { .. }
         | Op::AddAttribute { .. }
         | Op::PlaceAttribute { .. }
         | Op::DeleteAttribute { .. }
@@ -137,6 +139,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::CopySandbox { .. }
         | Op::CreatePrivateView { .. }
         | Op::DeletePrivateView { .. }
+        | Op::PatchPrivateView { .. }
         | Op::CreatePrivateSubset { .. }
         | Op::DeletePrivateSubset { .. }
         | Op::AddPrivateSubsetElements { .. }
@@ -172,6 +175,73 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             None => Ok(()),
         },
     }
+}
+
+/// The changes that replace hierarchy `h` of `d` as it is (see
+/// [`Op::ReplaceHierarchy`]): its edges taken out, the elements not wanted
+/// (or of another type) taken out, the others added, the order set, the
+/// edges added.
+fn hierarchy_replacement(
+    d: &Dimension,
+    h: &str,
+    elements: Option<&[(String, ElementType)]>,
+    edges: Option<&[crate::ops::HierarchyEdge]>,
+) -> Result<Vec<Op>> {
+    let hier = d.hierarchy_or_err(h)?;
+    let (dim, hname) = (d.name().to_string(), hier.name().to_string());
+    let existing: Vec<(String, ElementType)> =
+        hier.members().map(|id| (d.element_name(id).to_string(), d.element_type(id))).collect();
+    let edges = match (edges, elements) {
+        (Some(e), _) => Some(e),
+        (None, Some(_)) => Some(&[][..]),
+        (None, None) => None,
+    };
+    let mut ops = Vec::new();
+    if edges.is_some() {
+        for id in hier.members() {
+            for (child, _) in hier.children(id) {
+                ops.push(Op::DeleteEdge {
+                    dimension: dim.clone(),
+                    hierarchy: hname.clone(),
+                    parent: d.element_name(id).to_string(),
+                    child: d.element_name(*child).to_string(),
+                });
+            }
+        }
+    }
+    if let Some(list) = elements {
+        let typed = |l: &[(String, ElementType)]| -> std::collections::HashMap<NameKey, ElementType> {
+            l.iter().map(|(n, t)| (NameKey::new(n), *t)).collect()
+        };
+        let (wanted, had) = (typed(list), typed(&existing));
+        for (name, t) in &existing {
+            if wanted.get(&NameKey::new(name)) != Some(t) {
+                ops.push(Op::DeleteElement { dimension: dim.clone(), hierarchy: hname.clone(), name: name.clone() });
+            }
+        }
+        for (name, t) in list {
+            if had.get(&NameKey::new(name)) != Some(t) {
+                ops.push(Op::AddElement {
+                    dimension: dim.clone(),
+                    hierarchy: hname.clone(),
+                    name: name.clone(),
+                    element_type: *t,
+                });
+            }
+        }
+        let names = list.iter().map(|(n, _)| n.clone()).collect();
+        ops.push(Op::ReorderElements { dimension: dim.clone(), hierarchy: hname.clone(), names });
+    }
+    for (parent, child, weight) in edges.into_iter().flatten() {
+        ops.push(Op::AddEdge {
+            dimension: dim.clone(),
+            hierarchy: hname.clone(),
+            parent: parent.clone(),
+            child: child.clone(),
+            weight: *weight,
+        });
+    }
+    Ok(ops)
 }
 
 /// Stages an operation on dimensions, their hierarchies, elements, edges, subsets and attributes.
@@ -255,6 +325,13 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         Op::SortDimension { dimension, elements, elements_descending, components, components_descending } => {
             dim_mut(model, dimension)?.sort(elements, *elements_descending, components, *components_descending);
         }
+        Op::ReplaceHierarchy { dimension, hierarchy, elements, edges } => {
+            let d = model.dimension(dimension)?.clone();
+            let h = hier_name(&d, hierarchy);
+            for op in hierarchy_replacement(&d, &h, elements.as_deref(), edges.as_deref())? {
+                stage(model, &op, effects, cache_limit, now)?;
+            }
+        }
         Op::ReorderElements { dimension, hierarchy, names } => {
             let d = dim_mut(model, dimension)?;
             let h = hier_name(d, hierarchy);
@@ -308,6 +385,11 @@ fn stage_dimensions(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
             let d = dim_mut_keeping_version(model, dimension)?;
             let h = hier_name(d, hierarchy);
             d.remove_subset_elements(&h, name, elements.as_deref(), *at)?;
+        }
+        Op::SetSubsetAll { dimension, hierarchy, name } => {
+            let d = dim_mut_keeping_version(model, dimension)?;
+            let h = hier_name(d, hierarchy);
+            d.set_subset_all(&h, name)?;
         }
         Op::PlaceAttribute { dimension, name, after } => {
             dim_mut(model, dimension)?.place_attribute(name, after)?;
@@ -752,6 +834,9 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         Op::CreatePrivateView { user, cube, view } => {
             let c = model.cube(cube)?.clone();
             validate_name("View", &view.name)?;
+            if model.private_view(user, &c, &view.name).is_ok() {
+                return Err(Error::exists("View", view.name.clone()));
+            }
             if let crate::view::ViewKind::Native(n) = &view.kind {
                 n.check(model, &c)?;
             }
@@ -760,6 +845,15 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 .entry((NameKey::new(user), NameKey::new(c.name())))
                 .or_default()
                 .insert(NameKey::new(&view.name), Arc::new(view.clone()));
+        }
+        Op::PatchPrivateView { user, cube, name, patch } => {
+            let c = model.cube(cube)?.clone();
+            let view = patched_view(model, &c, &*model.private_view(user, &c, name)?, patch)?;
+            model
+                .private_views
+                .entry((NameKey::new(user), NameKey::new(c.name())))
+                .or_default()
+                .insert(NameKey::new(&view.name), Arc::new(view));
         }
         Op::DeletePrivateView { user, cube, name } => {
             let c = model.cube(cube)?.clone();
@@ -964,12 +1058,33 @@ fn stage_locks(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limi
     Ok(())
 }
 
+/// `view` (of cube `c`) with the parts `patch` gives, checked on `model`.
+fn patched_view(
+    model: &Model,
+    c: &crate::cube::Cube,
+    view: &crate::view::View,
+    patch: &crate::view::ViewPatch,
+) -> Result<crate::view::View> {
+    let mut view = view.clone();
+    patch.apply(&mut view)?;
+    if let crate::view::ViewKind::Native(n) = &mut view.kind {
+        if patch.drop_missing {
+            n.without_missing(model);
+        }
+        n.check(model, c)?;
+    }
+    Ok(view)
+}
+
 /// Stages an operation on views, processes, chores and rules; where cubes live; and cell writes.
 fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_limit: usize, now: u64) -> Result<()> {
     match op {
         Op::CreateView { cube, view } => {
             let c = model.cube(cube)?.clone();
             validate_name("View", &view.name)?;
+            if model.view(&c, &view.name).is_ok() {
+                return Err(Error::exists("View", view.name.clone()));
+            }
             if let crate::view::ViewKind::Native(n) = &view.kind {
                 n.check(model, &c)?;
             }
@@ -981,14 +1096,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
         }
         Op::PatchView { cube, name, patch } => {
             let c = model.cube(cube)?.clone();
-            let mut view = (*model.view(&c, name)?).clone();
-            patch.apply(&mut view)?;
-            if let crate::view::ViewKind::Native(n) = &mut view.kind {
-                if patch.drop_missing {
-                    n.without_missing(model);
-                }
-                n.check(model, &c)?;
-            }
+            let view = patched_view(model, &c, &*model.view(&c, name)?, patch)?;
             model.views.entry(NameKey::new(c.name())).or_default().insert(NameKey::new(&view.name), Arc::new(view));
         }
         Op::SetProcess { process } => {

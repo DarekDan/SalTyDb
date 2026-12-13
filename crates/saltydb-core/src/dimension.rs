@@ -2319,6 +2319,23 @@ impl Dimension {
         Ok(())
     }
 
+    /// Makes a subset (static or dynamic) a list of every element of its
+    /// hierarchy as it is now, in the hierarchy's order.
+    pub fn set_subset_all(&mut self, hierarchy: &str, name: &str) -> Result<()> {
+        let h = self.hierarchy_or_err(hierarchy)?;
+        let hname = h.name().to_string();
+        if h.subset(name).is_none() {
+            return Err(Error::not_found("Subset", name));
+        }
+        let all: Vec<String> =
+            (0..h.len()).filter_map(|i| h.member_at(i)).map(|id| self.element_name(id).to_string()).collect();
+        let h = self.hierarchies.get_mut(&NameKey::new(&hname)).expect("checked");
+        let sub = h.subsets.get_mut(&NameKey::new(name)).expect("checked");
+        sub.expression = None;
+        sub.elements = all;
+        Ok(())
+    }
+
     pub fn remove_subset(&mut self, hierarchy: &str, name: &str) -> Result<()> {
         let h = self
             .hierarchies

@@ -1161,9 +1161,11 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::SubsetIsAllSet | Builtin::HierarchySubsetIsAllSet => {
                 // Set: the subset holds every element of the hierarchy, as a
-                // list (no expression: `SubsetMDXGet` reads empty there too);
-                // cleared: it keeps them (a list is left as it is, so what
-                // others put into it or took out meanwhile stays).
+                // list (no expression: `SubsetMDXGet` reads empty there too),
+                // as the hierarchy is when the run commits (elements others
+                // added meanwhile are in it); cleared: it keeps them (a list
+                // is left as it is, so what others put into it or took out
+                // meanwhile stays).
                 let by_hier = spec.op == Builtin::HierarchySubsetIsAllSet;
                 let (hier, sub, flag) = if by_hier { (s(1), s(2), n(3)) } else { (String::new(), s(1), n(2)) };
                 let model = self.model();
@@ -1173,14 +1175,12 @@ impl<'db> Run<'db, '_> {
                     return Ok(Val::Num(0.0));
                 }
                 let (dimension, hierarchy) = (d.name().to_string(), h.name().to_string());
-                let (expression, elements) = if flag != 0.0 {
-                    (
-                        None,
-                        (0..h.len()).filter_map(|i| h.member_at(i)).map(|id| d.element_name(id).to_string()).collect(),
-                    )
-                } else {
-                    (None, subset_members_in(&model, &dimension, &hierarchy, &sub).map_err(Signal::Minor)?)
-                };
+                if flag != 0.0 {
+                    drop(model);
+                    return self.direct(f, vec![Op::SetSubsetAll { dimension, hierarchy, name: existing.name }]);
+                }
+                let elements = subset_members_in(&model, &dimension, &hierarchy, &sub).map_err(Signal::Minor)?;
+                let expression = None;
                 self.direct(
                     f,
                     vec![

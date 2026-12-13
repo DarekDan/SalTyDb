@@ -545,6 +545,9 @@ pub struct NamedCells {
     pub coords: Vec<Vec<ElementId>>,
 }
 
+/// An edge of [`Op::ReplaceHierarchy`]: parent, child, weight.
+pub type HierarchyEdge = (String, String, f64);
+
 /// An element a cell address named where its operation was staged (see
 /// [`Op::Addressed`]): its id there, its name and type, and the hierarchy
 /// whose own consolidation it is (`None`: a leaf).
@@ -688,6 +691,21 @@ pub enum Op {
         name: String,
         after: String,
     },
+    /// A hierarchy replaced whole, as it is when the change lands:
+    /// `elements` given, it has exactly those (types included), in that
+    /// order, and no edges but `edges`; `edges` given, they replace its
+    /// edges (an element kept keeps its cells). Elements and edges others
+    /// added or took out meanwhile are replaced as well (the elements and
+    /// edges to add and take out worked out where the change was asked for
+    /// left what others added and failed on what they took out).
+    ReplaceHierarchy {
+        dimension: String,
+        hierarchy: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elements: Option<Vec<(String, ElementType)>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edges: Option<Vec<HierarchyEdge>>,
+    },
     /// Public subset: `expression` (dynamic) or `elements` (static).
     CreateSubset {
         dimension: String,
@@ -728,6 +746,15 @@ pub enum Op {
         elements: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<usize>,
+    },
+    /// Makes a public subset a list of every element of its hierarchy as
+    /// the hierarchy is when the change lands (a process's
+    /// `SubsetIsAllSet(.., 1)`: elements others added meanwhile are in it;
+    /// a list made where the change was asked for left them out).
+    SetSubsetAll {
+        dimension: String,
+        hierarchy: String,
+        name: String,
     },
     DeleteAttribute {
         dimension: String,
@@ -835,7 +862,8 @@ pub enum Op {
         to_owner: String,
         to_name: String,
     },
-    /// Creates (or replaces) a user's private view.
+    /// Creates a user's private view (a name the user's views have is
+    /// refused).
     CreatePrivateView {
         user: String,
         cube: String,
@@ -845,6 +873,14 @@ pub enum Op {
         user: String,
         cube: String,
         name: String,
+    },
+    /// `PatchView` for a user's private view: the given parts put into the
+    /// view as the catalog holds it when the change lands.
+    PatchPrivateView {
+        user: String,
+        cube: String,
+        name: String,
+        patch: crate::view::ViewPatch,
     },
     /// Creates a user's private subset.
     CreatePrivateSubset {
@@ -886,7 +922,8 @@ pub enum Op {
     DeleteGroup {
         name: String,
     },
-    /// Creates (or replaces) a public view.
+    /// Creates a public view (a name the cube's views have is refused: a
+    /// view is replaced by a `DeleteView` first).
     CreateView {
         cube: String,
         view: crate::view::View,

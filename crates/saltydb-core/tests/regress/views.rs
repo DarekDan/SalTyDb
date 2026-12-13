@@ -196,8 +196,9 @@ fn a_view_of_a_second_hierarchy() {
     assert_eq!(values(&db, &q), "21 10");
 }
 
-/// A view replaced under its name is the new one; names are read without
-/// case; a view of another cube of that name is another view.
+/// A view is made under a name no view of its cube has (names read
+/// without case): one replaced is deleted first. A view of another cube of
+/// that name is another view.
 #[test]
 fn a_view_is_replaced_under_its_name() {
     let db = small();
@@ -205,6 +206,8 @@ fn a_view_is_replaced_under_its_name() {
     put_view(&db, mdx_view("V", "SELECT {[M].[M].[v]} ON 0 FROM [C]")).unwrap();
     db.execute(vec![Op::CreateView { cube: "D".into(), view: mdx_view("V", "SELECT {[M].[M].[w]} ON 0 FROM [D]") }])
         .unwrap();
+    refused(put_view(&db, mdx_view("v", "SELECT {[A].[A].[b]} ON 0 FROM [C]")));
+    db.execute(vec![Op::DeleteView { cube: "C".into(), name: "v".into() }]).unwrap();
     put_view(&db, mdx_view("v", "SELECT {[A].[A].[b]} ON 0 FROM [C]")).unwrap();
     let m = db.model();
     let of = |c: &str| m.view(m.cube(c).unwrap(), "V").unwrap().mdx(c);

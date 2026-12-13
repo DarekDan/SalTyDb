@@ -518,6 +518,7 @@ fn sort_ops(model: &Model, ops: &[Op]) -> Vec<Op> {
             | Op::DeleteEdge { dimension, .. }
             | Op::UpdateEdge { dimension, .. }
             | Op::PlaceElements { dimension, .. }
+            | Op::ReplaceHierarchy { dimension, .. }
             | Op::ReorderElements { dimension, .. } => dimension.as_str(),
             Op::SortDimension { dimension, .. } | Op::SetHierarchyProperties { dimension, .. } => {
                 touched.retain(|t| NameKey::new(t) != NameKey::new(dimension));

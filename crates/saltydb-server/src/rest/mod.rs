@@ -468,7 +468,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     }
                 }
             }
-            Op::CreatePrivateView { user, cube, .. } | Op::DeletePrivateView { user, cube, .. } => {
+            Op::CreatePrivateView { user, cube, .. }
+            | Op::DeletePrivateView { user, cube, .. }
+            | Op::PatchPrivateView { user, cube, .. } => {
                 if !user.eq_ignore_ascii_case(&p.user) {
                     return Err(denied("63", "ObjectSecurityNoAdminRights"));
                 }

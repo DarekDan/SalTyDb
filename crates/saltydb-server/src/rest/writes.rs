@@ -727,7 +727,6 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
         }
     };
     let edges = match obj.get("Edges") {
-        None if elements.is_some() => Some(Vec::new()),
         None => None,
         Some(list) => {
             let list = list.as_array().ok_or_else(|| bad_request("'Edges' must be an array"))?;
@@ -748,7 +747,6 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
     let names: std::collections::HashSet<NameKey> =
         elements.as_ref().unwrap_or(&existing).iter().map(|(e, _)| NameKey::new(e)).collect();
     let known = |n: &str| names.contains(&NameKey::new(n));
-    let mut ops = Vec::new();
     if let Some(edges) = &edges {
         for (p, c, _) in edges {
             for n in [p, c] {
@@ -758,48 +756,12 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
                 }
             }
         }
-        for id in hier.members() {
-            for (child, _) in hier.children(id) {
-                ops.push(Op::DeleteEdge {
-                    dimension: dim.clone(),
-                    hierarchy: hname.clone(),
-                    parent: d.element_name(id).to_string(),
-                    child: d.element_name(*child).to_string(),
-                });
-            }
-        }
     }
-    if let Some(list) = &elements {
-        let typed = |l: &[(String, ElementType)]| -> std::collections::HashMap<NameKey, ElementType> {
-            l.iter().map(|(n, t)| (NameKey::new(n), *t)).collect()
-        };
-        let (wanted, had) = (typed(list), typed(&existing));
-        for (name, t) in &existing {
-            let keep = wanted.get(&NameKey::new(name)) == Some(t);
-            if !keep {
-                ops.push(Op::DeleteElement { dimension: dim.clone(), hierarchy: hname.clone(), name: name.clone() });
-            }
-        }
-        for (name, t) in list {
-            let kept = had.get(&NameKey::new(name)) == Some(t);
-            if !kept {
-                ops.push(Op::AddElement {
-                    dimension: dim.clone(),
-                    hierarchy: hname.clone(),
-                    name: name.clone(),
-                    element_type: *t,
-                });
-            }
-        }
-    }
-    if let Some(list) = &elements {
-        let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
-        ops.push(Op::ReorderElements { dimension: dim.clone(), hierarchy: hname.clone(), names });
-    }
-    for (parent, child, weight) in edges.into_iter().flatten() {
-        ops.push(Op::AddEdge { dimension: dim.clone(), hierarchy: hname.clone(), parent, child, weight });
-    }
-    Ok(ops)
+    // (The elements and edges to add and take out are worked out where the
+    // change lands, on the hierarchy as it is then: worked out here, from
+    // this node's copy, they left elements and edges others added
+    // meanwhile and failed on those others took out.)
+    Ok(vec![Op::ReplaceHierarchy { dimension: dim, hierarchy: hname, elements, edges }])
 }
 
 pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> {
@@ -937,11 +899,12 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
         }]),
         Node::View(c, v, private) => {
             // What is given replaces what the view had; the rest is kept
-            // (and what a native view does not have is passed over). A public
-            // view gets only what is given, put into the view as the catalog
-            // holds it when the change lands (the whole view made here, from
-            // this node's copy, put back what others changed meanwhile); it
-            // is checked here on this node's copy first, for the replies.
+            // (and what a native view does not have is passed over). A view,
+            // public or private, gets only what is given, put into the view
+            // as the catalog holds it when the change lands (the whole view
+            // made here, from this node's copy, put back what others changed
+            // meanwhile); it is checked here on this node's copy first, for
+            // the replies.
             let mut patch = saltydb_core::view::ViewPatch::default();
             let mut view = (**v).clone();
             if let saltydb_core::view::ViewKind::Native(_) = &view.kind {
@@ -982,7 +945,8 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
                 patch.apply(&mut view)?;
             }
             Ok(vec![if *private {
-                Op::CreatePrivateView { user: principal().user.clone(), cube: c.name().into(), view }
+                let user = principal().user.clone();
+                Op::PatchPrivateView { user, cube: c.name().into(), name: v.name.clone(), patch }
             } else {
                 Op::PatchView { cube: c.name().into(), name: v.name.clone(), patch }
             }])

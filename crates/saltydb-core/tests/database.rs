@@ -2350,6 +2350,76 @@ fn removals_from_subsets_and_view_changes_keep_the_rest_as_it_is_when_they_land(
     check(&db);
 }
 
+/// A user's private view changed in parts: each change puts its parts into
+/// the view as it is then (parts changed before stay), only that user's view
+/// of the name changes, and a view the user does not have is refused (as is
+/// one made again under a name the user's views have). Read
+/// back the same from the log.
+#[test]
+fn a_private_view_is_changed_in_parts() {
+    use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewKind, ViewPatch};
+    let dir = tempfile::tempdir().unwrap();
+    let check = |db: &Database| {
+        let m = db.model();
+        let c = m.cube("Sales").unwrap();
+        let ViewKind::Native(n) = &m.private_view("u1", c, "V").unwrap().kind else { panic!("a native view") };
+        assert_eq!((n.suppress_empty_rows, n.suppress_empty_columns, n.format_string.as_str()), (true, true, "0.0"));
+        let ViewKind::Native(n) = &m.private_view("u2", c, "V").unwrap().kind else { panic!("a native view") };
+        assert_eq!((n.suppress_empty_rows, n.suppress_empty_columns, n.format_string.as_str()), (false, false, ""));
+    };
+    {
+        let db = Database::open(cfg(dir.path())).unwrap();
+        build_sales(&db);
+        let axis = |d: &str| ViewAxis {
+            dimension: d.into(),
+            hierarchy: d.into(),
+            subset: SubsetRef::Expression(format!("{{[{d}].[{d}].Members}}")),
+        };
+        let view = View {
+            name: "V".into(),
+            kind: ViewKind::Native(NativeView {
+                columns: vec![axis("Month")],
+                rows: vec![axis("Region")],
+                titles: Vec::new(),
+                suppress_empty_columns: false,
+                suppress_empty_rows: false,
+                format_string: String::new(),
+                extract: Default::default(),
+            }),
+        };
+        for user in ["u1", "u2"] {
+            db.execute(vec![Op::CreatePrivateView { user: user.into(), cube: "Sales".into(), view: view.clone() }])
+                .unwrap();
+        }
+        let patch = |user: &str, name: &str, patch: ViewPatch| Op::PatchPrivateView {
+            user: user.into(),
+            cube: "Sales".into(),
+            name: name.into(),
+            patch,
+        };
+        db.execute(vec![patch("u1", "V", ViewPatch { suppress_empty_rows: Some(true), ..Default::default() })])
+            .unwrap();
+        db.execute(vec![patch("u1", "V", ViewPatch { suppress_empty_columns: Some(true), ..Default::default() })])
+            .unwrap();
+        db.execute(vec![patch("U1", "v", ViewPatch { format_string: Some("0.0".into()), ..Default::default() })])
+            .unwrap();
+        assert!(db.execute(vec![patch("u3", "V", ViewPatch::default())]).is_err(), "a view the user does not have");
+        assert!(
+            db.execute(vec![Op::CreatePrivateView { user: "u1".into(), cube: "Sales".into(), view: view.clone() }])
+                .is_err(),
+            "a name the user's views have"
+        );
+        assert!(
+            db.execute(vec![patch("u1", "V", ViewPatch { rows: Some(vec![axis("Nothing")]), ..Default::default() })])
+                .is_err(),
+            "an axis of a dimension the cube does not have"
+        );
+        check(&db);
+    }
+    let db = Database::open(cfg(dir.path())).unwrap();
+    check(&db);
+}
+
 /// Elements put into a static subset at a place (as a process's
 /// `SubsetElementInsert` does) and one listing taken out at a place (its
 /// `SubsetElementDelete`) land on the list as it is then: a place past the
