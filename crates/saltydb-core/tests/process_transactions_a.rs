@@ -1829,3 +1829,78 @@ fn subset_and_view_changes_of_a_run_keep_what_others_committed_meanwhile() {
         "the run's settings and those changed meanwhile"
     );
 }
+
+/// Runs `changes` in a process that waits in its Epilog until `meanwhile`
+/// is committed by another writer, and gives how the run ended.
+fn run_while(db: &Db, changes: &str, meanwhile: Vec<Op>) -> saltydb_core::Result<Status> {
+    let _ = std::fs::remove_file(db.dir.path().join("ready.txt"));
+    let _ = std::fs::remove_file(db.dir.path().join("go.txt"));
+    let mut p = prolog(&format!("{changes}\nASCIIOutput('ready.txt', 'x');"));
+    p.epilog = "i = 0;\nWHILE(FileExists('go.txt') = 0 & i < 2000);\n Sleep(5); i = i + 1;\nEND;".into();
+    let (inner, dir) = (db.db.clone(), db.dir.path().to_path_buf());
+    let worker = std::thread::spawn(move || ti::execute_definition(&inner, &p, &[], &env(&dir)).map(|o| o.status));
+    eventually("the run's changes", || db.dir.path().join("ready.txt").exists());
+    db.execute(meanwhile).unwrap();
+    std::fs::write(db.dir.path().join("go.txt"), "go").unwrap();
+    worker.join().unwrap()
+}
+
+/// Hazard: a run's view axis function gave the axis it put the dimension on
+/// whole, from the run's copy (a dimension another writer put on that axis
+/// meanwhile was taken off the view); `SubsetIsAllSet(.., 1)` listed the
+/// elements of the run's copy of the hierarchy (one added meanwhile was
+/// left out); `ViewCreate` replaced a view of its name made meanwhile. Now
+/// the axis function names only the dimension it moves, the subset lists
+/// the hierarchy as it is at the commit, and a view made meanwhile fails
+/// the run's commit (and is left as it was made).
+#[test]
+fn view_axes_all_subsets_and_new_views_of_a_run_keep_what_others_committed_meanwhile() {
+    use saltydb_core::view::{SubsetRef, ViewAxis, ViewKind, ViewPatch};
+    let db = open();
+    db.execute(vec![Op::CreateSubset {
+        dimension: "Depot".into(),
+        hierarchy: "Depot".into(),
+        name: "Every".into(),
+        expression: None,
+        elements: vec!["n1".into()],
+    }])
+    .unwrap();
+    let measure = ViewAxis {
+        dimension: "Measure".into(),
+        hierarchy: "Measure".into(),
+        subset: SubsetRef::Expression("{TM1SUBSETALL([Measure].[Measure])}".into()),
+    };
+    let rows = ViewPatch { rows: Some(vec![measure.clone()]), ..ViewPatch::default() };
+    let status = run_while(
+        &db,
+        "ViewRowDimensionSet('Stock', 'Board', 'Depot', 1); SubsetIsAllSet('Depot', 'Every', 1);",
+        vec![
+            Op::PatchView { cube: "Stock".into(), name: "Board".into(), patch: rows },
+            Op::AddElement {
+                dimension: "Depot".into(),
+                hierarchy: String::new(),
+                name: "w1".into(),
+                element_type: ElementType::Numeric,
+            },
+        ],
+    );
+    assert_eq!(status.unwrap(), Status::CompletedSuccessfully);
+    let m = db.model();
+    let ViewKind::Native(n) = &m.view(m.cube("Stock").unwrap(), "Board").unwrap().kind else { panic!("native") };
+    let dims = |l: &[ViewAxis]| l.iter().map(|a| a.dimension.clone()).collect::<Vec<_>>();
+    assert_eq!(dims(&n.rows), ["Depot", "Measure"], "the run's dimension and the one put on the rows meanwhile");
+    assert!(n.titles.is_empty() && n.columns.is_empty());
+    let every = m.dimension("Depot").unwrap().default_hierarchy().unwrap().subset("Every").unwrap().elements.clone();
+    assert!(every.iter().any(|e| e == "w1"), "the element added meanwhile: {every:?}");
+    assert_eq!(every.len(), m.dimension("Depot").unwrap().default_hierarchy().unwrap().len());
+
+    let theirs = saltydb_core::view::View {
+        name: "Later".into(),
+        kind: ViewKind::Mdx { mdx: "SELECT {[Measure].[Units]} ON 0 FROM [Stock]".into() },
+    };
+    let made = Op::CreateView { cube: "Stock".into(), view: theirs.clone() };
+    let ended = run_while(&db, "ViewCreate('Stock', 'Later');", vec![made]);
+    assert!(!matches!(ended, Ok(Status::CompletedSuccessfully)), "a view of the name made meanwhile: {ended:?}");
+    let m = db.model();
+    assert_eq!(*m.view(m.cube("Stock").unwrap(), "Later").unwrap(), theirs, "the view made meanwhile");
+}

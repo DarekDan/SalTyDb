@@ -147,6 +147,10 @@ pub(super) struct Shards {
     /// shard got no answer (its leader finishes it), with the log position of
     /// their prepare. A replica serves no read of the shard until it has
     /// applied the prepare and the transaction is no longer prepared there.
+    /// Kept only where a replica here serves reads (the shard is stored here
+    /// and `follower_reads` is on); let go as the replica applies their
+    /// end (or a snapshot past it), and when it is asked whether it is
+    /// current.
     pub(super) unfinished: Mutex<HashMap<u32, Vec<(String, u64)>>>,
     /// Per shard, while an entry is being applied: the log position before
     /// it. An entry is logged first and its cells written after; a reader
@@ -245,15 +249,20 @@ impl Shards {
 
     /// A two-phase transaction this node decided, prepared on `shard` at
     /// `prepared_at`, whose commit there got no answer.
+    /// (Nothing is kept where no replica here serves reads of the shard:
+    /// nothing would let it go.)
     pub(super) fn saw_unfinished(&self, shard: u32, txid: &str, prepared_at: u64) {
+        if !self.follower_reads || !self.is_local(shard) {
+            return;
+        }
         self.unfinished.lock().entry(shard).or_default().push((txid.to_string(), prepared_at));
     }
 
-    /// Whether every unfinished two-phase transaction of `shard` (see
-    /// `unfinished`) is finished on the local replica, which has applied
-    /// `applied` and has the transactions `prepared` says prepared (asked
-    /// after `applied` was read). Finished ones are let go.
-    fn unfinished_done(&self, shard: u32, applied: u64, prepared: impl Fn(&str) -> bool) -> bool {
+    /// Lets go the unfinished two-phase transactions of `shard` (see
+    /// `unfinished`) the local replica, applied to `applied` with the
+    /// transactions `prepared` says prepared, has finished. Whether none is
+    /// left.
+    pub(super) fn let_go_finished(&self, shard: u32, applied: u64, prepared: impl Fn(&str) -> bool) -> bool {
         let mut unfinished = self.unfinished.lock();
         let Some(txs) = unfinished.get_mut(&shard) else { return true };
         txs.retain(|(txid, at)| applied < *at || prepared(txid));
@@ -262,6 +271,14 @@ impl Shards {
             unfinished.remove(&shard);
         }
         done
+    }
+
+    /// Whether every unfinished two-phase transaction of `shard` (see
+    /// `unfinished`) is finished on the local replica, which has applied
+    /// `applied` and has the transactions `prepared` says prepared (asked
+    /// after `applied` was read). Finished ones are let go.
+    fn unfinished_done(&self, shard: u32, applied: u64, prepared: impl Fn(&str) -> bool) -> bool {
+        self.let_go_finished(shard, applied, prepared)
     }
 
     /// Whether the local replica of `shard` (at `applied`) has everything

@@ -320,6 +320,9 @@ impl<'db> Run<'db, '_> {
                 ops.push(Op::DeletePrivateSubset { user: user.clone(), dimension, hierarchy, name: own.name.clone() });
             }
         }
+        if let Ok(public) = model.view(&c, view) {
+            ops.push(Op::DeleteView { cube: c.name().to_string(), name: public.name.clone() });
+        }
         ops.push(Op::CreateView { cube: c.name().to_string(), view: (*v).clone() });
         ops.push(Op::DeletePrivateView { user, cube: c.name().to_string(), name: v.name.clone() });
         self.direct(f, ops)
@@ -981,7 +984,10 @@ impl<'db> Run<'db, '_> {
                 (None, false) if existing.is_some() => return minor(format!("View \"{}\" already exists", s(1))),
                 _ => {}
             }
-            let done = run.direct(f, vec![op(view)])?;
+            // (One for the run takes the place of the view it hides.)
+            let hides =
+                existing.as_deref().map(|v| Op::DeleteView { cube: cube.name().to_string(), name: v.name.clone() });
+            let done = run.direct(f, hides.into_iter().chain([op(view)]).collect())?;
             if temporary {
                 let object = TemporaryObject::View { cube: cube.name().to_string(), name: s(1) };
                 let hidden = existing.as_deref().map(|v| op(v.clone()));
@@ -1123,7 +1129,8 @@ impl<'db> Run<'db, '_> {
                 save(self, f, patch)
             }
             _ => {
-                let Some(mut nv) = native(&existing) else {
+                use saltydb_core::view::{AxisMove, AxisPlace, TitleElement};
+                let Some(nv) = native(&existing) else {
                     return Err(missing());
                 };
                 let dim = s(2);
@@ -1134,56 +1141,35 @@ impl<'db> Run<'db, '_> {
                         return Err(missing());
                     }
                 }
-                // Every entry for the dimension, wherever it is.
-                let mut entry: Option<ViewAxis> = None;
-                for list in [&mut nv.columns, &mut nv.rows] {
-                    if let Some(i) = list.iter().position(|x| x.dimension.eq_ignore_ascii_case(&dim)) {
-                        entry = Some(list.remove(i));
-                    }
-                }
-                let mut selected = None;
-                if let Some(i) = nv.titles.iter().position(|t| t.axis.dimension.eq_ignore_ascii_case(&dim)) {
-                    let t = nv.titles.remove(i);
-                    selected = t.selected;
-                    entry = Some(t.axis);
-                }
-                let Some(mut entry) = entry else {
+                // The entry for the dimension, wherever it is.
+                let same = |x: &&ViewAxis| x.dimension.eq_ignore_ascii_case(&dim);
+                let entry = (nv.titles.iter().map(|t| &t.axis).find(same))
+                    .or_else(|| nv.rows.iter().find(same))
+                    .or_else(|| nv.columns.iter().find(same));
+                let Some(entry) = entry else {
                     // (One that is not in the cube is passed over.)
                     return Ok(Val::Num(0.0));
                 };
-                // (The axis the entry goes to is given whole; the entry is
-                // taken off the others as the view is then.)
-                let mut patch = ViewPatch::default();
-                match op {
-                    Builtin::ViewSubsetAssign => {
-                        entry.subset = SubsetRef::Named(s(3));
-                        nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected });
-                        patch.titles = Some(nv.titles);
-                    }
-                    Builtin::ViewColumnDimensionSet => {
-                        let i = ((n(3) as usize).max(1) - 1).min(nv.columns.len());
-                        nv.columns.insert(i, entry);
-                        patch.columns = Some(nv.columns);
-                    }
-                    Builtin::ViewRowDimensionSet => {
-                        let i = ((n(3) as usize).max(1) - 1).min(nv.rows.len());
-                        nv.rows.insert(i, entry);
-                        patch.rows = Some(nv.rows);
-                    }
-                    Builtin::ViewTitleDimensionSet => {
-                        nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected });
-                        patch.titles = Some(nv.titles);
-                    }
+                // (Only the dimension moved is named: it is taken off its
+                // axis and put on the other as the view is when the run
+                // commits. The axis it went to, given whole from the run's
+                // copy, undid what other runs changed on it meanwhile.)
+                let place = |i: f64| (i as usize).max(1) - 1;
+                let (to, subset) = match op {
+                    Builtin::ViewSubsetAssign => (AxisPlace::Titles(TitleElement::Kept), Some(SubsetRef::Named(s(3)))),
+                    Builtin::ViewColumnDimensionSet => (AxisPlace::Columns(place(n(3))), None),
+                    Builtin::ViewRowDimensionSet => (AxisPlace::Rows(place(n(3))), None),
+                    Builtin::ViewTitleDimensionSet => (AxisPlace::Titles(TitleElement::Kept), None),
                     Builtin::ViewTitleElementSet => {
-                        let members = axis_members(&model, &entry);
-                        let i = (n(3) as usize).max(1) - 1;
-                        let sel = members.get(i).cloned();
-                        nv.titles.push(saltydb_core::view::ViewTitle { axis: entry, selected: sel });
-                        patch.titles = Some(nv.titles);
+                        let members = axis_members(&model, entry);
+                        let selected = members.get(place(n(3))).cloned();
+                        (AxisPlace::Titles(TitleElement::Set(selected)), None)
                     }
                     _ => return Ok(Val::Num(0.0)),
-                }
-                save(self, f, patch)
+                };
+                let dimension = entry.dimension.clone();
+                let axis_move = Some(AxisMove { dimension, to, subset });
+                save(self, f, ViewPatch { axis_move, ..ViewPatch::default() })
             }
         }
     }

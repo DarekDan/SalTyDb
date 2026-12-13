@@ -291,10 +291,14 @@ The subset and view functions change only what they set, as the object is at the
 other writers changed meanwhile stays: `SubsetElementInsert` puts its element in at its place in
 the list as it is then (a place past the end: the end), `SubsetElementDelete` takes out the
 listing at its place (where the list has changed, the listing of that element nearest it; none
-left: nothing), `SubsetDeleteAllElements` empties the list, `SubsetIsAllSet` cleared and an empty
-`SubsetMDXSet` leave a list as it is, and the view functions set only the part they name (an axis
-function gives the axis the dimension goes to, whole; the dimension is taken off the others). A
-subset made dynamic, or a dynamic one made a list, is made again whole.
+left: nothing), `SubsetDeleteAllElements` empties the list, `SubsetIsAllSet` set lists every
+element the hierarchy has then, `SubsetIsAllSet` cleared and an empty `SubsetMDXSet` leave a list
+as it is, and the view functions set only the part they name (an axis function names only the
+dimension it moves: it is taken off its axis and put at its place on the other, whose other
+entries stay as they are then). A subset made dynamic, or a dynamic one made a list, is made again
+whole. `ViewCreate` and `ViewCreateByMDX` create: a view of the name made meanwhile by another
+writer fails the commit, as one there when the function runs is refused (a temporary view takes
+the place of the one it hides).
 
 On a cluster the run ends as on one node. Its model changes, writes of attribute and control
 cubes, writes into sandboxes, annotations and holds go to the catalog as one entry, in the order

@@ -86,6 +86,41 @@ pub struct ViewTitle {
     pub selected: Option<String>,
 }
 
+/// A dimension of a native view taken off the axis it is on and put on
+/// another (the process functions `View...DimensionSet`, `ViewSubsetAssign`,
+/// `ViewTitleElementSet`), as the view is when the change lands: the other
+/// entries of both axes stay as they are then. A dimension the view no
+/// longer has is passed over.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AxisMove {
+    pub dimension: String,
+    pub to: AxisPlace,
+    /// The subset the entry takes (`None`: the one it has).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subset: Option<SubsetRef>,
+}
+
+/// Where an [`AxisMove`] puts its dimension.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AxisPlace {
+    /// On the columns, before the entry at this index (0-based; at the end
+    /// where there are fewer).
+    Columns(usize),
+    /// On the rows, likewise.
+    Rows(usize),
+    /// At the end of the titles.
+    Titles(TitleElement),
+}
+
+/// The element a dimension put on the titles shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TitleElement {
+    /// The one it had there (none where it was on another axis).
+    Kept,
+    /// This one (`None`: the subset's first member).
+    Set(Option<String>),
+}
+
 /// The parts of a view a change gives (`None`: kept as they are when the
 /// change lands, so parts changed meanwhile by others stay).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -113,6 +148,9 @@ pub struct ViewPatch {
     pub skip_rule_values: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_consolidated_strings: Option<bool>,
+    /// A native view's dimension taken off its axis and put on another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_move: Option<AxisMove>,
     /// The view made an MDX view of this query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mdx: Option<String>,
@@ -136,6 +174,7 @@ impl ViewPatch {
             || self.skip_calcs.is_some()
             || self.skip_rule_values.is_some()
             || self.skip_consolidated_strings.is_some()
+            || self.axis_move.is_some()
     }
 
     /// The given parts put into `v` (parts of a native view into an MDX view,
@@ -170,6 +209,9 @@ impl ViewPatch {
         if let Some(titles) = &self.titles {
             n.titles = titles.clone();
         }
+        if let Some(m) = &self.axis_move {
+            m.apply(n);
+        }
         if let Some(b) = self.suppress_empty_columns {
             n.suppress_empty_columns = b;
         }
@@ -194,6 +236,39 @@ impl ViewPatch {
             return Err(Error::invalid(format!("View '{}' would have no axis", v.name)));
         }
         Ok(())
+    }
+}
+
+impl AxisMove {
+    fn apply(&self, n: &mut NativeView) {
+        let key = NameKey::new(&self.dimension);
+        let same = |a: &ViewAxis| NameKey::new(&a.dimension) == key;
+        let (mut entry, mut had) = (None, None);
+        for list in [&mut n.columns, &mut n.rows] {
+            if let Some(i) = list.iter().position(same) {
+                entry = Some(list.remove(i));
+            }
+        }
+        if let Some(i) = n.titles.iter().position(|t| same(&t.axis)) {
+            let t = n.titles.remove(i);
+            had = t.selected;
+            entry = Some(t.axis);
+        }
+        let Some(mut entry) = entry else { return };
+        if let Some(subset) = &self.subset {
+            entry.subset = subset.clone();
+        }
+        match &self.to {
+            AxisPlace::Columns(i) => n.columns.insert((*i).min(n.columns.len()), entry),
+            AxisPlace::Rows(i) => n.rows.insert((*i).min(n.rows.len()), entry),
+            AxisPlace::Titles(element) => {
+                let selected = match element {
+                    TitleElement::Kept => had,
+                    TitleElement::Set(e) => e.clone(),
+                };
+                n.titles.push(ViewTitle { axis: entry, selected });
+            }
+        }
     }
 }
 

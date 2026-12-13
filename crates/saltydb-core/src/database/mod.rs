@@ -518,6 +518,7 @@ fn sort_ops(model: &Model, ops: &[Op]) -> Vec<Op> {
             | Op::DeleteEdge { dimension, .. }
             | Op::UpdateEdge { dimension, .. }
             | Op::PlaceElements { dimension, .. }
+            | Op::ReplaceHierarchy { dimension, .. }
             | Op::ReorderElements { dimension, .. } => dimension.as_str(),
             Op::SortDimension { dimension, .. } | Op::SetHierarchyProperties { dimension, .. } => {
                 touched.retain(|t| NameKey::new(t) != NameKey::new(dimension));
@@ -1422,6 +1423,8 @@ impl Database {
             prepared.retain(|_, p| p.shard != shard);
             prepared.extend(image_prepared.into_inner().into_iter().map(|(t, p)| ((t, p.shard), p)));
             m.generation += 1;
+            let prepared = |txid: &str| m.prepared.contains_key(&(txid.to_string(), shard));
+            self.shards.let_go_finished(shard, lsn, prepared);
             self.publish(m);
             self.shards.log(shard)?.restart_at(lsn + 1)?;
         }

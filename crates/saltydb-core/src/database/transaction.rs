@@ -1622,6 +1622,9 @@ pub(super) fn audit_of(op: &Op) -> Option<(&'static str, String, String)> {
         Op::DeleteHierarchy { dimension, name } => {
             ("Hierarchy", format!("{dimension}:{name}"), "Hierarchy deleted".into())
         }
+        Op::ReplaceHierarchy { dimension, hierarchy, .. } => {
+            ("Hierarchy", format!("{dimension}:{hierarchy}"), "Hierarchy replaced".into())
+        }
         Op::AddElement { dimension, name, .. } => ("Dimension", dimension.clone(), format!("Element '{name}' added")),
         Op::DeleteElement { dimension, name, .. } | Op::DetachElement { dimension, name, .. } => {
             ("Dimension", dimension.clone(), format!("Element '{name}' deleted"))
@@ -1645,7 +1648,8 @@ pub(super) fn audit_of(op: &Op) -> Option<(&'static str, String, String)> {
             ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset deleted".into())
         }
         Op::AddSubsetElements { dimension, hierarchy, name, .. }
-        | Op::RemoveSubsetElements { dimension, hierarchy, name, .. } => {
+        | Op::RemoveSubsetElements { dimension, hierarchy, name, .. }
+        | Op::SetSubsetAll { dimension, hierarchy, name } => {
             ("Subset", format!("{dimension}:{hierarchy}:{name}"), "Subset saved".into())
         }
         Op::CreateCube { name, .. } => ("Cube", name.clone(), "Cube created".into()),

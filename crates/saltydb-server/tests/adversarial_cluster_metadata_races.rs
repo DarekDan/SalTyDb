@@ -1620,6 +1620,55 @@ fn a_hierarchy_replaced_whole_while_another_node_adds_an_element() {
     t.end();
 }
 
+/// Hazard: a hierarchy's edges replaced (`PATCH` with `Edges`) through two
+/// nodes at once, each with other edges: one replacement comes after the
+/// other, so the hierarchy ends with exactly the edges one of them gave,
+/// alike on every node. (The edges to take out were worked out from the
+/// asked node's copy: one that did not have the other replacement's edges
+/// yet left them, and the hierarchy ended with both sets.)
+#[test]
+fn a_hierarchys_edges_replaced_through_two_nodes_at_once_end_as_one_of_them() {
+    let t = three(1);
+    let n = t.refs();
+    const HIERARCHY: &str = "/Dimensions('Region')/Hierarchies('Region')";
+    n[0].ok("POST", ELEMENTS, json!({ "Name": "Top", "Type": "Consolidated" }));
+    let set = |rs: std::ops::Range<usize>| -> Vec<Value> {
+        rs.map(|r| json!({ "ParentName": "Top", "ComponentName": format!("R{r}") })).collect()
+    };
+    let names = |rs: std::ops::Range<usize>| -> Vec<String> { rs.map(|r| format!("Top/R{r}")).collect() };
+    let edges = |x: &Node| {
+        let (s, v) = x.call("GET", EDGES, None);
+        assert_eq!(s, 200, "{v}");
+        let mut got: Vec<String> = v["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| format!("{}/{}", e["ParentName"].as_str().unwrap(), e["ComponentName"].as_str().unwrap()))
+            .collect();
+        got.sort();
+        got
+    };
+    for round in 0..12 {
+        n[0].ok_soon("PATCH", HIERARCHY, json!({ "Edges": [] }));
+        caught_up(&n);
+        std::thread::scope(|sc| {
+            let (one, two) = (n[1], n[2]);
+            let first = json!({ "Edges": set(0..3) });
+            let second = json!({ "Edges": set(3..6) });
+            sc.spawn(move || one.ok_soon("PATCH", HIERARCHY, first));
+            sc.spawn(move || two.ok_soon("PATCH", HIERARCHY, second));
+        });
+        caught_up(&n);
+        let got = edges(n[0]);
+        assert!(got == names(0..3) || got == names(3..6), "round {round}: the edges: {got:?}");
+        for x in &n[1..] {
+            assert_eq!(edges(x), got, "round {round}: the edges on {}", x.http);
+        }
+    }
+    drop(n);
+    t.end();
+}
+
 // ===========================================================================
 // Attributes
 // ===========================================================================
@@ -3012,6 +3061,45 @@ fn parts_of_a_view_changed_through_every_node_at_once_are_all_kept() {
             (&v["SuppressEmptyRows"], &v["SuppressEmptyColumns"], &v["FormatString"]),
             (&json!(true), &json!(true), &json!("0.00000")),
             "the view on {}: {v}",
+            x.http
+        );
+    }
+    drop(n);
+    t.end();
+}
+
+/// Hazard: as above, for a private view (one user, through every node: the
+/// private view was made again whole from the node's own copy).
+#[test]
+fn parts_of_a_private_view_changed_through_every_node_at_once_are_all_kept() {
+    const PRIVATE: &str = "/Cubes('K0')/PrivateViews";
+    let t = three(1);
+    let n = t.refs();
+    let axis = |d: &str| json!({ "Subset": { "Hierarchy@odata.bind": format!("Dimensions('{d}')/Hierarchies('{d}')"), "Expression": format!("{{[{d}].[{d}].Members}}") } });
+    n[0].ok("POST", PRIVATE, json!({ "Name": "Mine", "Columns": [axis("Measure")], "Rows": [axis("Region")] }));
+    caught_up(&n);
+    std::thread::scope(|sc| {
+        for (i, node) in n.iter().enumerate() {
+            sc.spawn(move || {
+                for j in 0..6 {
+                    let body = match i {
+                        0 => json!({ "SuppressEmptyRows": j % 2 == 1 }),
+                        1 => json!({ "SuppressEmptyColumns": j % 2 == 1 }),
+                        _ => json!({ "FormatString": format!("0.{}", "0".repeat(j)) }),
+                    };
+                    node.ok_soon("PATCH", &format!("{PRIVATE}('Mine')"), body);
+                }
+            });
+        }
+    });
+    caught_up(&n);
+    for x in &n {
+        let (s, v) = x.call("GET", &format!("{PRIVATE}('Mine')"), None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(
+            (&v["SuppressEmptyRows"], &v["SuppressEmptyColumns"], &v["FormatString"]),
+            (&json!(true), &json!(true), &json!("0.00000")),
+            "the private view on {}: {v}",
             x.http
         );
     }
