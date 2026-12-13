@@ -19,11 +19,10 @@ Service root: `/api/v1/` (default database) or `/{Database}/api/v1/`.
 * Errors use TM1 status codes and error codes: `{"error":{"code":"278","message":"..."}}`.
   See [tm1-compatibility.md](tm1-compatibility.md) for the full table.
 * Every write is one atomic, durable transaction: if any part fails, nothing is applied.
-* Collections are streamed (chunked transfer encoding; the whole JSON body is never held in
-  memory) whatever their length, except views, the compact format, and expansions with options
-  of their own that could fail half way (a `$filter` inside an `$expand`), which are streamed
-  from 50,000 entities on (after `$filter`, `$skip` and `$top`). So are a single entity
-  whose expansions, at any depth, return that many (e.g.
+* Collections without expansions are streamed (chunked transfer encoding; the whole JSON body
+  is never held in memory) whatever their length, views and the compact format excepted; other
+  collections from 50,000 entities on (after `$filter`, `$skip` and `$top`). So are a single entity
+  or collection whose expansions, at any depth, return that many (e.g.
   `Dimensions('d')?$expand=Hierarchies($expand=Elements)`), and cellsets with more than 100,000 cells (see [mdx.md](mdx.md)); a cellset's long axes are written as it is sent too.
 
 ## Query options
