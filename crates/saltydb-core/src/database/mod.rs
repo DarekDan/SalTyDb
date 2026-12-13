@@ -2426,6 +2426,7 @@ impl Database {
         let Some(remote) = self.remote.read().clone() else {
             return Err(Error::invalid("no other node to read from"));
         };
+        self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         remote.read_cells_in_sandbox(
             self.name(),

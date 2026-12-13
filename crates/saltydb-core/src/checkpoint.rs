@@ -1467,7 +1467,9 @@ struct Head {
     shard_lsns: Vec<(u32, u64)>,
     cluster: Option<crate::config::ClusterMembership>,
     decisions: Vec<(String, bool)>,
+    #[serde(default)]
     awaiting: Vec<(String, Vec<u32>)>,
+    #[serde(default)]
     decisions_dropped: u64,
     locks: Vec<(crate::ops::LockTarget, String)>,
     reservations: Vec<crate::reservation::Reservation>,
@@ -1819,5 +1821,39 @@ mod numbers_tests {
         let wide: Vec<ElementId> = (0..500).flat_map(|i| [i, 1 << 29, i * 3, 7, 1_000_000_000]).collect();
         round_trip(5, wide, (0..500).map(|i| i as f64 * 0.001).collect());
         round_trip(2, Vec::new(), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    /// A header written before decisions awaited by shards were kept (no
+    /// `awaiting`, no `decisions_dropped`) is read, with neither: an
+    /// existing data folder opens.
+    #[test]
+    fn a_header_without_the_decisions_awaited_is_read() {
+        let empty = || ciborium::Value::Array(Vec::new());
+        let field = |k: &str, v: ciborium::Value| (ciborium::Value::Text(k.into()), v);
+        let head = ciborium::Value::Map(vec![
+            field("lsn", ciborium::Value::Integer(7.into())),
+            field("shard_lsns", empty()),
+            field("cluster", ciborium::Value::Null),
+            field(
+                "decisions",
+                ciborium::Value::Array(vec![ciborium::Value::Array(vec![
+                    ciborium::Value::Text("T-1-0".into()),
+                    ciborium::Value::Bool(true),
+                ])]),
+            ),
+            field("locks", empty()),
+            field("reservations", empty()),
+            field("cubes", empty()),
+            field("attribute_cubes", empty()),
+        ]);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&head, &mut bytes).unwrap();
+        let head: Head = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!((head.lsn, head.decisions.len(), head.awaiting.len(), head.decisions_dropped), (7, 1, 0, 0));
     }
 }

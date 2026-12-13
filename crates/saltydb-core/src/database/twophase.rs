@@ -710,6 +710,16 @@ mod tests {
         fn read_cells(&self, _: &str, _: u32, _: &str, _: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
             Ok(Vec::new())
         }
+        fn read_cells_in_sandbox(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: Vec<Vec<ElementId>>,
+            _: (String, String, u64),
+        ) -> Result<Vec<CellValue>> {
+            Ok(Vec::new())
+        }
         fn serves_reads(&self, _: &str, _: u32) -> bool {
             !self.replica
         }
@@ -809,6 +819,27 @@ mod tests {
             }
         }
     }
+    /// A decision logged before decisions named the shards awaited (no
+    /// `shards`) is read, awaited by none; one awaited by none is logged
+    /// as before.
+    #[test]
+    fn a_decision_logged_without_its_shards_is_read() {
+        let old = ciborium::Value::Map(vec![(
+            ciborium::Value::Text("DecideTx".into()),
+            ciborium::Value::Map(vec![
+                (ciborium::Value::Text("txid".into()), ciborium::Value::Text("T-1-0".into())),
+                (ciborium::Value::Text("commit".into()), ciborium::Value::Bool(true)),
+            ]),
+        )]);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&old, &mut bytes).unwrap();
+        let op: Op = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(op, Op::DecideTx { txid: "T-1-0".into(), commit: true, shards: Vec::new() });
+        let mut again = Vec::new();
+        ciborium::into_writer(&op, &mut again).unwrap();
+        assert_eq!(again, bytes);
+    }
+
     /// The leader's reads of a shard whose commit of this node's two-phase
     /// transaction got no answer: the commit is sent again first, and the
     /// read answered once it is made; while it cannot be, no read of the
@@ -849,6 +880,9 @@ mod tests {
         // Still not answered: no read of the shard here, nor from another node.
         assert!(!db.serves_reads(cube), "the leader read before the commit was made");
         assert!(db.read_cells(&model, cube, vec![vec![0, 0]]).is_err());
+        let sandbox = crate::sandbox::Sandbox::new("u", "s");
+        let e = db.read_remote_in_sandbox(cube, vec![vec![0, 0]], &sandbox).unwrap_err().to_string();
+        assert!(e.contains("not yet finished"), "{e}");
         assert_eq!(commits(), 3, "the commit was not sent again");
         // Answered: made, then read.
         *remote.shard_lsns.1.lock() = Some(1000);
