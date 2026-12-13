@@ -10,6 +10,11 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 - Storage: log format 3 and checkpoint format 11 (two-phase decisions name the shards that await them, new operations): a data folder of 0.9.0-beta.23 or earlier does not open; make it again with this version. A log or checkpoint of another version is refused with an error that says so (a checkpoint's said the file could not be read and to restore a backup).
 - Views: `Op::CreateView` and `Op::CreatePrivateView` create only: a name the views have is refused when the change lands (`ViewCreate`, `ViewCreateByMDX` and `POST .../Views` refused it only on the copy where they were asked, and the change replaced a view of the name made meanwhile, through another node or by another run). A temporary `ViewCreate` and `PublishView` with overwrite delete the view they take the place of first.
+- Libraries: rustls 0.23.49 (still with the ring provider), ureq 3.6.0, openraft 0.9.26 at the least.
+- Authentication: jsonwebtoken 12, which leaves its cryptography to a provider of the program's choosing: the server's own (`jwt::PROVIDER`), over ring as for TLS, signs the session tokens and checks an identity provider's bearer tokens (every algorithm as before). The crate's own providers (aws-lc-rs, or the RustCrypto crates) are not built, and its PEM reading is left out.
+- Security: a clear `AdminPassword` in the configuration file is refused at start, with the fix named: give `AdminPasswordHash` (made with `saltydb --hash-password`), seal the password (`saltydb --seal`), or set `SALTYDB_ADMIN_PASSWORD` in the environment. (It was taken and warned about once the administrator existed; anyone who read the file learned the first password.)
+- Security: `OAuth.UsernameClaim` is `sub` by default (it was `preferred_username`): the subject is the one claim a provider never lets change, where a readable name some providers let their users change would sign one user in as another. Name `preferred_username` or `email` only where the provider does not let it change.
+- Security: `PasswordMinimumLength` is 12 by default (it was 0, any length): passwords set over REST and by processes shorter than that are refused.
 
 ### Fixed
 
@@ -47,14 +52,6 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - REST: a cellset's long axes (2,000 tuples or more) are written as the response is sent, the first 64 KiB of them written first to nowhere to know they can be: they were written before the response started and held until its last cell was sent. A cellset of 10,000 rows with its tuples' members held 12.2 MB at most, now 1.0 MB.
 - Logs: `AuditLogEntries` and `MessageLogEntries` apply `$filter`, `$skip` and `$top` as the logs are read, as `TransactionLogEntries` does (with `$orderby` and `$top`, only what can be on the page is kept): every audit entry, and the latest 100,000 lines of the event log, were made into maps and held before any was filtered. A page of an audit log of 30,000 entries holds 0.02 MB at most.
 - Checkpoints: a sandbox cube's cells are written from the batches they were written in where no cell is in two of them (written once, or opened from an image): a list of every cell's latest value was made for each cube first. A sandbox of 300,000 cells took 54 MB at most to write, now 2.6 MB.
-
-### Changed
-
-- Libraries: rustls 0.23.49 (still with the ring provider), ureq 3.6.0, openraft 0.9.26 at the least.
-- Authentication: jsonwebtoken 12, which leaves its cryptography to a provider of the program's choosing: the server's own (`jwt::PROVIDER`), over ring as for TLS, signs the session tokens and checks an identity provider's bearer tokens (every algorithm as before). The crate's own providers (aws-lc-rs, or the RustCrypto crates) are not built, and its PEM reading is left out.
-- Security: a clear `AdminPassword` in the configuration file is refused at start, with the fix named: give `AdminPasswordHash` (made with `saltydb --hash-password`), seal the password (`saltydb --seal`), or set `SALTYDB_ADMIN_PASSWORD` in the environment. (It was taken and warned about once the administrator existed; anyone who read the file learned the first password.)
-- Security: `OAuth.UsernameClaim` is `sub` by default (it was `preferred_username`): the subject is the one claim a provider never lets change, where a readable name some providers let their users change would sign one user in as another. Name `preferred_username` or `email` only where the provider does not let it change.
-- Security: `PasswordMinimumLength` is 12 by default (it was 0, any length): passwords set over REST and by processes shorter than that are refused.
 
 ### Added
 
