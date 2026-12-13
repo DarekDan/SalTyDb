@@ -597,6 +597,32 @@ fn subset_view_attribute_and_process_helpers() {
         IF(ABS(PAYMT(1000, 0.05, 10) - 129.5045749654566) > 1E-9 % TIMVL(21550.75, 'H') <> 18 % CODEW('Abc', 2) <> 98); ProcessError; ENDIF;");
 }
 
+/// `SubsetElementDelete` of an element a list names more than once takes
+/// out only the listing at its place, in the run and once it commits (a
+/// change that took the element out wherever it is listed left fewer).
+#[test]
+fn subset_element_delete_takes_out_one_listing_of_an_element_listed_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db(dir.path());
+    let out = run(
+        &db,
+        dir.path(),
+        &prolog(
+            "p",
+            "SubsetCreate('A', 'D'); SubsetElementInsert('A', 'D', 'a1', 0); SubsetElementInsert('A', 'D', 'a2', 0);
+             SubsetElementInsert('A', 'D', 'a1', 0); SubsetElementInsert('A', 'D', 'a1', 2);
+             SubsetElementDelete('A', 'D', 4);
+             IF(SubsetGetSize('A', 'D') <> 3); ProcessError; ENDIF;
+             SubsetElementDelete('A', 'D', 1);
+             IF(SubsetGetSize('A', 'D') <> 2); ProcessError; ENDIF;
+             IF(SubsetGetElementName('A', 'D', 1) @<> 'a1' % SubsetGetElementName('A', 'D', 2) @<> 'a2'); ProcessError; ENDIF;",
+        ),
+    );
+    assert_eq!(out.status, Status::CompletedSuccessfully, "{:?}", out.log.map(|l| l.lines));
+    let m = db.model();
+    assert_eq!(m.dimension("A").unwrap().default_hierarchy().unwrap().subset("D").unwrap().elements, ["a1", "a2"]);
+}
+
 /// `DisableBulkLoadMode` belongs in the Epilog: elsewhere it aborts the
 /// process, as on the reference server.
 #[test]
