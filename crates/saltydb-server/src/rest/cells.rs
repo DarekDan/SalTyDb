@@ -33,8 +33,8 @@ pub(crate) fn stream_cellset(
     if compact_asked && wants_count(&cell_opts) {
         return Ok(None);
     }
-    let pick = picked_cells(model, cs, &cell_opts)?;
-    let total = pick.as_ref().map_or(n, Vec::len);
+    let (pick, total) = picked_cells(model, cs, &cell_opts)?;
+    let total = total.unwrap_or(n);
     let rest = QueryOptions {
         expand: opts.expand.iter().filter(|e| !e.property.eq_ignore_ascii_case("Cells")).cloned().collect(),
         ..opts.clone()
@@ -199,8 +199,8 @@ pub(super) fn stream_cell_collection(
         return None;
     }
     // (A filter that cannot be worked out: the general form says why.)
-    let pick = picked_cells(model, cs, opts).ok()?;
-    let total = pick.as_ref().map_or(n, Vec::len);
+    let (pick, total) = picked_cells(model, cs, opts).ok()?;
+    let total = total.unwrap_or(n);
     let head = match wants_root_count(opts) {
         true => serde_json::to_vec(&json!({ "@odata.context": context, "@odata.count": total })).ok()?,
         false => serde_json::to_vec(&json!({ "@odata.context": context })).ok()?,
@@ -225,23 +225,26 @@ fn streamable(_: &QueryOptions) -> bool {
 }
 
 /// The cells a cell `$filter` and `$orderby` leave, in their order (by
-/// their numbers in the cellset); `None` for every cell in its own order.
-/// A cell is a node here (an `Arc` and a number), never a JSON tree.
-fn picked_cells(model: &Model, cs: &Arc<Cellset>, opts: &QueryOptions) -> R<Option<Vec<usize>>> {
+/// their numbers in the cellset), as far as the page asked for ends, and
+/// how many they are; `None` for every cell in its own order. A cell is
+/// a node here (an `Arc` and a number) while it is looked at, never a
+/// JSON tree, and only its number is kept (a node was made for every cell
+/// first, and every match kept as one: peak memory audit 20).
+fn picked_cells(model: &Model, cs: &Arc<Cellset>, opts: &QueryOptions) -> R<(Option<Vec<usize>>, Option<usize>)> {
     if opts.filter.is_none() && opts.orderby.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let n = cs.cells.read().len();
-    let nodes: Vec<Node> = (0..n).map(|i| Node::Cell(cs.clone(), i)).collect();
-    let kept = filter_items(model, nodes, opts, None)?;
-    Ok(Some(
-        kept.into_iter()
-            .filter_map(|node| match node {
-                Node::Cell(_, i) => Some(i),
-                _ => None,
-            })
-            .collect(),
-    ))
+    let nodes = (0..n).map(|i| Node::Cell(cs.clone(), i));
+    let (kept, total) = pick_items(model, nodes, opts, page_end(opts), true)?;
+    let kept = kept
+        .into_iter()
+        .filter_map(|node| match node {
+            Node::Cell(_, i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    Ok((Some(kept), Some(total)))
 }
 
 /// The properties of a cell, in the order they are rendered.

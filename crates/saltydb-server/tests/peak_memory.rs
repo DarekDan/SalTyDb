@@ -468,3 +468,63 @@ fn a_long_compact_collection_is_written_as_it_is_sent() {
         assert!(peak < bytes + ELEMENTS * 200, "{query:?}: {peak} bytes held to send {bytes}");
     }
 }
+
+/// A page of a filtered or ordered collection keeps no more than the page
+/// (and, ordered, a bounded set of candidates): every entity of the
+/// collection was listed first, and with an order every match was held
+/// with its keys. The page is what a sort of them all gives, ties in the
+/// collection's order.
+#[test]
+fn a_page_of_a_filtered_or_ordered_collection_holds_the_page() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let elements = "Dimensions('D')/Hierarchies('D')/Elements";
+    let names = |v: &Value| -> Vec<String> {
+        v["value"].as_array().unwrap().iter().map(|e| e["Name"].as_str().unwrap().to_string()).collect()
+    };
+    let (_, all) = json_of("GET", api, &format!("{elements}?$select=Name,Level"), None);
+    let all = names(&all);
+    assert_eq!(all.len(), ELEMENTS);
+    let mut sorted = all.clone();
+    sorted.sort_by(|a, b| b.to_lowercase().cmp(&a.to_lowercase()));
+    // Ordered by name, a page from the middle; by level (all alike), the
+    // collection's order.
+    let ordered = format!("{elements}?$select=Name&$orderby=Name desc&$skip=100&$top=10");
+    let (_, v) = json_of("GET", api, &ordered, None);
+    assert_eq!((names(&v), &v["@odata.count"]), (sorted[100..110].to_vec(), &json!(ELEMENTS)), "{v}");
+    let ties = format!("{elements}?$select=Name&$orderby=Level&$skip=30&$top=5");
+    let (_, v) = json_of("GET", api, &ties, None);
+    assert_eq!(names(&v), all[30..35].to_vec(), "{v}");
+    let filtered = format!("{elements}?$select=Name&$filter=Level eq 0&$skip=2&$top=5");
+    let (_, v) = json_of("GET", api, &filtered, None);
+    assert_eq!(names(&v), all[2..7].to_vec(), "{v}");
+    let counted = format!("{elements}?$select=Name&$filter=startswith(Name,'Element number 4')&$count=true&$top=3");
+    let (_, v) = json_of("GET", api, &counted, None);
+    assert_eq!((names(&v).len(), &v["@odata.count"]), (3, &json!(1111)), "{v}");
+    let (status, n) =
+        json_of("GET", api, &format!("{elements}/$count?$filter=startswith(Name,'Element number 4')"), None);
+    assert_eq!((status, n), (200, json!(1111)));
+    // A cell filter keeps the numbers of the cells on the page.
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0 FROM [C]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let cells =
+        format!("Cellsets('{}')/Cells?$select=Ordinal&$filter=Ordinal ge 7000&$top=3", v["ID"].as_str().unwrap());
+    let (_, v) = json_of("GET", api, &cells, None);
+    assert_eq!(v["value"], json!([{ "Ordinal": 7000 }, { "Ordinal": 7001 }, { "Ordinal": 7002 }]), "{v}");
+    // (The cells unfiltered, for what the response itself holds.)
+    let unfiltered = cells.replace("&$filter=Ordinal ge 7000", "");
+    let mut peaks = Vec::new();
+    for path in [&ordered, &ties, &filtered, &counted, &cells, &unfiltered] {
+        let ((status, _), peak) = least_peak(|| send("GET", api, path, None));
+        assert_eq!(status, 200, "{path}");
+        println!("{path}: peak {:.2} MB", peak as f64 / MB);
+        peaks.push(peak);
+    }
+    // (An ordered page holds its candidates, at most twice the page and
+    // 1,024 more: a node and the keys of every element held 1.7 MB.
+    // Filtered, 0.7 MB; the cells' filter, a node of every cell, 0.3 MB.)
+    assert!(peaks[0] < 600_000 && peaks[1] < 600_000, "{peaks:?}");
+    assert!(peaks[2] < 300_000 && peaks[3] < 300_000, "{peaks:?}");
+    assert!(peaks[4] < peaks[5] + 100_000, "{peaks:?}");
+}

@@ -1244,6 +1244,47 @@ fn collection_items(model: &Model, parent: &Option<Node>, name: &str) -> Vec<Nod
     }
 }
 
+/// A collection's entities: a hierarchy's elements made as they are taken
+/// (all of them were listed for a page of a few, about 100 bytes an
+/// element: peak memory audit 20), others listed.
+enum Entities<'a> {
+    Listed(Vec<Node>),
+    Made(Box<dyn Iterator<Item = Node> + 'a>),
+}
+
+impl Entities<'_> {
+    /// `pick_items` of them.
+    fn pick(self, model: &Model, opts: &QueryOptions, limit: Option<usize>, count_all: bool) -> R<(Vec<Node>, usize)> {
+        match self {
+            Entities::Listed(list) => pick_list(model, list, opts, limit, count_all),
+            Entities::Made(made) => pick_items(model, made, opts, limit, count_all),
+        }
+    }
+
+    fn first(self) -> Option<Node> {
+        match self {
+            Entities::Listed(list) => list.into_iter().next(),
+            Entities::Made(mut made) => made.next(),
+        }
+    }
+}
+
+fn collection_iter<'a>(model: &'a Model, parent: &'a Option<Node>, name: &str) -> Entities<'a> {
+    if let Some(Node::Hierarchy(d, h)) = parent {
+        let p = principal();
+        if name.eq_ignore_ascii_case("elements") && p.dimension_level(model, d.name()).can_read() {
+            let shared: Arc<str> = h.as_str().into();
+            return Entities::Made(Box::new(
+                hier(d, h)
+                    .members()
+                    .filter(move |id| p.element_allows(model, d.name(), *id, saltydb_core::security::Level::Read))
+                    .map(move |id| Node::Element(d.clone(), shared.clone(), id)),
+            ));
+        }
+    }
+    Entities::Listed(collection_items(model, parent, name))
+}
+
 fn collection_context_path(parent: &Option<Node>, name: &str) -> String {
     match parent {
         None => root_function(name).map_or(name, |(_, of)| of).to_string(),
@@ -1957,8 +1998,7 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
                 return Ok(Reply::new(200, Body::Text(n.to_string())));
             }
         }
-        let items = collection_items(model, &parent, name);
-        let n = filter_items(model, items, opts, None)?.len();
+        let (_, n) = collection_iter(model, &parent, name).pick(model, opts, Some(0), true)?;
         return Ok(Reply::new(200, Body::Text(n.to_string())));
     }
     let ctx = format!(
@@ -1991,15 +2031,14 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         }
         _ => None,
     };
-    let items = match page {
-        Some(items) => items,
-        // (Without a count, a page stops the filter once it is full.)
-        None => filter_items(
-            model,
-            collection_items(model, &parent, name),
-            opts,
-            if count { None } else { page_end(opts) },
-        )?,
+    let (items, total) = match page {
+        Some(items) => {
+            let n = items.len();
+            (items, n)
+        }
+        // (Only the page is kept; without a count, it stops the filter
+        // once it is full.)
+        None => collection_iter(model, &parent, name).pick(model, opts, page_end(opts), count)?,
     };
     // A selected property is checked against the kind of entity listed: on
     // the first of what is answered (listing the whole collection for its
@@ -2009,19 +2048,18 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         match items.first() {
             Some(first) => check_select(first, opts)?,
             None => {
-                if let Some(first) = collection_items(model, &parent, name).into_iter().next() {
+                if let Some(first) = collection_iter(model, &parent, name).first() {
                     check_select(&first, opts)?;
                 }
             }
         }
     }
-    let total = items.len();
     let mut out = Map::new();
     out.insert("@odata.context".into(), ctx.into());
     if count {
         out.insert("@odata.count".into(), total.into());
     }
-    let shown = total.saturating_sub(opts.skip.unwrap_or(0)).min(opts.top.unwrap_or(usize::MAX));
+    let shown = items.len().saturating_sub(opts.skip.unwrap_or(0)).min(opts.top.unwrap_or(usize::MAX));
     let reply = if written_as_sent(model, &items, shown, opts) || list_written_as_sent(&items, opts) {
         stream_items(model, items, opts, Value::Object(out))?
     } else {
