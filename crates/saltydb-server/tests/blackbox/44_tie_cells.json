@@ -955,7 +955,7 @@
         "MDX": "SELECT {[zzTieM].[zzTieM].[s]} ON 0, {[zzTieA].[zzTieA].[Tot],[zzTieA].[zzTieA].[S1],[zzTieA].[zzTieA].[S2],[zzTieA].[zzTieA].[a],[zzTieA].[zzTieA].[b],[zzTieA].[zzTieA].[c],[zzTieA].[zzTieA].[Neg]} ON 1 FROM [zzTieC]"
       },
       "tie": true,
-      "knownGap": "Leading and trailing spaces of text are taken off on the reference server",
+      "knownGap": "Leading and trailing spaces of text are taken off on the reference server; kept here unless Engine.TrimText (a deliberate deviation)",
       "expect": {
         "status": 201,
         "body": {

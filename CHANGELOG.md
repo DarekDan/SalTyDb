@@ -19,6 +19,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
+- MDX: `Lag`, `Lead`, `LastPeriods` and `ParallelPeriod` given a count past what an integer holds (`Lag(-9223372036854775808)`, `Lead(1e300)`), and `Descendants` a distance of 2^32 or more, answer as with the largest count (the level's first or last member, every period, none): the arithmetic overflowed, a panic that ended the server or a wrong member.
+- Processes: `FormatDate` of a date past every year a date holds (`1e300`, `-1e300`) writes the date at the bound, as `TIMST` and `DATE` do: the weekday and the year's start overflowed, a panic that ended the server.
+- REST: the context of a tuple of a cellset's axis names the cellset and the axis (`$metadata#Cellsets('id')/Axes(1)/Tuples(...)/$entity`), and a `$select=*` puts `*` in the context (`Elements(*)`), as on the reference server.
+- REST: a hierarchy created (`POST` to a dimension's `Hierarchies`, or within a new dimension) with a property a hierarchy does not have (`{"Name": "h", "Bogus": 1}`) is refused (`400`), as on the reference server and as a `PATCH` already was; it was taken and the property passed over.
 - Rules: an operator given text where it takes a number (`'a' + 1`, `!Month = 'Jan'`, where text is compared with `@=`) or a number where it takes text (`'a' | 1`, `1 @= 'x'`) does not compile, as on the reference server. (It compiled, and was worked out with the text as 0, or the number as its text.)
 - Picklists: a list given as `dimension:Dim` or `subset:Dim:Subset` offers the elements the asking user may read, a dynamic subset's query worked out with the user's element security too, and a value written to such a cell that the user may not read is refused as one not in the list. (Every element of the dimension or subset was offered to every user, the hidden ones among them.)
 - Server: a stopping server starts no chore once its connections are closed, and waits for the work still running (chores, processes `RunProcess` started, requests answered later) before it shuts the databases down, cancelling it after `Server.ShutdownSeconds`. (The databases were shut down while that work went on: what it committed after the final sync of the log was lost unless the sync mode was `Always`, and a chore could start against a database being closed.)
@@ -64,6 +68,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Logs: `TransactionLogEntries`, `AuditLogEntries` and `MessageLogEntries` in log order (no `$orderby`) write the entries on the page out as text as they are read: they were held as maps, then made into a tree written out as text beside it. 20,000 transaction log entries (2.4 MB sent) held 26.5 MB at most, now 3.8 MB.
 - Processes: a view read as a data source by walking its cells (zeros kept, or consolidated cells given) keeps them by their places as they are read, 16 bytes a number, as the views read from their stored cells do: each was listed with its coordinates until the data procedure started. A view of a million cells with zeros kept held 80 MB at most, now 31 MB.
 - MDX: a grid with NON EMPTY axes read cell by cell (where the stored cells do not narrow it) keeps only its values that are not empty, by their places, as its blocks are read, and makes the kept cells' coordinates again from their tuples; a grid with a calculated member works out its cells where they are wanted instead of holding each before NON EMPTY; both read in blocks of a million cells. Every cell's coordinates and value were held until NON EMPTY had seen them all: a grid of 3 million cells that keeps 10,000 held 172 MB at most, now 71 MB (240 MB, now 151 MB, with a calculated member beside each row).
+
+### Faster
+
+- Rules: of the parts of a product, a part made of stored cells (`DB('Demand', !Product, !Plant, !Month)`) narrows the many keys another part listed (more than 16,384) by looking each key's cell up, where listing it would make more keys than there are, or a sample says it leaves out an eighth or more: what parts take of every material in every plant and month is no longer worked out where nothing is demanded (the supply-chain reproducer, 100 materials: 2.6 times fewer cells consolidated, 567,000 to 215,000 for what was used every month; the same totals).
 
 ### Added
 

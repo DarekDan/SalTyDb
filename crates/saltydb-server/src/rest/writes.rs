@@ -37,6 +37,33 @@ fn reject_inline_attributes(v: &Value, what: &str) -> R<()> {
 /// Ops for a hierarchy body `{Name, Elements, Edges}`.
 fn hierarchy_ops(dim: &str, body: &Value, create: bool, ops: &mut Vec<Op>) -> R<String> {
     let name = body.get("Name").and_then(Value::as_str).unwrap_or(dim).to_string();
+    // A property a hierarchy does not have is refused, as on the reference
+    // server (annotations and bindings, with an `@`, are passed over).
+    const PROPERTIES: &[&str] = &[
+        "Name",
+        "UniqueName",
+        "Cardinality",
+        "Structure",
+        "Visible",
+        "Attributes",
+        "Dimension",
+        "Elements",
+        "Edges",
+        "ElementAttributes",
+        "Members",
+        "Levels",
+        "Subsets",
+        "PrivateSubsets",
+        "SessionSubsets",
+        "DefaultMember",
+        "LocalizedAttributes",
+    ];
+    if let Some(bad) = body
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !k.contains('@') && !PROPERTIES.iter().any(|p| p.eq_ignore_ascii_case(k))))
+    {
+        return Err(bad_request(format!("\"{bad}\" is not a valid property of type \"Hierarchy\".")));
+    }
     if body.get("ElementAttributes").is_some() {
         return Err(bad_request(
             "A hierarchy definition cannot set ElementAttributes: attributes belong to the dimension.",

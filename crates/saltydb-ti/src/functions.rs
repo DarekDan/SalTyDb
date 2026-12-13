@@ -440,6 +440,11 @@ pub fn spec(f: Func) -> &'static Spec {
     &table().0[f.0 as usize]
 }
 
+/// Every function, by its own name (not its other spellings).
+pub fn specs() -> &'static [Spec] {
+    &table().0
+}
+
 /// The variable type a global variable declaration introduces.
 pub fn declares_global(f: Func) -> Option<Ty> {
     match spec(f).op {

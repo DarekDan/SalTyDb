@@ -308,6 +308,9 @@ in the cube without `SKIPCHECK`, where everything counts as fed)
 | White space around text | Taken off what is written to cells and attributes, and off new elements' names | Kept; taken off with `Engine.TrimText` | What was written is what is read |
 | `TIMST`, `TIMVL` past some 40,000 days (40,000 is right there, 45,000 is not), or before -32,768 | The day's number overflows 16 bits: another date | Dates go on within the 36,525-day window | An artefact |
 | A `$filter` that divides by zero | Ended the reference server | Refused (400) | |
+| `$count=false` | Counted: `@odata.count` is in the answer | Not counted | OData: `false` asks for no count |
+| `$select=*` of elements | Of the attributes, the caption alone | Every attribute | `*` selects every property |
+| Members filtered through their element (`Members?$filter=Element/Type eq 'Consolidated'`) | None found, whatever the filter | Refused (400) | An empty answer would read as a true one |
 | `WHILE` whose condition fails | Goes round for ever | Ends, with a minor error | |
 | A name that the default hierarchy and another both have, unqualified in an area or a reference | The rules do not compile | The default hierarchy's | |
 | `ConsolidatedCountUnique` over an alternate hierarchy | Leaves the default hierarchy does not have are not counted | Counted | An artefact |

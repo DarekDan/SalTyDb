@@ -2596,6 +2596,19 @@ pub(crate) fn str_field<'a>(v: &'a Value, name: &str) -> R<&'a str> {
 mod tests {
     use super::*;
 
+    /// Every property selected (`$select=*`): `*` in the context, before
+    /// any other named, as on the reference server.
+    #[test]
+    fn a_star_selected_is_in_the_context() {
+        let opts = |select: &[&str]| QueryOptions {
+            select: Some(select.iter().map(|s| s.to_string()).collect()),
+            ..QueryOptions::default()
+        };
+        assert_eq!(select_expand_context("Element", &opts(&["*"]), 0), "(*)");
+        assert_eq!(select_expand_context("Element", &opts(&["Name", "*"]), 0), "(*,Name)");
+        assert_eq!(select_expand_context("Element", &opts(&["Name"]), 0), "(Name)");
+    }
+
     /// A thread outside any request is nobody: no name, no groups and not
     /// an administrator (code that forgot to carry the caller across a
     /// thread ran as one: architecture A11).

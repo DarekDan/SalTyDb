@@ -25,7 +25,9 @@ pub(crate) enum Node {
     /// A cellset axis; without a cellset it is an `ExecuteMDXSetExpression`
     /// result (`MemberSet`).
     Axis(Option<Arc<Cellset>>, Arc<AxisResult>, usize),
-    Tuple(Arc<AxisResult>, usize),
+    /// A tuple of an axis; of a cellset's, with the path of the axis's
+    /// tuples (`Cellsets('id')/Axes(1)/Tuples`).
+    Tuple(Arc<AxisResult>, usize, Option<Arc<str>>),
     /// A member; a tuple's with its `DisplayInfo` and `DisplayInfoAbove`.
     Member(Box<AxisMember>, Option<(i64, i64)>),
     /// A level of a hierarchy, by MDX depth (root = 0).
@@ -99,7 +101,7 @@ impl Node {
             Node::Session => String::new(),
             Node::Cube(c, _) => c.name().to_string(),
             Node::Cellset(c) => c.id.clone(),
-            Node::Axis(_, _, i) | Node::Tuple(_, i) | Node::Cell(_, i) => i.to_string(),
+            Node::Axis(_, _, i) | Node::Tuple(_, i, _) | Node::Cell(_, i) => i.to_string(),
             Node::Member(m, _) => m.name.to_string(),
             Node::Level(_, _, n) => n.to_string(),
             Node::Locale(_, _, _, culture, _) => culture.clone().unwrap_or_else(|| "Default".into()),
@@ -139,6 +141,7 @@ impl Node {
             Node::Cellset(_) => "Cellsets".into(),
             Node::Axis(Some(cs), ..) => format!("Cellsets{}/Axes", key(&cs.id)),
             Node::Axis(None, ..) => "MemberSets".into(),
+            Node::Tuple(_, _, Some(path)) => path.to_string(),
             Node::Tuple(..) => "Tuples".into(),
             Node::Member(m, _) => {
                 format!("Dimensions{}/Hierarchies{}/Members", key(m.dimension.name()), key(&m.hierarchy))
@@ -570,7 +573,7 @@ impl Node {
                     m.insert("Cardinality".into(), a.tuples.len().into());
                 }
             }
-            Node::Tuple(_, i) => {
+            Node::Tuple(_, i, _) => {
                 if keep("Ordinal") {
                     m.insert("Ordinal".into(), (*i).into());
                 }
@@ -967,8 +970,9 @@ impl Node {
             (Node::Axis(_, a, _), "hierarchies") => {
                 Nav::Many(a.hierarchies.iter().map(|(d, h)| Node::Hierarchy(d.clone(), h.clone())).collect())
             }
-            (Node::Axis(_, a, _), "tuples") => {
-                Nav::Many((0..a.tuples.len()).map(|i| Node::Tuple(a.clone(), i)).collect())
+            (Node::Axis(cs, a, n), "tuples") => {
+                let path = tuples_path(cs.as_ref(), *n);
+                Nav::Many((0..a.tuples.len()).map(|i| Node::Tuple(a.clone(), i, path.clone())).collect())
             }
             (Node::Cell(cs, i), "members") => {
                 // The members of the cell's tuples, the last axis first.
@@ -981,7 +985,7 @@ impl Node {
                 }
                 Nav::Many(tuples.into_iter().rev().flatten().flat_map(|t| t.iter().map(tuple_member)).collect())
             }
-            (Node::Tuple(a, i), "members") => Nav::Many(a.tuples.at(*i).iter().map(tuple_member).collect()),
+            (Node::Tuple(a, i, _), "members") => Nav::Many(a.tuples.at(*i).iter().map(tuple_member).collect()),
             (Node::Member(m, _), "hierarchy") => {
                 Nav::One(Node::Hierarchy(m.dimension.clone(), m.hierarchy.to_string()))
             }
@@ -1110,10 +1114,10 @@ impl Node {
                     Error::not_found(if p == "axes" { "CellsetAxis" } else { "CellsetCell" }, i.clone()).into()
                 })
             }
-            (Node::Axis(_, a, _), "tuples", Key::Single(i)) => {
+            (Node::Axis(cs, a, axis), "tuples", Key::Single(i)) => {
                 let n: usize = i.parse().map_err(|_| bad_request(format!("invalid index '{i}'")))?;
                 (n < a.tuples.len())
-                    .then(|| Node::Tuple(a.clone(), n))
+                    .then(|| Node::Tuple(a.clone(), n, tuples_path(cs.as_ref(), *axis)))
                     .ok_or_else(|| Error::not_found("Tuple", i.clone()).into())
             }
             (_, _, Key::Single(name)) => match self.nav(model, prop) {
@@ -1484,4 +1488,10 @@ pub(super) fn root_key(model: &Model, prop: &str, k: &Key) -> R<Node> {
 /// A key value in an OData path: quoted, its quotes doubled.
 fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// The path of the tuples of a cellset's axis, as a tuple's context names
+/// it (`None`: an axis of no cellset).
+fn tuples_path(cs: Option<&Arc<Cellset>>, axis: usize) -> Option<Arc<str>> {
+    cs.map(|cs| format!("Cellsets{}/Axes({axis})/Tuples", key(&cs.id)).into())
 }
