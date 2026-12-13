@@ -246,6 +246,14 @@ pub(super) fn write_bits(words: &mut Vec<u64>, mut pos: u64, width: u32, value: 
 }
 
 impl PackedKeys {
+    /// Gives back the room its arrays have beyond what they hold.
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.fences.shrink_to_fit();
+        self.widths.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.words.shrink_to_fit();
+    }
+
     /// Packs keys given in ascending order.
     pub(super) fn from_sorted(keys: impl IntoIterator<Item = u128>) -> PackedKeys {
         let mut p = PackedKeys::default();
@@ -570,6 +578,13 @@ pub struct PackedValues {
 }
 
 impl PackedValues {
+    /// Gives back the room its arrays have beyond what they hold.
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.blocks.shrink_to_fit();
+        self.words.shrink_to_fit();
+        self.raw.shrink_to_fit();
+    }
+
     pub(super) fn from_vec(values: Vec<f64>) -> PackedValues {
         let mut p = PackedValues::default();
         for block in values.chunks(BLOCK) {

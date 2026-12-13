@@ -268,6 +268,9 @@ pub(super) struct RunBuilder {
     /// The run is to be the oldest of its store: no Bloom filter (see
     /// [`Run::without_bloom`]).
     pub(super) oldest: bool,
+    /// How many keys the run is to hold (0: not known): its words are
+    /// grown to what the blocks so far project, not by doubling.
+    pub(super) expected: usize,
 }
 
 impl RunBuilder {
@@ -282,6 +285,7 @@ impl RunBuilder {
             last: None,
             bloom: Vec::new(),
             oldest: false,
+            expected: 0,
         }
     }
 
@@ -297,7 +301,7 @@ impl RunBuilder {
     /// them and filled as they come (one pass).
     pub(super) fn with_capacity(codec: KeyCodec, expected: usize) -> Self {
         let words = bloom_words(expected * 10);
-        let mut b = RunBuilder { bloom: vec![0u64; words], ..RunBuilder::new(codec) };
+        let mut b = RunBuilder { bloom: vec![0u64; words], expected, ..RunBuilder::new(codec) };
         // (The per-block vectors at the size they will have: grown by
         // doubling, they kept up to twice that.)
         let blocks = expected.div_ceil(BLOCK);
@@ -336,6 +340,16 @@ impl RunBuilder {
             } else {
                 extend_zones(&mut self.zones, &self.codec, self.block_keys.iter().copied());
             }
+            if self.expected > 0 {
+                // (Each array grown to the size the blocks so far project for
+                // the whole run: grown by doubling, a run built from a known
+                // number of keys held up to twice its words, and the old and
+                // the new array at once at each doubling: memory audit 7.)
+                let (done, more) = (self.keys.len, self.expected.saturating_sub(self.keys.len));
+                project(self.keys.words.vec_mut(), done, more, 2 * BLOCK);
+                project(self.values.words.vec_mut(), done, more, BLOCK);
+                project(self.values.raw.vec_mut(), done, more, BLOCK);
+            }
             self.keys.push_block(&self.block_keys);
             self.values.push_block(&self.block_values);
             self.block_keys.clear();
@@ -347,14 +361,8 @@ impl RunBuilder {
         self.flush();
         // A run built in memory keeps what it holds, not the room its
         // vectors grew to by doubling (on average 39% more: memory audit 7).
-        for b in [&mut self.keys.words, &mut self.values.words] {
-            b.shrink_to_fit();
-        }
-        self.keys.fences.shrink_to_fit();
-        self.keys.widths.shrink_to_fit();
-        self.keys.starts.shrink_to_fit();
-        self.values.blocks.shrink_to_fit();
-        self.values.raw.shrink_to_fit();
+        self.keys.shrink_to_fit();
+        self.values.shrink_to_fit();
         self.zones.shrink_to_fit();
         let mut run = Run {
             keys: RunKeys::Narrow(self.keys),
@@ -368,6 +376,17 @@ impl RunBuilder {
         }
         run
     }
+}
+
+/// Makes room in `v` (holding what `done` keys took) for the next block
+/// (`block` values at most) and, when that needs more than it has, for the
+/// `more` keys still to come at the rate so far, with a sixteenth over.
+pub(super) fn project<T>(v: &mut Vec<T>, done: usize, more: usize, block: usize) {
+    if v.capacity() - v.len() >= block {
+        return;
+    }
+    let ahead = if done == 0 { 0 } else { (v.len() as u128 * more as u128 / done as u128) as usize };
+    v.reserve_exact((ahead + ahead / 16).max(v.len() / 8) + block);
 }
 
 pub struct Loader {
@@ -567,10 +586,16 @@ impl Loader {
                 Some(f) => f,
                 None => KeyFilter::build(total, std::iter::empty()),
             };
-            for (keys, values, zones, bloom, file) in std::mem::take(&mut self.loaded) {
+            for (mut keys, mut values, mut zones, bloom, file) in std::mem::take(&mut self.loaded) {
                 if keys.is_empty() {
                     continue;
                 }
+                // (Frames were added one after another, the arrays grown by
+                // doubling: a run kept the room it grew to, up to twice its
+                // cells. A mapped run file is left as it is.)
+                keys.shrink_to_fit();
+                values.shrink_to_fit();
+                zones.shrink_to_fit();
                 // The oldest run has no Bloom filter (`Run::without_bloom`),
                 // and needs none.
                 let oldest = self.store.runs.is_empty();

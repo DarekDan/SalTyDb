@@ -1987,3 +1987,83 @@ fn order_estimates_are_what_a_store_in_that_order_takes() {
     }
     assert!(s.order_estimates(&[vec![0, 0, 1]], 100).is_none(), "not an order");
 }
+
+/// The room an array holds (a mapped array: its length).
+fn room<T: crate::mapped::Plain>(b: &Buf<T>) -> usize {
+    match b {
+        Buf::Vec(v) => v.capacity(),
+        _ => b.len(),
+    }
+}
+
+/// A run built for a known number of keys grows its words to what the
+/// blocks so far project, not by doubling: at no point does it hold much
+/// more room than the finished run's words (memory audit 7).
+#[test]
+fn a_run_of_known_size_grows_its_words_by_projection() {
+    let codec = KeyCodec::from_bits(&[20, 20, 20]);
+    let n = 300_000usize;
+    let mut seed = 7u64;
+    let mut keys: Vec<u128> = (0..n)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            u128::from(seed >> 4) & ((1u128 << 60) - 1)
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut b = RunBuilder::with_capacity(codec, keys.len());
+    let (mut most_keys, mut most_values, mut grown) = (0, 0, 0);
+    for (i, k) in keys.iter().enumerate() {
+        b.push(*k, (i % 1000) as f64 + 1.0);
+        let r = room(&b.keys.words);
+        grown += usize::from(r > most_keys);
+        most_keys = most_keys.max(r);
+        most_values = most_values.max(room(&b.values.words));
+    }
+    let run = b.finish();
+    let RunKeys::Narrow(packed) = &run.keys else { unreachable!() };
+    let (kw, vw) = (packed.words.len(), run.values.words.len());
+    assert!(kw > 100_000, "{kw}");
+    assert!(most_keys <= kw + kw / 8 + 2 * BLOCK, "key words: room {most_keys} for {kw}");
+    assert!(most_values <= vw + vw / 8 + 2 * BLOCK, "value words: room {most_values} for {vw}");
+    // Few times grown (each a copy of the words).
+    assert!(grown < 40, "grown {grown} times");
+    assert_eq!(room(&packed.words), kw);
+    for (i, k) in keys.iter().enumerate().step_by(997) {
+        assert_eq!(packed.get(i), *k);
+        assert_eq!(run.values.get(i), (i % 1000) as f64 + 1.0);
+    }
+}
+
+/// A run loaded from frames keeps what it holds, not the room its arrays
+/// grew to as frame after frame was added.
+#[test]
+fn a_run_loaded_from_frames_keeps_no_room() {
+    let n = 3 * (FRAME_BLOCKS * BLOCK) / 2;
+    let caps = [4096usize, 4096];
+    let cell = |i: usize| [(i % 4096) as ElementId, (i / 4096) as ElementId];
+    let mut l = CellStore::loader(2, &caps);
+    for i in 0..n {
+        l.push_number(&cell(i), (i % 97 + 1) as f64);
+    }
+    let s = l.finish();
+    let mut l = CellStore::loader(2, &caps);
+    let mut frames = 0;
+    s.run_frames(|f| {
+        frames += 1;
+        l.push_run_frame(f)
+    })
+    .unwrap();
+    assert!(frames >= 2);
+    let t = l.finish();
+    assert_eq!(t.runs.len(), 1);
+    let RunKeys::Narrow(k) = &t.runs[0].keys else { unreachable!() };
+    assert_eq!(room(&k.words), k.words.len());
+    assert_eq!(room(&k.fences), k.fences.len());
+    assert_eq!(room(&t.runs[0].values.words), t.runs[0].values.words.len());
+    assert_eq!(room(&t.runs[0].values.blocks), t.runs[0].values.blocks.len());
+    for i in [0, 1, n / 2, n - 1] {
+        assert_eq!(t.get_number(&cell(i)), (i % 97 + 1) as f64);
+    }
+}
