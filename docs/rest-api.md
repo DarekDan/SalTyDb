@@ -565,6 +565,8 @@ writes of those before it, and the responses are always in the order of the requ
 queries of a million cells each take 270 ms as one batch, against 780 ms one after another.
 Large responses inside a batch are written as the bytes they were produced as: four queries
 with a million cells each in their answers take 0.23 s as one batch, 0.47 s one after another.
+The batch's answer is streamed, a response at a time, each response held once until it is
+written.
 
 Whether reads run in parallel can be chosen, the results being the same either way:
 
