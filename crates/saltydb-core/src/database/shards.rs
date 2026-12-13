@@ -137,10 +137,17 @@ pub(super) struct Shards {
     /// Whether replicas here serve reads (see `ClusterRole::follower_reads`).
     pub(super) follower_reads: bool,
     /// Per shard: the highest log position this node has seen committed for
-    /// it (writes it forwarded), and until when a two-phase commit it took
-    /// part in keeps its reads on the leader (its shard positions are not
-    /// known here). A replica serves a read once it has applied that much.
+    /// it (writes it forwarded, and the commits of two-phase transactions it
+    /// ran), and until when a two-phase commit it took part in keeps its reads
+    /// on the leader (spares a replica the wait for the commit; what the reads
+    /// see does not hang on it). A replica serves a read once it has applied
+    /// that much.
     pub(super) seen: Mutex<HashMap<u32, (u64, Option<Instant>)>>,
+    /// Per shard: two-phase transactions this node decided whose commit on the
+    /// shard got no answer (its leader finishes it), with the log position of
+    /// their prepare. A replica serves no read of the shard until it has
+    /// applied the prepare and the transaction is no longer prepared there.
+    pub(super) unfinished: Mutex<HashMap<u32, Vec<(String, u64)>>>,
     /// Per shard, while an entry is being applied: the log position before
     /// it. An entry is logged first and its cells written after; a reader
     /// that asks how far the shard is applied must not count the entry
@@ -215,6 +222,7 @@ impl Shards {
             local: RwLock::new(local),
             follower_reads: sh.role.as_ref().is_none_or(|r| r.follower_reads),
             seen: Mutex::new(HashMap::new()),
+            unfinished: Mutex::new(HashMap::new()),
             applying: Mutex::new(HashMap::new()),
             installing: Mutex::new(HashMap::new()),
             served_by_replica: AtomicU64::new(0),
@@ -235,10 +243,39 @@ impl Shards {
         e.1 = Some(Instant::now() + TWO_PHASE_LEADER_READS);
     }
 
+    /// A two-phase transaction this node decided, prepared on `shard` at
+    /// `prepared_at`, whose commit there got no answer.
+    pub(super) fn saw_unfinished(&self, shard: u32, txid: &str, prepared_at: u64) {
+        self.unfinished.lock().entry(shard).or_default().push((txid.to_string(), prepared_at));
+    }
+
+    /// Whether every unfinished two-phase transaction of `shard` (see
+    /// `unfinished`) is finished on the local replica, which has applied
+    /// `applied` and has the transactions `prepared` says prepared (asked
+    /// after `applied` was read). Finished ones are let go.
+    fn unfinished_done(&self, shard: u32, applied: u64, prepared: impl Fn(&str) -> bool) -> bool {
+        let mut unfinished = self.unfinished.lock();
+        let Some(txs) = unfinished.get_mut(&shard) else { return true };
+        txs.retain(|(txid, at)| applied < *at || prepared(txid));
+        let done = txs.is_empty();
+        if done {
+            unfinished.remove(&shard);
+        }
+        done
+    }
+
     /// Whether the local replica of `shard` (at `applied`) has everything
     /// this node has seen committed to it and everything its leader had
     /// committed at last contact (`committed`), waiting a little for it.
-    pub(super) fn replica_current(&self, shard: u32, committed: u64, applied: impl Fn() -> u64) -> bool {
+    /// `prepared` says whether the replica has a two-phase transaction
+    /// prepared on the shard.
+    pub(super) fn replica_current(
+        &self,
+        shard: u32,
+        committed: u64,
+        applied: impl Fn() -> u64,
+        prepared: impl Fn(&str) -> bool,
+    ) -> bool {
         let _waiting = crate::cancel::waiting_for(|| format!("this node's copy of shard {shard} to catch up"));
         let deadline = Instant::now() + FOLLOWER_WAIT;
         loop {
@@ -246,7 +283,11 @@ impl Shards {
             if leader_until.is_some_and(|t| Instant::now() < t) {
                 return false;
             }
-            if applied() >= lsn.max(committed) {
+            // (How far the replica is applied is read before which
+            // transactions it has prepared: a transaction not prepared at a
+            // position past its prepare has been committed or aborted.)
+            let at = applied();
+            if at >= lsn.max(committed) && self.unfinished_done(shard, at, &prepared) {
                 return true;
             }
             if Instant::now() >= deadline {

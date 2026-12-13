@@ -164,8 +164,11 @@ cubes that exceed one machine.
   fetches each remote region once rather than cell by cell.
 * **Reads** are served by a node's own replica of the shard once it has applied every write that
   node has seen committed (the writes it forwarded, and what leaders answered it: an answer of
-  another node carries the log positions of the shards it was read of; after a two-phase commit it
-  took part in, its reads stay on the leader for 2 s) and everything its leader had committed as of the leader's
+  another node carries the log positions of the shards it was read of; a two-phase commit it ran
+  gives the position of its commit on each shard, or, when a commit got no answer and the shard's
+  leader finishes it, the replica serves once it no longer holds the transaction prepared; for 2 s
+  after such a commit its reads of those shards go to the leaders all the same, which spares the
+  replica the wait and is not what keeps them current) and everything its leader had committed as of the leader's
   last message to it (a replica out of touch for over a second, such as one just restarted,
   serves none). So a client that keeps talking to one node reads its own writes and never goes
   back in time, and a replica is at most one heartbeat (100 ms) behind the leader; a read

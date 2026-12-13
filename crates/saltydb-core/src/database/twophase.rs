@@ -315,6 +315,8 @@ impl Database {
         // Aborted with exactly the shards that said they prepared (one
         // that failed is left to its leader, which follows the decision).
         let prepared: Vec<u32> = answers.iter().filter(|(_, a)| a.is_ok()).map(|(shard, _)| *shard).collect();
+        let prepared_at: BTreeMap<u32, u64> =
+            answers.iter().filter_map(|(shard, a)| a.as_ref().ok().map(|r| (*shard, r.lsn))).collect();
         if let Some((_, Err(e))) = answers.into_iter().find(|(_, a)| a.is_err()) {
             self.abort_two_phase(&*remote, &txid, &prepared);
             return Err(e);
@@ -344,10 +346,21 @@ impl Database {
                 self.wal.last_lsn()
             }
         };
-        let commit = |shard: u32| {
-            if let Err(e) = remote.execute(self.name(), Some(shard), vec![Op::CommitTx { txid: txid.clone(), shard }]) {
+        // This node's reads of each shard then wait for its commit: by its
+        // position, or, when the commit got no answer, until its copy of the
+        // shard no longer has the transaction prepared. (The time its reads
+        // stay on the leaders is not enough: a decision or a commit can take
+        // longer than that.)
+        let commit = |shard: u32| match remote.execute(
+            self.name(),
+            Some(shard),
+            vec![Op::CommitTx { txid: txid.clone(), shard }],
+        ) {
+            Ok(r) => self.shards.saw(shard, r.lsn),
+            Err(e) => {
                 // Decided: the shard's leader finishes it.
                 tracing::warn!(%txid, shard, error = %e, "two-phase commit: shard commit deferred");
+                self.shards.saw_unfinished(shard, &txid, prepared_at.get(&shard).copied().unwrap_or(0));
             }
         };
         if together {
@@ -533,6 +546,12 @@ mod tests {
         db: Mutex<Weak<Database>>,
         made: bool,
         seen: Mutex<Vec<String>>,
+        /// Positions the shards answer a prepare and a commit with (`None`:
+        /// the commit gets no answer).
+        shard_lsns: (u64, Option<u64>),
+        /// The database stands for a replica of the shards whose last word
+        /// from their leaders was before the transaction.
+        replica: bool,
     }
 
     impl Remote for AnswerLost {
@@ -547,9 +566,19 @@ mod tests {
             };
             self.seen.lock().push(what.to_string());
             if shard.is_some() {
-                return Ok(RemoteExecuted { lsn: 1, catalog_lsn: 0 });
+                let lsn = match what {
+                    "commit" => {
+                        self.shard_lsns.1.ok_or_else(|| Error::Cluster { sent: true, message: "no answer".into() })?
+                    }
+                    _ => self.shard_lsns.0,
+                };
+                return Ok(RemoteExecuted { lsn, catalog_lsn: 0 });
             }
             let db = self.db.lock().upgrade().unwrap();
+            if self.replica {
+                db.execute(ops)?;
+                return Ok(RemoteExecuted { lsn: db.last_lsn(), catalog_lsn: db.last_lsn() });
+            }
             if what == "decide" && !self.made {
                 return Err(Error::Cluster { sent: true, message: "no answer".into() });
             }
@@ -583,10 +612,10 @@ mod tests {
             Ok(Vec::new())
         }
         fn serves_reads(&self, _: &str, _: u32) -> bool {
-            true
+            !self.replica
         }
         fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
-            None
+            self.replica.then_some(0)
         }
         fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
             Ok(Vec::new())
@@ -598,7 +627,13 @@ mod tests {
         let mut c = DatabaseConfig::in_dir(name, dir.path());
         c.storage.sync_mode = SyncMode::Never;
         let db = Database::open(c).unwrap();
-        let remote = Arc::new(AnswerLost { db: Mutex::new(Arc::downgrade(&db)), made, seen: Mutex::new(Vec::new()) });
+        let remote = Arc::new(AnswerLost {
+            db: Mutex::new(Arc::downgrade(&db)),
+            made,
+            seen: Mutex::new(Vec::new()),
+            shard_lsns: (1, Some(1)),
+            replica: false,
+        });
         db.set_remote(remote.clone());
         (dir, db, remote)
     }
@@ -623,5 +658,56 @@ mod tests {
         let seen = remote.seen.lock().clone();
         assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{seen:?}");
         assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
+    }
+
+    /// A coordinator's reads of a shard its two-phase transaction wrote wait
+    /// for the commit on its own copy of the shard, however long the decision
+    /// or the commit took: by the commit's position, or, when the commit got
+    /// no answer, until the copy no longer has the transaction prepared. (Its
+    /// reads stayed on the leader for two seconds and then went to its copy,
+    /// which, told by its leader of nothing newer, answered as before the
+    /// transaction.)
+    #[test]
+    fn reads_after_a_slow_two_phase_commit_wait_for_it() {
+        for answered in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = DatabaseConfig::in_dir("Slow", dir.path());
+            c.storage.sync_mode = SyncMode::Never;
+            let db = Database::open(c).unwrap();
+            let mut ops = Vec::new();
+            for name in ["A", "B"] {
+                ops.push(Op::CreateDimension { name: name.into() });
+                ops.push(Op::AddElement {
+                    dimension: name.into(),
+                    hierarchy: String::new(),
+                    name: "e".into(),
+                    element_type: crate::ElementType::Numeric,
+                });
+            }
+            ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
+            db.execute(ops).unwrap();
+            let shard = db.model().cube("X").unwrap().shard();
+            let remote = Arc::new(AnswerLost {
+                db: Mutex::new(Arc::downgrade(&db)),
+                made: true,
+                seen: Mutex::new(Vec::new()),
+                shard_lsns: (900, answered.then_some(1000)),
+                replica: true,
+            });
+            db.set_remote(remote.clone());
+            db.run_two_phase(Vec::new(), BTreeMap::from([(shard, Vec::new())])).unwrap();
+            // The two seconds are over (the decision took that long).
+            db.shards.seen.lock().get_mut(&shard).unwrap().1 = None;
+            let model = db.model();
+            let cube = model.cube("X").unwrap();
+            assert!(db.applied_lsn(Some(shard)) < 900);
+            assert!(!db.serves_reads(cube), "the copy answered before it had the commit (answered: {answered})");
+            if !answered {
+                // The copy has the prepare and not the transaction: finished.
+                db.shards.unfinished.lock().get_mut(&shard).unwrap()[0].1 = 0;
+                assert!(db.serves_reads(cube));
+                assert!(db.shards.unfinished.lock().is_empty());
+            }
+        }
     }
 }

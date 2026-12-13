@@ -595,19 +595,24 @@ fn a_copy_is_not_read_behind_what_the_leader_answered() {
                 value += 1.0;
                 led_by.db().execute(vec![write(c, value)]).unwrap();
                 let served = reader.db().reads_served_by_replicas();
-                if by_query {
+                let got = if by_query {
                     let of = "SELECT {[Region].[Region].[North]} ON 0 FROM";
                     let q = format!("{of} [{c}] WHERE ([Measure].[Measure].[Sales])");
-                    assert_eq!(reader.mdx(&q)[0].as_f64(), Some(value));
+                    reader.mdx(&q)[0].as_f64()
                 } else {
                     let (db, m) = (reader.db(), reader.db().model());
                     let cube = m.cube(c).unwrap();
                     let at = m.resolve(cube, &["North".into(), "Sales".into()]).unwrap();
-                    assert_eq!(db.read_cells(&m, cube, vec![at]).unwrap(), vec![value.into()]);
-                }
+                    db.read_cells(&m, cube, vec![at]).unwrap()[0].as_number()
+                };
                 if reader.db().reads_served_by_replicas() != served {
-                    continue; // (Slow: the two seconds are over.)
+                    // (Slow: the two seconds are over, and the reader's copy
+                    // answered. It has the reader's own write; the leader's
+                    // write it was not told of may be a heartbeat away.)
+                    assert!(got == Some(value - 1.0) || got == Some(value), "{got:?} of {value} (query: {by_query})");
+                    continue;
                 }
+                assert_eq!(got, Some(value), "read through the leader (query: {by_query})");
                 asked += 1;
                 let (seen, applied) = (reader.db().seen_lsn(shard(c)), led_by.db().applied_lsn(Some(shard(c))));
                 assert!(seen >= applied, "seen {seen}, the leader answered at {applied} (query: {by_query})");

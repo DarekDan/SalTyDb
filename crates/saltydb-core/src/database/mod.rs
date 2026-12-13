@@ -2445,9 +2445,11 @@ impl Database {
             }
             // A replica: once it has applied what this node saw written and
             // what its leader had committed at last contact.
+            let prepared = |txid: &str| self.model().prepared.contains_key(&(txid.to_string(), shard));
             let current = self.shards.follower_reads
-                && r.leader_committed(self.name(), shard)
-                    .is_some_and(|committed| self.shards.replica_current(shard, committed, || self.visible_lsn(shard)));
+                && r.leader_committed(self.name(), shard).is_some_and(|committed| {
+                    self.shards.replica_current(shard, committed, || self.visible_lsn(shard), prepared)
+                });
             if current {
                 self.shards.served_by_replica.fetch_add(1, Ordering::Relaxed);
             }
