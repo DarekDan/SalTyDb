@@ -29,6 +29,19 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     if let Err(e) = clocks {
         tracing::warn!(error = %e, "the nodes' clocks are not compared: its thread could not be started");
     }
+    // The cube ownerships of the shards this node comes to lead, taken up
+    // as it does (a grant or write that comes first waits for them).
+    let watched = Arc::downgrade(cluster);
+    let owners = std::thread::Builder::new().name("saltydb-owners".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        match watched.upgrade() {
+            Some(c) if !c.stop.load(Ordering::Acquire) => c.settle_led(),
+            _ => return,
+        }
+    });
+    if let Err(e) = owners {
+        tracing::warn!(error = %e, "ownerships are taken up by a new leader with its first write: its thread could not be started");
+    }
     let weak = Arc::downgrade(registry);
     let c = cluster.clone();
     let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -485,7 +498,9 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             Routed::Done(()) => Msg::Ok,
             Routed::NotLeader(leader) => Msg::NotLeader { leader },
         },
-        Msg::ReadCells { db, cube, coords, sandbox, catalog, positions } => {
+        Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(registry, &db)?.owners_of_shard(shard)),
+        Msg::ReadCells { db, cube, coords, sandbox, catalog } => {
+            let refs = coords.rows()?;
             let db = cluster.database(registry, &db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -499,26 +514,19 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             // (Routed: the cells' rules may read cubes led by other nodes.)
             let cells = pin.run(|| {
                 db.routed(|| match sandbox {
-                    None => {
-                        let refs: Vec<&[ElementId]> = coords.iter().map(Vec::as_slice).collect();
-                        model.read_many(c, &refs)
-                    }
+                    None => model.read_many(c, &refs),
                     Some(sandbox) => {
                         let view = sandbox_view(&db, sandbox)?;
                         let c = view.cube(&cube)?;
                         // (Together, as outside a sandbox: totals of one
                         // request are summed as a slice, not each alone.)
-                        let refs: Vec<&[ElementId]> = coords.iter().map(Vec::as_slice).collect();
                         view.read_many(c, &refs)
                     }
                 })
             })?;
-            match positions {
-                true => Msg::CellsAt { cells, positions: db.positions_read(&pin) },
-                false => Msg::Cells(cells),
-            }
+            Msg::CellsAt { cells, positions: db.positions_read(&pin) }
         }
-        Msg::LeafCells { db, cube, under, catalog, positions } => {
+        Msg::LeafCells { db, cube, under, catalog } => {
             let db = cluster.database(registry, &db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -528,10 +536,8 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                 return Ok(Msg::NotLeader { leader: cluster.leader_hint(db.name(), Some(c.shard())) });
             }
             let leaves = pin.run(|| saltydb_core::spread::stored_leaves(&model, c, &under))?;
-            match positions {
-                true => Msg::LeavesAt { leaves, positions: db.positions_read(&pin) },
-                false => Msg::Leaves(leaves),
-            }
+            let (places, values) = Addresses::split(leaves, c.dimensions().len())?;
+            Msg::LeavesAt { places, values, positions: db.positions_read(&pin) }
         }
         Msg::ExecuteMdx { db, mdx: text, strict_names, identity, sandbox, session_subsets, catalog } => {
             let identity = identity.map_or_else(crate::auth::Identity::system, |(user, groups, admin)| {

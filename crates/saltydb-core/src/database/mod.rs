@@ -115,6 +115,15 @@ pub trait Remote: Send + Sync {
     fn membership_applied(&self, database: &str, membership: &crate::config::ClusterMembership) {
         let _ = (database, membership);
     }
+    /// Before this node, as the leader of `shard`, grants a cube's
+    /// ownership or takes a write: the ownerships the shard's leaders
+    /// granted before this one took over are taken up first (they lived in
+    /// the old leader's memory only). Nothing to do where no other node
+    /// can have led the shard.
+    fn settle_owners(&self, database: &str, shard: u32) -> Result<()> {
+        let _ = (database, shard);
+        Ok(())
+    }
     /// Reads cells of a cube from the leader of its shard.
     fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Vec<Vec<ElementId>>)
         -> Result<Vec<CellValue>>;
@@ -1109,6 +1118,43 @@ impl Database {
         Ok((ShardWrite { catalog_lsn: self.wal.last_lsn(), incarnations }, accepted))
     }
 
+    /// The cubes of a shard this node knows to be owned, by whom and for
+    /// how much longer: those its transactions own at the shard's leader
+    /// (renewed for a lease at a time), and those owned in its own copy (as
+    /// the shard's leader, or once its leader, it granted them). Asked by a
+    /// new leader of the shard (see [`Remote::settle_owners`]).
+    pub fn owners_of_shard(&self, shard: u32) -> Vec<(String, u64, u64)> {
+        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
+        let ms = |d: Duration| d.as_millis().min(u128::from(u64::MAX)) as u64;
+        let mut out: Vec<(String, u64, u64)> = self
+            .owned_elsewhere
+            .lock()
+            .iter()
+            .filter(|(_, _, s)| *s == shard)
+            .map(|(tx, cube, _)| (cube.clone(), *tx, ms(lease)))
+            .collect();
+        for c in self.model().cubes().filter(|c| c.shard() == shard) {
+            if let Some((tx, left)) = c.owner_lease() {
+                out.push((c.name().to_string(), tx, ms(left.unwrap_or(lease).min(lease))));
+            }
+        }
+        out
+    }
+
+    /// Takes up ownerships of cubes of a shard that another leader of it
+    /// granted (see [`Self::owners_of_shard`]): each owner holds its cube
+    /// for what is left of its lease, unless the cube has an owner here.
+    pub fn adopt_owners(&self, shard: u32, owners: &[(String, u64, u64)]) {
+        let model = self.model();
+        for (cube, tx, ms) in owners {
+            if let Ok(c) = model.cube(cube) {
+                if c.shard() == shard && *ms > 0 {
+                    c.adopt_owner(*tx, Duration::from_millis(*ms));
+                }
+            }
+        }
+    }
+
     /// Makes transaction `holder` (on another node) the owner of a cube here,
     /// the leader of its shard (see [`Remote::lock_cube`]).
     pub fn own_cube(&self, cube: &Cube, holder: u64, wait: Duration, lease: Option<Duration>) -> Result<()> {
@@ -1937,7 +1983,11 @@ impl Database {
                 Some(r) if !r.serves_reads(db.name(), from) => {
                     r.lock_cube(db.name(), from, cube, holder, wait, lease).map(|_| ())
                 }
-                _ => c.acquire_owner(holder, wait, Some(lease)),
+                Some(r) => {
+                    r.settle_owners(db.name(), from)?;
+                    c.acquire_owner(holder, wait, Some(lease))
+                }
+                None => c.acquire_owner(holder, wait, Some(lease)),
             }
         };
         // Kept from then on: this fails once the cube is not the move's any

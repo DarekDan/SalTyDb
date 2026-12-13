@@ -167,35 +167,15 @@ pub(super) struct WireAxis {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct WireCell {
-    pub(super) value: CellValue,
-    pub(super) is_null: bool,
-    pub(super) coords: Option<Vec<ElementId>>,
-    pub(super) consolidated: bool,
-    pub(super) calculated: bool,
-    #[serde(default)]
-    pub(super) rule_derived: bool,
-    #[serde(default)]
-    pub(super) picklist: Option<Vec<String>>,
-    pub(super) format_string: String,
-    #[serde(default)]
-    pub(super) hidden: bool,
-    #[serde(default)]
-    pub(super) restricted: bool,
-    #[serde(default)]
-    pub(super) annotated: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct WireCellset {
     pub(super) database: Option<String>,
     pub(super) cube: String,
     pub(super) axes: Vec<WireAxis>,
-    pub(super) cells: Vec<WireCell>,
-    #[serde(default)]
+    /// The result's columns as they are: written out and read back without
+    /// a cell put together on either side.
+    pub(super) cells: mdx::Cells,
     pub(super) cell_properties: Option<Vec<String>>,
     /// The positions of the shards it was read of (see `Msg::ReadCells`).
-    #[serde(default)]
     pub(super) positions: Vec<(u32, u64)>,
 }
 
@@ -234,23 +214,7 @@ impl From<CellsetResult> for WireCellset {
                     }
                 })
                 .collect(),
-            cells: r
-                .cells
-                .iter()
-                .map(|c| WireCell {
-                    value: c.value,
-                    is_null: c.is_null,
-                    coords: c.coords.map(|c| c.to_vec()),
-                    consolidated: c.consolidated,
-                    calculated: c.calculated,
-                    rule_derived: c.rule_derived,
-                    picklist: c.picklist.map(|p| *p),
-                    format_string: c.format_string.to_string(),
-                    hidden: c.hidden,
-                    restricted: c.restricted,
-                    annotated: c.annotated,
-                })
-                .collect(),
+            cells: r.cells,
         }
     }
 }
@@ -284,30 +248,74 @@ impl WireCellset {
                 .ok_or_else(|| io_err("an axis of a result from another node names members it does not carry"))?;
             axes.push(AxisResult { hierarchies, tuples });
         }
-        let cells = self
-            .cells
-            .into_iter()
-            .map(|c| CellResult {
-                value: c.value,
-                is_null: c.is_null,
-                coords: c.coords.map(Into::into),
-                consolidated: c.consolidated,
-                calculated: c.calculated,
-                rule_derived: c.rule_derived,
-                picklist: c.picklist.map(Box::new),
-                format_string: c.format_string.into(),
-                hidden: c.hidden,
-                restricted: c.restricted,
-                annotated: c.annotated,
-            })
-            .collect();
         Ok(CellsetResult {
             flags_pending: false,
             database: self.database,
             cube: self.cube,
             axes,
-            cells,
+            cells: self.cells,
             cell_properties: self.cell_properties,
         })
+    }
+}
+
+/// Places of cells, one after another, `width` ids each: one block for a
+/// read of any number of cells, not one a cell.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Addresses {
+    pub(super) width: u32,
+    pub(super) ids: Vec<ElementId>,
+}
+
+impl Addresses {
+    /// The places of one cube's cells (as many ids each).
+    pub(super) fn of(rows: &[Vec<ElementId>]) -> Result<Addresses> {
+        let width = rows.first().map_or(0, Vec::len);
+        if rows.iter().any(|r| r.len() != width) {
+            return Err(Error::invalid("cells of one read have different numbers of coordinates"));
+        }
+        let mut ids = Vec::with_capacity(rows.len() * width);
+        for r in rows {
+            ids.extend_from_slice(r);
+        }
+        Ok(Addresses { width: width as u32, ids })
+    }
+
+    /// The places as rows (borrowed).
+    pub(super) fn rows(&self) -> Result<Vec<&[ElementId]>> {
+        let width = self.width as usize;
+        if self.ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if width == 0 || !self.ids.len().is_multiple_of(width) {
+            return Err(io_err("places of cells from another node are cut short"));
+        }
+        Ok(self.ids.chunks_exact(width).collect())
+    }
+
+    /// Leaves as places and numbers (`width` ids each).
+    pub(super) fn split(leaves: Vec<(Vec<ElementId>, f64)>, width: usize) -> Result<(Addresses, Vec<f64>)> {
+        let mut ids = Vec::with_capacity(leaves.len() * width);
+        let mut values = Vec::with_capacity(leaves.len());
+        for (k, v) in leaves {
+            if k.len() != width {
+                return Err(Error::WrongArity { expected: width, got: k.len() });
+            }
+            ids.extend_from_slice(&k);
+            values.push(v);
+        }
+        Ok((Addresses { width: width as u32, ids }, values))
+    }
+
+    /// The leaves these are the places of, with their numbers.
+    pub(super) fn zip(self, values: Vec<f64>) -> Result<Vec<(Vec<ElementId>, f64)>> {
+        let width = self.width as usize;
+        if width.checked_mul(values.len()) != Some(self.ids.len()) {
+            return Err(io_err("leaves from another node are cut short"));
+        }
+        if width == 0 {
+            return Ok(values.into_iter().map(|v| (Vec::new(), v)).collect());
+        }
+        Ok(self.ids.chunks_exact(width).map(<[_]>::to_vec).zip(values).collect())
     }
 }

@@ -226,6 +226,9 @@ impl Transaction<'_> {
                 }
             }
             _ => {
+                if let Some(r) = &remote {
+                    r.settle_owners(self.db.name(), c.shard())?;
+                }
                 c.acquire_owner_watched(self.id, wait, None, Some(&self.db.waits))?;
                 self.owned.push(c.clone());
             }

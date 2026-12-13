@@ -29,13 +29,98 @@ impl Msg {
     }
 }
 
+/// Messages up to this size are written out whole before they are sent
+/// (one write); a larger one is sent as it is written out.
+pub(super) const WHOLE_FRAME: usize = 1 << 20;
+
+/// Bytes kept until there are more than `max`.
+struct Capped(Vec<u8>, usize);
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > self.1 {
+            return Err(std::io::Error::other(Capped::FULL));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Capped {
+    const FULL: &str = "longer than a whole frame";
+}
+
+/// Counts bytes written.
+struct Counted(usize);
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes a message as a frame. One of up to [`WHOLE_FRAME`] bytes is
+/// written out and sent whole; a larger one (cells of a query, a page of a
+/// cube) is written out twice, once to count its bytes for the frame's
+/// length and once onto the connection as it goes, so that it is never
+/// held as bytes beside itself.
 pub(super) fn write_msg(s: &mut Wire, msg: &Msg) -> Result<()> {
-    let mut buf = vec![0u8; 4];
-    ciborium::into_writer(msg, &mut buf).map_err(io_err)?;
-    let len = u32::try_from(buf.len() - 4).map_err(|_| io_err("message too large"))?;
-    buf[..4].copy_from_slice(&len.to_le_bytes());
-    s.write_all(&buf).map_err(io_err)?;
-    s.flush().map_err(io_err)
+    write_frame(s, msg, WHOLE_FRAME)
+}
+
+pub(super) fn write_frame<T: Serialize, W: Write>(s: &mut W, msg: &T, whole: usize) -> Result<()> {
+    let mut buf = Capped(vec![0u8; 4], whole.saturating_add(4));
+    match ciborium::into_writer(msg, &mut buf) {
+        Ok(()) => {
+            let len = u32::try_from(buf.0.len() - 4).map_err(|_| io_err("message too large"))?;
+            buf.0[..4].copy_from_slice(&len.to_le_bytes());
+            s.write_all(&buf.0).map_err(io_err)?;
+            return s.flush().map_err(io_err);
+        }
+        Err(ciborium::ser::Error::Io(e)) if e.to_string() == Capped::FULL => {}
+        Err(e) => return Err(io_err(e)),
+    }
+    drop(buf);
+    let mut counted = Counted(0);
+    ciborium::into_writer(msg, &mut counted).map_err(io_err)?;
+    let len = u32::try_from(counted.0)
+        .ok()
+        .filter(|l| *l as usize <= MAX_FRAME)
+        .ok_or_else(|| io_err("message too large"))?;
+    let mut out = std::io::BufWriter::with_capacity(64 << 10, Passed { inner: s, written: 0 });
+    out.write_all(&len.to_le_bytes()).map_err(io_err)?;
+    ciborium::into_writer(msg, &mut out).map_err(io_err)?;
+    out.flush().map_err(io_err)?;
+    let written = out.get_ref().written;
+    if written != counted.0 + 4 {
+        // (The connection is out of step now: the caller drops it.)
+        return Err(io_err("a message was written out at another length than counted"));
+    }
+    Ok(())
+}
+
+/// A writer that counts what it passes on.
+struct Passed<'a, W> {
+    inner: &'a mut W,
+    written: usize,
+}
+
+impl<W: Write> Write for Passed<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 pub(super) fn read_frame_body(s: &mut Wire, len_bytes: [u8; 4]) -> Result<Msg> {
@@ -186,9 +271,72 @@ pub(super) fn read_frame_within(s: &mut Wire, len_bytes: [u8; 4], max: usize) ->
     if len > max {
         return Err(io_err("frame too large"));
     }
-    let mut buf = vec![0u8; len];
-    s.read_exact(&mut buf).map_err(io_err)?;
-    ciborium::from_reader(&buf[..]).map_err(io_err)
+    // (A read timeout on the connection, as on a handshake, fails the read
+    // as it did when the frame was read whole: a peer that stops halfway
+    // through a frame does not hold the thread for good.)
+    decode_frame(s, len, || Some(io_err("the connection timed out in the middle of a frame")))
+}
+
+/// A frame's body as it arrives, and no further than its length: a
+/// message is decoded from the connection, not from a copy of its bytes.
+/// While nothing arrives `give_up` is asked whether to go on (with a read
+/// timeout on the connection).
+struct Body<'a, R, G> {
+    s: &'a mut R,
+    left: usize,
+    give_up: G,
+    /// Why `give_up` stopped the read.
+    gave_up: Option<Error>,
+}
+
+impl<R: Read, G: FnMut() -> Option<Error>> Read for Body<'_, R, G> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.left);
+        loop {
+            match self.s.read(&mut buf[..n]) {
+                Ok(0) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "connection closed")),
+                Ok(k) => {
+                    self.left -= k;
+                    return Ok(k);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if let Some(stop) = (self.give_up)() {
+                        self.gave_up = Some(stop);
+                        return Err(std::io::Error::other("gave up"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Decodes a message of `len` bytes from the connection as they arrive.
+/// It must take the whole frame: a message that ends early, or does not
+/// decode, fails the read (and the caller drops the connection, which is
+/// out of step with the frames).
+pub(super) fn decode_frame<R: Read, T: serde::de::DeserializeOwned>(
+    s: &mut R,
+    len: usize,
+    give_up: impl FnMut() -> Option<Error>,
+) -> Result<T> {
+    let body = Body { s, left: len, give_up, gave_up: None };
+    let mut r = std::io::BufReader::with_capacity(len.clamp(1, 64 << 10), body);
+    let decoded = ciborium::from_reader(&mut r);
+    let rest = r.buffer().len();
+    let body = r.into_inner();
+    if let Some(e) = body.gave_up {
+        return Err(e);
+    }
+    let msg = decoded.map_err(io_err)?;
+    if rest != 0 || body.left != 0 {
+        return Err(io_err("a frame longer than its message"));
+    }
+    Ok(msg)
 }
 
 pub(super) fn read_msg(s: &mut Wire) -> Result<Msg> {
@@ -265,7 +413,5 @@ pub(super) fn read_reply(s: &mut Wire, mut give_up: impl FnMut() -> Option<Error
     if len > MAX_FRAME {
         return Err(io_err("frame too large"));
     }
-    let mut buf = vec![0u8; len];
-    fill(s, &mut buf, &mut give_up)?;
-    ciborium::from_reader(&buf[..]).map_err(io_err)
+    decode_frame(s, len, give_up)
 }
