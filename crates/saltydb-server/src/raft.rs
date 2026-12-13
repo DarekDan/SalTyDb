@@ -456,7 +456,15 @@ const LOG_FILE: &str = "raft.log";
 /// candidate (two leaders of one term), and a purged index forgotten.
 fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
     match std::fs::read(path) {
-        Ok(b) => Ok(Some(ciborium::from_reader(&b[..]).map_err(io)?)),
+        Ok(b) => ciborium::from_reader(&b[..]).map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{}: the file cannot be read ({e}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
+                    path.display()
+                ),
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
@@ -590,7 +598,21 @@ impl LogStore {
             if reader.read_exact(&mut buf).is_err() || crc32fast::hash(&buf) != crc {
                 break;
             }
-            let entry: Entry<TypeConfig> = ciborium::from_reader(&buf[..]).map_err(io)?;
+            // A frame of zeros (a length and a checksum of zero, as a file
+            // grown and not yet written leaves it) is no entry: damage, cut
+            // away at the tail or refused in the middle as a bad checksum is.
+            if n == 0 {
+                break;
+            }
+            let entry: Entry<TypeConfig> = ciborium::from_reader(&buf[..]).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: the entry at offset {pos} cannot be read ({e}). It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
+                        path.display()
+                    ),
+                )
+            })?;
             offsets.push((entry.log_id.index, pos, 8 + n));
             last_log_id = Some(entry.log_id);
             pos += 8 + n;
@@ -1340,6 +1362,58 @@ mod tests {
             }
         }
         assert!(opened > 0 && opened < 600, "{opened} of 600 opened");
+    }
+
+    /// Frames that pass their length and checksum and are no entry: zeros
+    /// at the end are cut away (a file grown and not written), zeros
+    /// before whole entries refuse the log, and an entry that cannot be
+    /// decoded refuses it naming the file and the place.
+    #[test]
+    fn frames_that_are_no_entries_are_cut_away_or_refused() {
+        let blank = |index: u64| Entry::<TypeConfig> {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+            payload: EntryPayload::Blank,
+        };
+        let written = |dir: &Path| -> Vec<u8> {
+            let log = LogStore::open(dir, SyncMode::Never).unwrap();
+            log.append_entries((1..=3).map(blank)).unwrap();
+            drop(log);
+            std::fs::read(dir.join(LOG_FILE)).unwrap()
+        };
+        let frame = |payload: &[u8]| {
+            let mut f = (payload.len() as u32).to_le_bytes().to_vec();
+            f.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+            f.extend_from_slice(payload);
+            f
+        };
+        // Zeros at the end.
+        let dir = tempfile::tempdir().unwrap();
+        let whole = written(dir.path());
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(&[0; 40]);
+        std::fs::write(dir.path().join(LOG_FILE), bytes).unwrap();
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        assert_eq!(log.inner.lock().last_log_id.map(|l| l.index), Some(3));
+        drop(log);
+        assert_eq!(std::fs::read(dir.path().join(LOG_FILE)).unwrap(), whole, "the zeros are cut away");
+        // Zeros, then whole entries.
+        let dir = tempfile::tempdir().unwrap();
+        let whole = written(dir.path());
+        let mut bytes = vec![0; 8];
+        bytes.extend_from_slice(&whole);
+        std::fs::write(dir.path().join(LOG_FILE), &bytes).unwrap();
+        let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("a log of zeros before entries opened");
+        assert!(why.to_string().contains(LOG_FILE) && why.to_string().contains("offset 0"), "{why}");
+        assert_eq!(std::fs::read(dir.path().join(LOG_FILE)).unwrap(), bytes, "the log is left as it is");
+        // An entry that cannot be decoded.
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = written(dir.path());
+        let at = bytes.len();
+        bytes.extend_from_slice(&frame(&[0xff, 0x13, 0x37]));
+        std::fs::write(dir.path().join(LOG_FILE), &bytes).unwrap();
+        let why = LogStore::open(dir.path(), SyncMode::Never).err().expect("a log with an entry that is none opened");
+        assert!(why.to_string().contains(LOG_FILE) && why.to_string().contains(&format!("offset {at}")), "{why}");
+        assert_eq!(std::fs::read(dir.path().join(LOG_FILE)).unwrap(), bytes, "the log is left as it is");
     }
 
     /// A snapshot built on this node is not made current over a later one

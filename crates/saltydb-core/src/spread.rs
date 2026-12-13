@@ -384,7 +384,18 @@ pub fn stored_leaves(model: &Model, cube: &Cube, under: &[ElementId]) -> Result<
     if under.len() != dims.len() {
         return Err(Error::WrongArity { expected: dims.len(), got: under.len() });
     }
+    known(&dims, under)?;
     Ok(scan_region(cube, &leaf_region(&dims, under)))
+}
+
+/// Every element of a place one its dimension has (a place asked for by a
+/// peer may name ids out of range or of removed elements): not found, as
+/// cells read by such ids are.
+fn known(dims: &[Arc<Dimension>], under: &[ElementId]) -> Result<()> {
+    match dims.iter().zip(under).find(|(d, e)| d.element(**e).is_none()) {
+        Some((_, e)) => Err(Error::not_found("Element", format!("#{e}"))),
+        None => Ok(()),
+    }
 }
 
 /// The leaves beneath a cell, by dimension: sorted ids.
@@ -435,6 +446,9 @@ pub fn stored_leaves_many(
     let dims = model.cube_dimensions(cube)?;
     if let Some(u) = unders.iter().find(|u| u.len() != dims.len()) {
         return Err(Error::WrongArity { expected: dims.len(), got: u.len() });
+    }
+    for u in unders {
+        known(&dims, u)?;
     }
     let regions: Vec<Vec<Vec<ElementId>>> = unders.iter().map(|u| leaf_region(&dims, u)).collect();
     let size = |r: &[Vec<ElementId>]| r.iter().fold(1u128, |a, ids| a.saturating_mul(ids.len() as u128));

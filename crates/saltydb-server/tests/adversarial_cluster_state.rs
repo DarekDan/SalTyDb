@@ -1953,6 +1953,29 @@ fn a_shard_consensus_log_cut_in_its_last_entry_is_repaired() {
     );
 }
 
+/// Hazard: a consensus log whose last entry reads as zeros (a file grown
+/// by the system and not yet written when the node stopped: a length and a
+/// checksum of zero pass for an empty entry). The zeros are a write cut
+/// short: the node cuts them away and gets the entry again, as for a last
+/// entry half written.
+#[test]
+fn a_shard_consensus_log_ending_in_zeros_is_repaired() {
+    damaged(
+        2,
+        0,
+        Expect::Repairs,
+        |_| {},
+        |folder| {
+            let log = raft_log(folder, "shard-0");
+            let mut bytes = std::fs::read(&log).unwrap();
+            let (at, len) = *frames(&log).last().unwrap();
+            bytes[at..at + len].fill(0);
+            bytes.extend_from_slice(&[0; 64]);
+            std::fs::write(&log, bytes).unwrap();
+        },
+    );
+}
+
 /// Hazard: as above for the catalog's consensus log, on the node that led
 /// the catalog.
 #[test]
@@ -2828,7 +2851,6 @@ fn consensus_messages_of_an_old_term_change_nothing() {
 /// a deposed leader, with the old position it had committed, must not put
 /// the copy back in touch.
 #[test]
-#[ignore = "finding: a heartbeat of an old term, refused by the consensus, still counts as word from the leader: a copy out of touch serves reads again"]
 fn a_refused_heartbeat_of_an_old_term_is_no_word_from_the_leader() {
     let mut t = three(1);
     {
@@ -2951,7 +2973,6 @@ fn clocks_are_compared_with_a_node_down() {
 /// Each is answered (an error, or no leaves), as cells asked for with
 /// such elements are, and the connection answers the next request.
 #[test]
-#[ignore = "finding: a peer asking for the leaves under element ids a dimension does not have panics the thread serving it (index out of bounds); it gets no answer"]
 fn leaves_asked_for_under_elements_that_do_not_exist_are_answered() {
     let t = three(1);
     let n = t.refs();
@@ -3021,7 +3042,6 @@ fn start_after(damage: impl FnOnce(&Path)) -> Result<(), String> {
 /// cannot be read stops the start; the refusal names the file, as the
 /// refusals of a damaged log or checkpoint do.
 #[test]
-#[ignore = "finding: the refusal to start on a vote file that cannot be read names neither the file nor the group"]
 fn the_refusal_of_a_vote_that_cannot_be_read_names_the_file() {
     let said = start_after(|folder| {
         std::fs::write(folder.join("raft").join("shard-0").join("vote"), [0xff, 0x00, 0xff, 0x13, 0x37]).unwrap();
@@ -3035,7 +3055,6 @@ fn the_refusal_of_a_vote_that_cannot_be_read_names_the_file() {
 /// log (a length and a checksum of zero pass for an empty entry): the
 /// refusal names the log, as that of a byte changed in its middle does.
 #[test]
-#[ignore = "finding: an entry of zeros in a consensus log is refused with a bare decoding error that names neither the file nor the place"]
 fn the_refusal_of_a_consensus_log_with_an_entry_of_zeros_names_the_file() {
     let said = start_after(|folder| {
         let log = raft_log(folder, "shard-0");

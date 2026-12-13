@@ -281,6 +281,13 @@ same holds for a consensus group's log). A tail that is cut because its bytes ar
 because it is short, is kept beside the segment as `<segment>.damaged`; these files are not
 read again and can be removed once looked at.
 
+In a consensus group's log a frame of zeros (a length and a checksum of zero, as a file grown and
+not yet written leaves it) is no entry: zeros at the end are cut away as a write cut short is,
+zeros before whole entries stop the start. An entry that passes its checksum and cannot be read,
+or a vote or purged-position file that cannot be read, stops the start too; every such refusal
+names the file (and, in a log, the offset) and what to do: remove the node's data folder to have
+it join again from a snapshot.
+
 A data folder is opened by one server at a time: the file `database.lock` in it is locked while
 the database is open (the system lets it go when the process ends, however it ends), and a second
 server started on the folder does not open it. A database that is shut down takes no more changes.

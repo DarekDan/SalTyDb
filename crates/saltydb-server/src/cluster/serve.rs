@@ -327,11 +327,20 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
     Ok(match msg {
         Msg::Append { db, group, req } => {
             let raft = raft_for(registry, cluster, &db, group)?;
-            if let Some(c) = req.leader_commit {
-                cluster.contact.lock().insert((db.clone(), group), (Instant::now(), c.index));
-            }
+            // Word from the leader only once the consensus has taken the
+            // request as its leader's (a heartbeat of an old term, refused
+            // with a higher vote, is not): taken as sent when it came, and
+            // the position committed never lowered by a late one.
+            let (came, commit) = (Instant::now(), req.leader_commit);
             match cluster.run(async move { raft.append_entries(req).await })? {
-                Ok(r) => Msg::AppendOk(r),
+                Ok(r) => {
+                    if let Some(c) = commit.filter(|_| !matches!(r, AppendEntriesResponse::HigherVote(_))) {
+                        let mut contact = cluster.contact.lock();
+                        let kept = contact.entry((db.clone(), group)).or_insert((came, c.index));
+                        *kept = (kept.0.max(came), kept.1.max(c.index));
+                    }
+                    Msg::AppendOk(r)
+                }
                 Err(e) => return Err(io_err(e)),
             }
         }

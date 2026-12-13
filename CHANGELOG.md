@@ -50,6 +50,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Asynchronous requests: the `Location` of a `202` counts the slashes of the address as sent, so a key with a `/` in it (quoted, or as `%2F`) no longer leads one level too high, to a `404`.
 - Asynchronous requests: results of 1 KB or more go compressed to clients that take it (`CompressResponses`), in either form, as the answer given at once does.
 - Asynchronous requests: a job deleted while it runs holds its place until its work ends: deleting running jobs let any number run at once past `MaxAsyncJobs`.
+- Cluster: a heartbeat of an old term, which the consensus refuses, counted as word from the shard's leader, so a copy out of touch with it served reads again for a second; only an append the consensus takes counts now, and a late one no longer lowers the position recorded as committed.
+- Cluster: a peer asking for the leaves under element ids a dimension does not have (out of range or removed) panicked the thread serving it, which closed the connection unanswered; it is answered not found, as cells read by such ids are.
+- Cluster: the refusal to start on a vote or purged-position file that cannot be read gave a bare decoding error; it names the file and what to do, as that of a damaged consensus log does.
+- Cluster: a frame of zeros in a consensus log passed its length and checksum and refused the start with a bare decoding error; zeros at the end are cut away as a write cut short is, zeros before whole entries refuse the log naming the file and the offset, as does an entry that cannot be decoded.
 
 ### Changed
 
