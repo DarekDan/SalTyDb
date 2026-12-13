@@ -35,6 +35,7 @@ pub(crate) use render::*;
 use writes::*;
 pub(crate) use writes::{bind_path, refuse_signs};
 
+#[derive(Clone)]
 pub enum Body {
     Json(Value),
     Text(String),
@@ -47,6 +48,54 @@ pub enum Body {
     Stream(Arc<dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()> + Send + Sync>),
 }
 
+impl Body {
+    /// The `Content-Type` a body is sent with in a reply of `status` (as the
+    /// reference server sends it).
+    pub fn content_type(&self, status: u16) -> Option<&'static str> {
+        match self {
+            Body::Json(_) if status >= 400 => Some("application/json; charset=utf-8"),
+            Body::Json(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
+            Body::Text(_) => Some("text/plain; charset=utf-8"),
+            Body::Xml(_) => Some("application/xml; charset=utf-8"),
+            Body::Bytes(_) => Some("application/octet-stream"),
+            Body::Stream(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
+            Body::Empty => None,
+        }
+    }
+
+    /// The body's bytes, copied.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Body::Json(v) => serde_json::to_vec(v).unwrap_or_default(),
+            Body::Text(t) | Body::Xml(t) => t.clone().into_bytes(),
+            Body::Bytes(b) => b.clone(),
+            Body::Empty => Vec::new(),
+            Body::Stream(f) => {
+                let mut out = Vec::new();
+                let _ = f(&mut out);
+                out
+            }
+        }
+    }
+
+    /// The body's bytes, taken: text and bytes are moved, not copied, and a
+    /// JSON tree is let go once it is written.
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Body::Json(v) => serde_json::to_vec(&v).unwrap_or_default(),
+            Body::Text(t) | Body::Xml(t) => t.into_bytes(),
+            Body::Bytes(b) => b,
+            Body::Empty => Vec::new(),
+            Body::Stream(f) => {
+                let mut out = Vec::new();
+                let _ = f(&mut out);
+                out
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Reply {
     pub status: u16,
     pub body: Body,
@@ -112,15 +161,7 @@ impl Reply {
 
     /// The `Content-Type` this reply is sent with (as the reference server sends it).
     pub fn content_type(&self) -> Option<&'static str> {
-        match &self.body {
-            Body::Json(_) if self.status >= 400 => Some("application/json; charset=utf-8"),
-            Body::Json(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
-            Body::Text(_) => Some("text/plain; charset=utf-8"),
-            Body::Xml(_) => Some("application/xml; charset=utf-8"),
-            Body::Bytes(_) => Some("application/octet-stream"),
-            Body::Stream(_) => Some("application/json; odata.metadata=minimal; odata.streaming=true; charset=utf-8"),
-            Body::Empty => None,
-        }
+        self.body.content_type(self.status)
     }
 
     /// The same reply with a streamed body produced into memory (where the
@@ -138,17 +179,7 @@ impl Reply {
 
     /// Serialized body bytes.
     pub fn body_bytes(&self) -> Vec<u8> {
-        match &self.body {
-            Body::Json(v) => serde_json::to_vec(v).unwrap_or_default(),
-            Body::Text(t) | Body::Xml(t) => t.clone().into_bytes(),
-            Body::Bytes(b) => b.clone(),
-            Body::Empty => Vec::new(),
-            Body::Stream(f) => {
-                let mut out = Vec::new();
-                let _ = f(&mut out);
-                out
-            }
-        }
+        self.body.to_bytes()
     }
 }
 
@@ -1977,7 +2008,7 @@ fn get_collection(model: &Arc<Model>, parent: Option<Node>, name: &str, call: &C
         out.insert("@odata.count".into(), total.into());
     }
     let shown = total.saturating_sub(opts.skip.unwrap_or(0)).min(opts.top.unwrap_or(usize::MAX));
-    let reply = if written_as_sent(model, &items, shown, opts) {
+    let reply = if written_as_sent(model, &items, shown, opts) || list_written_as_sent(&items, opts) {
         stream_items(model, items, opts, Value::Object(out))?
     } else {
         out.insert("value".into(), Value::Array(render_filtered(model, &items, opts)?));
@@ -2394,48 +2425,12 @@ fn bound_function(
             if begin >= total || end >= total {
                 return Err(bad_request("GetPartition: Begin and End must be ordinals of cells of the cellset."));
             }
-            let coords = |mut o: usize| -> Vec<usize> {
-                sizes
-                    .iter()
-                    .map(|s| {
-                        let c = o % s;
-                        o /= s;
-                        c
-                    })
-                    .collect()
-            };
-            let (b, e) = (coords(begin), coords(end));
-            let lo: Vec<usize> = b.iter().zip(&e).map(|(x, y)| *x.min(y)).collect();
-            let hi: Vec<usize> = b.iter().zip(&e).map(|(x, y)| *x.max(y)).collect();
-            let mut ordinals = Vec::new();
-            let mut at = lo.clone();
-            'cells: loop {
-                let (mut ordinal, mut stride) = (0, 1);
-                for (c, s) in at.iter().zip(&sizes) {
-                    ordinal += c * stride;
-                    stride *= s;
-                }
-                ordinals.push(ordinal);
-                // The next cell of the box, the first axis fastest.
-                let mut axis = 0;
-                loop {
-                    if axis == at.len() {
-                        break 'cells;
-                    }
-                    if at[axis] < hi[axis] {
-                        at[axis] += 1;
-                        break;
-                    }
-                    at[axis] = lo[axis];
-                    axis += 1;
-                }
-            }
+            let cells = cells::CellBox::between(&sizes, begin, end);
             let ctx =
                 format!("{prefix}$metadata#Cellsets{}/Cells{}", key(&cs.id), select_expand_context("Cell", opts, 0));
             if !opts.expand.is_empty() {
-                let value = ordinals
-                    .iter()
-                    .map(|o| render_entity(model, &Node::Cell(cs.clone(), *o), opts))
+                let value = (0..cells.len())
+                    .map(|k| render_entity(model, &Node::Cell(cs.clone(), cells.ordinal(k)), opts))
                     .collect::<R<Vec<Value>>>()?;
                 return Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })));
             }
@@ -2449,7 +2444,7 @@ fn bound_function(
             let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
                 w.write_all(&head[..head.len() - 1])?;
                 w.write_all(b",\"value\":[")?;
-                write_cells_picked(w, &model, &cs, &opts, 0, ordinals.len(), Some(&ordinals))?;
+                write_cells_picked(w, &model, &cs, &opts, 0, cells.len(), Some(cells::Pick::Within(&cells)))?;
                 w.write_all(b"]}")
             };
             Ok(Reply::new(200, Body::Stream(Arc::new(write))))

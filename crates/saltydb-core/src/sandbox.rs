@@ -90,6 +90,9 @@ struct Seen {
 struct SandboxCube {
     cube: String,
     batches: Vec<Arc<Vec<CellWrite>>>,
+    /// No cell is in two of the batches: each holds its cells' latest
+    /// values (one batch, or the pieces of a checkpoint image).
+    distinct: bool,
     /// The overlay built over a base cube. Model snapshots share it: it is
     /// brought up to date by whoever reads through it next.
     overlay: Arc<parking_lot::Mutex<Option<Overlay>>>,
@@ -177,12 +180,21 @@ impl Sandbox {
     /// `changes`, a cube at a time.
     pub(crate) fn each_cube_changes(
         &self,
-        mut each: impl FnMut(&str, Vec<CellWrite>) -> crate::Result<()>,
+        mut each: impl FnMut(&str, &[CellWrite]) -> crate::Result<()>,
     ) -> crate::Result<()> {
         for c in self.contents().cubes.values() {
+            // Batches no cell is in twice are given as they are (a list of
+            // the latest of every cell was made for every cube at every
+            // checkpoint: memory audit 18).
+            if c.distinct || c.batches.len() == 1 {
+                for cells in c.batches.iter().filter(|b| !b.is_empty()) {
+                    each(&c.cube, cells)?;
+                }
+                continue;
+            }
             let cells = c.latest();
             if !cells.is_empty() {
-                each(&c.cube, cells)?;
+                each(&c.cube, &cells)?;
             }
         }
         Ok(())
@@ -222,6 +234,12 @@ impl Sandbox {
     /// was written before go on with that).
     pub(crate) fn write(&self, cube: &str, cells: Vec<CellWrite>) {
         self.writer().write(cube, cells);
+    }
+
+    /// Writes cells none of which the sandbox holds for the cube yet (the
+    /// pieces of a checkpoint image: each cell once).
+    pub(crate) fn write_distinct(&self, cube: &str, cells: Vec<CellWrite>) {
+        self.writer().put(cube, cells, true);
     }
 
     /// The sandbox held for writes: its writers take turns, so what they
@@ -294,6 +312,11 @@ pub(crate) struct Writer<'a>(parking_lot::MutexGuard<'a, State>);
 
 impl Writer<'_> {
     pub(crate) fn write(&mut self, cube: &str, cells: Vec<CellWrite>) {
+        self.put(cube, cells, false);
+    }
+
+    /// `write`; `distinct`: no cell of `cells` is in the cube's batches.
+    fn put(&mut self, cube: &str, cells: Vec<CellWrite>, distinct: bool) {
         let state = &mut *self.0;
         state.revision += 1;
         if cells.is_empty() {
@@ -303,11 +326,16 @@ impl Writer<'_> {
             .cubes
             .entry(NameKey::new(cube))
             .or_insert_with(|| SandboxCube { cube: cube.to_string(), ..Default::default() });
+        entry.distinct = distinct && (entry.distinct || entry.batches.is_empty());
         entry.batches.push(Arc::new(cells));
         if entry.batches.len() > MAX_BATCHES {
             // One batch with every cell once; the overlay starts over.
-            *entry =
-                SandboxCube { cube: entry.cube.clone(), batches: vec![Arc::new(entry.latest())], ..Default::default() };
+            *entry = SandboxCube {
+                cube: entry.cube.clone(),
+                batches: vec![Arc::new(entry.latest())],
+                distinct: true,
+                ..Default::default()
+            };
         }
     }
 }

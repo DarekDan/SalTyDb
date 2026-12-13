@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use saltydb_core::Database;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::odata::percent_decode;
 use crate::rest::{dispatch, Body, Reply, Request};
@@ -300,8 +300,8 @@ pub fn execute(
                 let end = i + subs[i..].iter().take_while(|s| s.group.is_none() && independent_read(s)).count();
                 if end > i + 1 && readers > 1 {
                     let replies = run_reads(db, svc, &subs[i..end], service_roots, &outcomes, readers, &budget);
-                    for (sub, reply) in subs[i..end].iter().zip(&replies) {
-                        record(&mut outcomes, &sub.id, reply);
+                    for (sub, reply) in subs[i..end].iter().zip(replies) {
+                        record(&mut outcomes, &sub.id, &reply);
                         responses.push(response_json(sub, reply));
                     }
                     i = end;
@@ -313,7 +313,7 @@ pub fn execute(
                     None => run(&mut db.clone(), svc, sub, service_roots, &outcomes, &budget),
                 };
                 record(&mut outcomes, &sub.id, &reply);
-                responses.push(response_json(sub, &reply));
+                responses.push(response_json(sub, reply));
                 i += 1;
             }
             Some(g) => {
@@ -321,8 +321,8 @@ pub fn execute(
                 let group = &subs[i..end];
                 let replies = run_group(db, svc, group, service_roots, &outcomes, &budget);
                 let group_status = replies.iter().map(|r| r.status).max().unwrap_or(200);
-                for (sub, reply) in group.iter().zip(&replies) {
-                    record(&mut outcomes, &sub.id, reply);
+                for (sub, reply) in group.iter().zip(replies) {
+                    record(&mut outcomes, &sub.id, &reply);
                     responses.push(response_json(sub, reply));
                 }
                 outcomes.insert(g, (if group_status >= 400 { group_status } else { 200 }, None));
@@ -330,14 +330,11 @@ pub fn execute(
             }
         }
     }
-    // Small bodies: one value, as ever.
-    if responses.iter().all(|(_, streamed)| streamed.is_none()) {
-        let responses: Vec<Value> = responses.into_iter().map(|(head, _)| head).collect();
-        return Reply::json(200, json!({ "responses": responses }));
-    }
-    // Large (streamed) bodies were produced as bytes by the requests that
-    // read them: they are written into the answer as they are, not parsed
-    // into values and written out again.
+    // Written out as the answer is sent, a response at a time (not put into
+    // one tree and written out as text beside it); large (streamed) bodies
+    // were produced as bytes by the requests that read them and are written
+    // into the answer as they are, not parsed into values and written out
+    // again.
     Reply::new(
         200,
         Body::Stream(Arc::new(move |w| {
@@ -346,11 +343,11 @@ pub fn execute(
                 if i > 0 {
                     w.write_all(b",")?;
                 }
-                let mut head = serde_json::to_vec(head).map_err(std::io::Error::other)?;
                 match streamed {
-                    None => w.write_all(&head)?,
+                    None => serde_json::to_writer(&mut *w, head).map_err(std::io::Error::other)?,
                     Some(body) => {
                         // `{...}` becomes `{...,"body":<bytes>}`.
+                        let mut head = serde_json::to_vec(head).map_err(std::io::Error::other)?;
                         head.pop();
                         w.write_all(&head)?;
                         w.write_all(b",\"body\":")?;
@@ -481,7 +478,7 @@ fn run_group(
                 .enumerate()
                 .map(|(i, _)| {
                     if i == at {
-                        Reply { headers: error.headers.clone(), ..Reply::new(error.status, clone_body(&error.body)) }
+                        Reply { headers: error.headers.clone(), ..Reply::new(error.status, error.body.clone()) }
                     } else {
                         Reply::error(
                             424,
@@ -496,20 +493,9 @@ fn run_group(
             Ok(_) => replies,
             Err(e) => {
                 let r = Reply::from(e);
-                group.iter().map(|_| Reply::new(r.status, clone_body(&r.body))).collect()
+                group.iter().map(|_| Reply::new(r.status, r.body.clone())).collect()
             }
         },
-    }
-}
-
-fn clone_body(b: &Body) -> Body {
-    match b {
-        Body::Json(v) => Body::Json(v.clone()),
-        Body::Text(t) => Body::Text(t.clone()),
-        Body::Xml(x) => Body::Xml(x.clone()),
-        Body::Bytes(b) => Body::Bytes(b.clone()),
-        Body::Empty => Body::Empty,
-        Body::Stream(f) => Body::Stream(f.clone()),
     }
 }
 
@@ -627,7 +613,7 @@ fn run(
 
 /// `{"id", "status", "headers"?, "body"?}` as the reference server returns it;
 /// a streamed body is returned beside it, to be written as it is.
-fn response_json(sub: &Sub, reply: &Reply) -> (Value, Option<Streamed>) {
+fn response_json(sub: &Sub, reply: Reply) -> (Value, Option<Streamed>) {
     let mut m = Map::new();
     m.insert("id".into(), sub.id.clone().into());
     if let Some(g) = &sub.group {
@@ -650,24 +636,26 @@ fn response_json(sub: &Sub, reply: &Reply) -> (Value, Option<Streamed>) {
         }
         _ => {}
     }
-    for (k, v) in &reply.headers {
-        headers.insert(k.to_ascii_lowercase(), v.clone().into());
+    for (k, v) in reply.headers {
+        headers.insert(k.to_ascii_lowercase(), v.into());
     }
     if !headers.is_empty() {
         m.insert("headers".into(), Value::Object(headers));
     }
+    // (The body is moved out of the reply, not copied.)
     let mut streamed = None;
-    match &reply.body {
+    match reply.body {
         Body::Json(v) => {
-            m.insert("body".into(), v.clone());
+            m.insert("body".into(), v);
         }
         Body::Text(t) | Body::Xml(t) => {
-            m.insert("body".into(), t.clone().into());
+            m.insert("body".into(), t.into());
         }
         Body::Bytes(b) => {
-            m.insert("body".into(), String::from_utf8_lossy(b).to_string().into());
+            let text = String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            m.insert("body".into(), text.into());
         }
-        Body::Stream(produce) => streamed = Some(produce.clone()),
+        Body::Stream(produce) => streamed = Some(produce),
         Body::Empty => {}
     }
     (Value::Object(m), streamed)

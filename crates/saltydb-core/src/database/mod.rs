@@ -818,6 +818,12 @@ impl Database {
         self.audit.read(keep)
     }
 
+    /// Gives every entry of the audit log to `visit`, oldest first, as it
+    /// is read, until `visit` answers false.
+    pub fn audit_log_each(&self, visit: impl FnMut(crate::audit::AuditEntry) -> bool) {
+        self.audit.each(visit)
+    }
+
     /// The database as shared, while it is open.
     pub fn shared(&self) -> Option<Arc<Database>> {
         self.this.get().and_then(std::sync::Weak::upgrade)

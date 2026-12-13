@@ -1628,7 +1628,8 @@ impl Assembling {
             Piece::SandboxCells(cube, cells) => {
                 let (sandbox, _) =
                     self.sandbox.as_mut().ok_or_else(|| Error::Stored("image: cells before their sandbox".into()))?;
-                sandbox.write(&cube, cells);
+                // (An image holds each cell of a sandbox's cube once.)
+                sandbox.write_distinct(&cube, cells);
             }
             Piece::PrivateViews(views) => self.data.private_views.push(views),
             Piece::PrivateSubsets(subsets) => self.data.private_subsets.push(subsets),

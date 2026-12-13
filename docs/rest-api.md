@@ -19,10 +19,11 @@ Service root: `/api/v1/` (default database) or `/{Database}/api/v1/`.
 * Errors use TM1 status codes and error codes: `{"error":{"code":"278","message":"..."}}`.
   See [tm1-compatibility.md](tm1-compatibility.md) for the full table.
 * Every write is one atomic, durable transaction: if any part fails, nothing is applied.
-* Large responses are streamed (chunked transfer encoding; the whole JSON body is never held in
-  memory): collections returning 50,000 or more entities (after `$filter`, `$skip` and `$top`),
-  a single entity or collection whose expansions, at any depth, return that many (e.g.
-  `Dimensions('d')?$expand=Hierarchies($expand=Elements)`), and cellsets with more than 100,000 cells (see [mdx.md](mdx.md)).
+* Collections without expansions are streamed (chunked transfer encoding; the whole JSON body
+  is never held in memory) whatever their length, views and the compact format excepted; other
+  collections from 50,000 entities on (after `$filter`, `$skip` and `$top`). So are a single entity
+  or collection whose expansions, at any depth, return that many (e.g.
+  `Dimensions('d')?$expand=Hierarchies($expand=Elements)`), and cellsets with more than 100,000 cells (see [mdx.md](mdx.md)); a cellset's long axes are written as it is sent too.
 
 ## Query options
 
@@ -487,7 +488,7 @@ Administrators only. `$filter`, `$orderby`, `$top`, `$skip` and `$count` apply.
 | --- | --- |
 | `GET TransactionLogEntries` | The cell changes still in the write-ahead logs (since the last checkpoint), with only what a log record holds: `LSN`, `Shard` (for a shard's log), `TimeStamp` (to the microsecond), `Cube`, `Tuple` (element names), and `NewValue`, or `Increment` for an amount added, and `User`: who made the change (left out for changes made by no user, and for records of releases before 0.9.0-beta.11). `OldValue`, what the cell held before the change, where the write logged it (`Engine.LogOldValues`; writes of one process run to one cell are one change, from the value before the run to the value it left). No transaction log is kept beside the write-ahead log. Pull deltas with `$filter=TimeStamp gt '...'`; a query that would gather more than 1,000,000 entries asks for a narrower `$filter` |
 | `GET AuditLogEntries` | Model changes, sign-ins and sign-outs, programs started by processes, when `Engine.AuditLog` is on (the default): `ID`, `TimeStamp`, `UserName`, `Description`, `ObjectType`, `ObjectName` |
-| `GET MessageLogEntries` | The server's event log: `ID`, `ThreadID` and `SessionID` (0), `Level`, `TimeStamp`, `Logger` (the module), `Message`. The latest 100,000 entries (an `ID` is the entry's place in the whole log); older ones are in the log's files |
+| `GET MessageLogEntries` | The server's event log: `ID`, `ThreadID` and `SessionID` (0), `Level`, `TimeStamp`, `Logger` (the module), `Message`. The entries of the latest 100,000 lines (an `ID` is the entry's line in the whole log, from 0); older ones are in the log's files |
 | `GET Loggers`, `PATCH Loggers('SalTyDB.Process') {"Level": "Debug"}` | The event log's levels (`Off`, `Fatal`, `Error`, `Warning`, `Info`, `Debug`), changed while the server runs: `SalTyDB` (everything) and `SalTyDB.Server`, `.Process`, `.Chore`, `.Rules`, `.Storage`, `.Cluster`, `.Security`; and the engine's diagnostic switches `SalTyDB.RuleTrace`, `.RuleChain`, `.CacheReport` (`Debug` on, any other level off; see [rules](rules.md)) |
 
 ## File manager
@@ -567,6 +568,8 @@ writes of those before it, and the responses are always in the order of the requ
 queries of a million cells each take 270 ms as one batch, against 780 ms one after another.
 Large responses inside a batch are written as the bytes they were produced as: four queries
 with a million cells each in their answers take 0.23 s as one batch, 0.47 s one after another.
+The batch's answer is streamed, a response at a time, each response held once until it is
+written.
 
 Whether reads run in parallel can be chosen, the results being the same either way:
 

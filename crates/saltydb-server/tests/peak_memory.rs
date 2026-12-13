@@ -1,0 +1,344 @@
+//! The most the server holds while it answers a request, over what it held
+//! before: replies that are not held whole, or not twice. A test binary of
+//! its own: it counts every allocation of the process, one test at a time.
+
+use saltydb_server::testkit::{self, http};
+use serde_json::{json, Value};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        System.dealloc(ptr, layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size >= layout.size() {
+            let live = LIVE.fetch_add(new_size - layout.size(), Ordering::Relaxed) + new_size - layout.size();
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        } else {
+            LIVE.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+        }
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// One measurement at a time: the counts are the process's.
+static ONE: Mutex<()> = Mutex::new(());
+
+/// Elements of the test's dimension.
+const ELEMENTS: usize = 5000;
+
+/// The service root of a server of one database with a dimension `D` of
+/// `ELEMENTS` leaves (each with a text attribute) and a cube `C` over it
+/// and a dimension `M` of two leaves.
+fn served() -> &'static str {
+    &server().0
+}
+
+/// The service root and the server.
+fn server() -> &'static (String, testkit::Served) {
+    static SERVED: OnceLock<(String, testkit::Served)> = OnceLock::new();
+    SERVED.get_or_init(|| {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let served = testkit::serve_database("Peak", dir.path(), |_| {});
+        let api = served.api();
+        let elements: Vec<Value> = (0..ELEMENTS).map(|i| json!({ "Name": format!("Element number {i}") })).collect();
+        let body = json!({ "Name": "D", "Hierarchies": [{ "Name": "D", "Elements": elements }] });
+        assert_eq!(send("POST", &api, "Dimensions", Some(body)).0, 201);
+        let body =
+            json!({ "Name": "M", "Hierarchies": [{ "Name": "M", "Elements": [{ "Name": "m1" }, { "Name": "m2" }] }] });
+        assert_eq!(send("POST", &api, "Dimensions", Some(body)).0, 201);
+        let cube = json!({ "Name": "C", "Dimensions@odata.bind": ["Dimensions('D')", "Dimensions('M')"] });
+        assert_eq!(send("POST", &api, "Cubes", Some(cube)).0, 201);
+        let elements: Vec<Value> = (0..100).map(|i| json!({ "Name": format!("n{i}") })).collect();
+        let body = json!({ "Name": "N", "Hierarchies": [{ "Name": "N", "Elements": elements }] });
+        assert_eq!(send("POST", &api, "Dimensions", Some(body)).0, 201);
+        let cube =
+            json!({ "Name": "C3", "Dimensions@odata.bind": ["Dimensions('D')", "Dimensions('M')", "Dimensions('N')"] });
+        assert_eq!(send("POST", &api, "Cubes", Some(cube)).0, 201);
+        (api, served)
+    })
+}
+
+/// The answer to a request, as a value.
+fn json_of(method: &str, api: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let headers = [("Content-Type", "application/json")];
+    let body = body.map(|b| b.to_string());
+    let r = http::send(method, &format!("{api}/{path}"), &headers, body.as_ref().map(|b| b.as_bytes())).unwrap();
+    let status = r.status().as_u16();
+    (status, serde_json::from_reader(r.into_body().into_reader()).unwrap_or(Value::Null))
+}
+
+/// The status of a request and how many bytes its body took, read a piece
+/// at a time (the test holds none of it).
+fn send(method: &str, api: &str, path: &str, body: Option<Value>) -> (u16, usize) {
+    let headers = [("Content-Type", "application/json"), ("Accept-Encoding", "identity")];
+    let body = body.map(|b| b.to_string());
+    let r = http::send(method, &format!("{api}/{path}"), &headers, body.as_ref().map(|b| b.as_bytes())).unwrap();
+    let status = r.status().as_u16();
+    let mut reader = r.into_body().into_reader();
+    let mut buf = [0u8; 1 << 14];
+    let mut n = 0;
+    loop {
+        match reader.read(&mut buf).unwrap() {
+            0 => break,
+            k => n += k,
+        }
+    }
+    (status, n)
+}
+
+/// What `f` gives, and the most the process held while it ran over what it
+/// held when it started.
+/// (What a request let go of after its answer was read, such as a streamed
+/// body's writer, is let go of first: it would count against the next.)
+fn peak_of<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let mut before = LIVE.load(Ordering::Relaxed);
+    // (At most two seconds: something of the process's own that never
+    // settles only adds to a run, and `least_peak` keeps the least.)
+    let mut still = 0;
+    for _ in 0..100 {
+        if still == 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = LIVE.load(Ordering::Relaxed);
+        still = if now == before { still + 1 } else { 0 };
+        before = now;
+    }
+    PEAK.store(before, Ordering::Relaxed);
+    let r = f();
+    (r, PEAK.load(Ordering::Relaxed).saturating_sub(before))
+}
+
+/// The least of three runs (what else the process does at the time only
+/// adds to a run).
+fn least_peak<R>(mut f: impl FnMut() -> R) -> (R, usize) {
+    let mut least = usize::MAX;
+    let mut last = None;
+    for _ in 0..3 {
+        let (r, peak) = peak_of(&mut f);
+        least = least.min(peak);
+        last = Some(r);
+    }
+    (last.unwrap(), least)
+}
+
+const MB: f64 = (1 << 20) as f64;
+
+/// A collection is written as it is sent, however short: a list of 1,500
+/// elements was made into a tree of values eight times its text, then
+/// written out beside it.
+#[test]
+fn a_short_collection_is_written_as_it_is_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let path = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$select=Name,Type,Level,Attributes";
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, path, None));
+    assert_eq!(status, 200);
+    let (_, v) = json_of("GET", api, path, None);
+    let value = v["value"].as_array().unwrap();
+    assert_eq!(value.len(), 1500);
+    assert_eq!((&value[1]["Name"], &value[1]["Level"]), (&json!("Element number 1"), &json!(0)), "{}", value[1]);
+    assert!(value[1].get("Index").is_none(), "{}", value[1]);
+    // (Not where an expansion may fail half way: a tree, as before.)
+    let filtered = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$expand=Parents($filter=Name ne 'x')";
+    let (_, tree) = least_peak(|| send("GET", api, filtered, None));
+    println!(
+        "1,500 elements: {:.2} MB sent, peak {:.2} MB (as a tree: {:.2} MB)",
+        bytes as f64 / MB,
+        peak as f64 / MB,
+        tree as f64 / MB
+    );
+    assert!(peak < 2 * bytes && peak < tree / 2, "{peak} bytes held to send {bytes} (as a tree: {tree})");
+}
+
+/// A `$batch` of reads holds each response once: they were copied out of
+/// their replies while the replies were held (all of a stretch of reads
+/// run side by side at once), and put whole into one tree that was then
+/// written out as text beside it.
+#[test]
+fn a_batch_holds_each_response_once() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (An expansion with a filter of its own is answered as a tree of
+    // values, never written as it is sent.)
+    let path = "Dimensions('D')/Hierarchies('D')/Elements?$top=1500&$expand=Parents($filter=Name ne 'x')";
+    let ((status, bytes), single) = least_peak(|| send("GET", api, path, None));
+    assert_eq!(status, 200);
+    let parts = 20;
+    let requests: Vec<Value> =
+        (0..parts).map(|i| json!({ "id": i.to_string(), "method": "GET", "url": path })).collect();
+    let batch = json!({ "requests": requests });
+    let ((status, batch_bytes), peak) = least_peak(|| send("POST", api, "$batch", Some(batch.clone())));
+    assert_eq!(status, 200);
+    assert!(batch_bytes > parts * bytes, "{batch_bytes} {bytes}");
+    let (_, v) = json_of("POST", api, "$batch", Some(batch.clone()));
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), parts);
+    assert_eq!((&responses[7]["id"], &responses[7]["status"]), (&json!("7"), &json!(200)));
+    assert_eq!(responses[7]["body"]["value"].as_array().unwrap().len(), 1500);
+    println!(
+        "one response: {:.2} MB, peak {:.2} MB; a batch of {parts}: {:.2} MB, peak {:.2} MB",
+        bytes as f64 / MB,
+        single as f64 / MB,
+        batch_bytes as f64 / MB,
+        peak as f64 / MB
+    );
+    assert!(peak < parts * single * 5 / 4, "a batch of {parts} held {peak} bytes, one response {single}");
+}
+
+/// The cells of a box of a cellset (`GetPartition`) are written as they
+/// are worked out: a list of the ordinals of all of them was made first
+/// and held while they were sent (eight bytes a cell).
+#[test]
+fn a_partition_of_a_cellset_holds_no_list_of_its_cells() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0, {[N].[N].Members} ON 1 FROM [C3]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = ELEMENTS * 2 * 100;
+    let alias = saltydb_server::compat::SCHEMA_ALIAS;
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin=0,End={})?$select=Ordinal", cells - 1);
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &path, None));
+    assert_eq!(status, 200);
+    assert!(bytes > cells * 10, "{bytes}");
+    // The last cell, and one in a box between two corners.
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin={},End={})?$select=Ordinal", cells - 1, cells - 2);
+    let (_, v) = json_of("GET", api, &path, None);
+    assert_eq!(v["value"], json!([{ "Ordinal": cells - 2 }, { "Ordinal": cells - 1 }]), "{v}");
+    let path =
+        format!("Cellsets('{id}')/{alias}.GetPartition(Begin={},End={})?$select=Ordinal", 10_001, 2 * 10_000 + 10_003);
+    let (_, v) = json_of("GET", api, &path, None);
+    let ordinals: Vec<u64> = v["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+    assert_eq!(ordinals, [10_001, 10_002, 10_003, 20_001, 20_002, 20_003, 30_001, 30_002, 30_003], "{v}");
+    println!("a partition of {cells} cells: {:.2} MB sent, peak {:.2} MB", bytes as f64 / MB, peak as f64 / MB);
+    assert!(peak < cells * 8 / 2, "{peak} bytes held for {cells} cells");
+}
+
+/// A cellset's long axes are written as the response is sent: they were
+/// written into its head first, held until its last cell was sent.
+#[test]
+fn a_cellsets_long_axes_are_written_as_they_are_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} * {[M].[M].Members} ON 0 FROM [C]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = "Cells($select=Ordinal)";
+    let path = format!("Cellsets('{id}')?$expand=Axes($expand=Tuples($expand=Members)),{cells}");
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &path, None));
+    assert_eq!(status, 200);
+    let (_, plain) = least_peak(|| send("GET", api, &format!("Cellsets('{id}')?$expand={cells}"), None));
+    let (_, v) = json_of("GET", api, &path, None);
+    let tuples = v["Axes"][0]["Tuples"].as_array().unwrap();
+    assert_eq!((tuples.len(), v["Cells"].as_array().unwrap().len()), (ELEMENTS * 2, ELEMENTS * 2));
+    assert_eq!(tuples[3]["Members"][1]["Name"], "m2", "{}", tuples[3]);
+    assert_eq!(tuples[3]["Members"][0]["Name"], "Element number 1", "{}", tuples[3]);
+    println!(
+        "a cellset with its axes: {:.2} MB sent, peak {:.2} MB; without: peak {:.2} MB",
+        bytes as f64 / MB,
+        peak as f64 / MB,
+        plain as f64 / MB
+    );
+    assert!(peak < plain + bytes / 4, "{peak} bytes held to send {bytes} (the cells alone: {plain})");
+}
+
+/// The audit log's entries are filtered and paged as they are read: every
+/// entry was made into a map and held first.
+#[test]
+fn audit_log_entries_are_filtered_as_they_are_read() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let db = server().1.registry.databases().next().unwrap().clone();
+    let entries = 30_000;
+    let before = json_of("GET", api, "AuditLogEntries?$count=true&$top=0", None).1["@odata.count"].as_u64().unwrap();
+    for i in 0..entries {
+        db.audit_event("admin", "Cube", &format!("Cube {i}"), format!("A change of cube number {i}"));
+    }
+    let (status, v) = json_of("GET", api, "AuditLogEntries?$count=true&$top=2&$skip=1", None);
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["@odata.count"], before + entries, "{v}");
+    assert_eq!(v["value"].as_array().unwrap().len(), 2, "{v}");
+    // The count is of the entries the filter lets through.
+    let path =
+        "AuditLogEntries?$filter=ObjectName eq 'Cube 7' or ObjectName eq 'Cube 9'&$count=true&$orderby=ObjectName desc";
+    let (_, v) = json_of("GET", api, path, None);
+    assert_eq!(v["@odata.count"], 2, "{v}");
+    assert_eq!(
+        (v["value"][0]["ObjectName"].as_str(), v["value"][1]["Description"].as_str()),
+        (Some("Cube 9"), Some("A change of cube number 7")),
+        "{v}"
+    );
+    let ((status, bytes), peak) =
+        least_peak(|| send("GET", api, "AuditLogEntries?$top=5&$filter=UserName eq 'admin'", None));
+    assert_eq!(status, 200);
+    let ((_, _), ordered) = least_peak(|| send("GET", api, "AuditLogEntries?$top=5&$orderby=ID desc", None));
+    println!(
+        "audit log of {entries} entries: page of {bytes} bytes, peak {:.2} MB; latest five, peak {:.2} MB",
+        peak as f64 / MB,
+        ordered as f64 / MB
+    );
+    assert!(peak < 1 << 20 && ordered < 4 << 20, "{peak} {ordered}");
+}
+
+/// The event log's entries are filtered and paged as they are read: its
+/// latest 100,000 lines were made into maps and held first.
+#[test]
+fn message_log_entries_are_filtered_as_they_are_read() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let lines = 100_010;
+    let mut text = String::new();
+    for i in 0..lines {
+        text.push_str(&format!(
+            "{{\"timestamp\":\"2026-12-01T00:00:00Z\",\"level\":\"INFO\",\"fields\":{{\"message\":\"line {i}\",\"database\":\"Peak\"}},\"target\":\"saltydb_server\"}}\n"
+        ));
+    }
+    std::fs::write(dir.path().join("saltydb-events.log"), text).unwrap();
+    saltydb_server::logs::install(saltydb_server::logs::EventLog {
+        directory: dir.path().to_path_buf(),
+        set_filter: Box::new(|_| Ok(())),
+        base: "info".into(),
+    });
+    // The latest 100,000: an entry's ID is its line in the log.
+    let (status, v) = json_of("GET", api, "MessageLogEntries?$top=1&$count=true", None);
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((v["@odata.count"].as_u64(), v["value"][0]["ID"].as_u64()), (Some(100_000), Some(10)), "{v}");
+    assert_eq!(v["value"][0]["Message"], "line 10 database=Peak", "{v}");
+    let (_, v) = json_of("GET", api, "MessageLogEntries?$filter=ID ge 100008&$count=true", None);
+    assert_eq!(v["@odata.count"], 2, "{v}");
+    assert_eq!(v["value"][1]["Message"], "line 100009 database=Peak", "{v}");
+    let ((status, _), peak) = least_peak(|| send("GET", api, "MessageLogEntries?$top=5&$skip=50000", None));
+    assert_eq!(status, 200);
+    let (_, filtered) =
+        least_peak(|| send("GET", api, "MessageLogEntries?$filter=Level eq 'Info'&$top=5&$orderby=ID desc", None));
+    println!(
+        "event log of {lines} lines: a page, peak {:.2} MB; the latest five, peak {:.2} MB",
+        peak as f64 / MB,
+        filtered as f64 / MB
+    );
+    assert!(peak < 1 << 20 && filtered < 4 << 20, "{peak} {filtered}");
+}

@@ -821,6 +821,18 @@ pub(super) fn big_expansion(model: &Model, node: &Node, opts: &QueryOptions, bud
     false
 }
 
+/// Whether a collection is written as it is sent whatever its length: one
+/// without expansions (a short list was made into a tree of values, then
+/// written out as text beside it, a list of 1,500 elements eight times its
+/// text: peak memory audit 14). Not views, nor the compact format, which
+/// are made from a tree. (Expansions are left to `written_as_sent`: the
+/// writer of a long list does not give an expansion's count alone, as
+/// `$expand=Components/$count` asks.)
+pub(super) fn list_written_as_sent(items: &[Node], opts: &QueryOptions) -> bool {
+    let Some(first) = items.first() else { return false };
+    !matches!(first, Node::View(..)) && opts.expand.is_empty() && !compact_format()
+}
+
 /// Whether a response is written as it is sent: a collection listing
 /// `items` (`shown` of them after `$skip` and `$top`), or a single entity
 /// (`items` that one, `shown` 1). Never for views (their type-cast

@@ -307,16 +307,32 @@ impl<T: Numbered> Log<T> {
 
     /// The entries `keep` accepts, oldest first, from every file.
     pub fn read(&self, mut keep: impl FnMut(&T) -> bool) -> Vec<T> {
+        let mut out = Vec::new();
+        self.each(|e| {
+            if keep(&e) {
+                out.push(e);
+            }
+            true
+        });
+        out
+    }
+
+    /// Gives every entry to `visit`, oldest first, as it is read (none is
+    /// held), until `visit` answers false.
+    pub fn each(&self, mut visit: impl FnMut(T) -> bool) {
         if let Some(w) = self.out.lock().out.as_mut() {
             let _ = w.flush();
         }
-        files_of(&self.path)
-            .into_iter()
-            .filter_map(|p| File::open(p).ok())
-            .flat_map(|f| BufReader::new(f).lines().map_while(std::result::Result::ok))
-            .filter_map(|l| serde_json::from_str::<T>(&l).ok())
-            .filter(|e| keep(e))
-            .collect()
+        for file in files_of(&self.path) {
+            let Ok(f) = File::open(file) else { continue };
+            for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+                if let Ok(e) = serde_json::from_str::<T>(&line) {
+                    if !visit(e) {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 

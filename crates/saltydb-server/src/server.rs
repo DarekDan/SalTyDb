@@ -692,14 +692,14 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     let body = req.into_body();
     if cross_site(&method, &headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "a request from a page of another site (its Origin) is refused");
-        return log_response(discarding(body, response_of(&refused)).await, &method, &raw_path, &access);
+        return log_response(discarding(body, response_of(refused)).await, &method, &raw_path, &access);
     }
     let response = match percent_decode(&raw_path, false) {
-        Err(e) => discarding(body, response_of(&Reply::error(400, "278", e.to_string()))).await,
+        Err(e) => discarding(body, response_of(Reply::error(400, "278", e.to_string()))).await,
         Ok(path) => match route(&registry, &path) {
             None => {
                 let missing = Reply::error(404, "278", format!("no database or resource at '{raw_path}'"));
-                discarding(body, response_of(&missing)).await
+                discarding(body, response_of(missing)).await
             }
             Some((hosted, resource)) => {
                 // Who asks, before anything of the request is taken in (a
@@ -708,7 +708,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 let (identity, new_session) = match authenticate(hosted, &headers, peer).await {
                     crate::auth::Outcome::Allowed { identity, new_session } => (identity, new_session),
                     crate::auth::Outcome::Denied(reply) => {
-                        return log_response(discarding(body, response_of(&reply)).await, &method, &raw_path, &access)
+                        return log_response(discarding(body, response_of(reply)).await, &method, &raw_path, &access)
                     }
                 };
                 // A document's content goes to a file as it arrives (not
@@ -718,10 +718,10 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         let upload = Upload(file);
                         if let Err(e) = receive_into(body, &upload.0, registry.body_idle).await {
                             if e.kind() == std::io::ErrorKind::TimedOut {
-                                return log_response(closing(response_of(&stalled())), &method, &raw_path, &access);
+                                return log_response(closing(response_of(stalled())), &method, &raw_path, &access);
                             }
                             return log_response(
-                                closing(response_of(&Reply::error(
+                                closing(response_of(Reply::error(
                                     500,
                                     "500",
                                     format!("the upload could not be received: {e}"),
@@ -736,12 +736,12 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                     None => match receive(body, registry.max_request_bytes, registry.body_idle).await {
                         Ok(b) => (b, None),
                         Err(Receive::Stalled) => {
-                            return log_response(closing(response_of(&stalled())), &method, &raw_path, &access)
+                            return log_response(closing(response_of(stalled())), &method, &raw_path, &access)
                         }
                         Err(Receive::TooLarge) => {
                             // (The rest of the body is not read: see `closing`.)
                             return log_response(
-                                closing(response_of(&Reply::error(413, "278", "request body too large"))),
+                                closing(response_of(Reply::error(413, "278", "request body too large"))),
                                 &method,
                                 &raw_path,
                                 &access,
@@ -799,7 +799,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         })
                         .await
                         .unwrap_or_else(|e| Reply::error(500, "500", format!("request failed: {e}")));
-                        response_with(&reply, coding)
+                        response_with(reply, coding)
                     }
                 };
                 if let Some(id) = new_session {
@@ -1163,7 +1163,7 @@ fn empty_response(status: StatusCode) -> Response<AxumBody> {
     resp
 }
 
-fn response_of(reply: &Reply) -> Response<AxumBody> {
+fn response_of(reply: Reply) -> Response<AxumBody> {
     response_with(reply, None)
 }
 
@@ -1250,15 +1250,33 @@ const COMPRESS_FROM_BYTES: usize = 1024;
 /// The response for a reply; `coding`: its body compressed so, when it has
 /// enough of one (a streamed body is compressed as it is produced, on the
 /// thread that produces it, and from `BESIDE_FROM_BYTES` on a thread
-/// beside it).
-fn response_with(reply: &Reply, coding: Option<Coding>) -> Response<AxumBody> {
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let ctype = reply.content_type();
+/// beside it). The reply is taken: a body held in memory and sent as it is
+/// is moved into the response, not copied (text and bytes; a JSON tree is
+/// let go once written).
+fn response_with(reply: Reply, coding: Option<Coding>) -> Response<AxumBody> {
+    let Reply { status, body, headers, .. } = reply;
+    response_from(status, std::borrow::Cow::Owned(body), &headers, coding)
+}
+
+/// `response_with` for a reply that is kept (an asynchronous result,
+/// answered at each request for it): its body is written from where it is.
+fn response_of_kept(reply: &Reply, coding: Option<Coding>) -> Response<AxumBody> {
+    response_from(reply.status, std::borrow::Cow::Borrowed(&reply.body), &reply.headers, coding)
+}
+
+fn response_from(
+    status: u16,
+    body: std::borrow::Cow<'_, crate::rest::Body>,
+    headers: &[(&'static str, String)],
+    coding: Option<Coding>,
+) -> Response<AxumBody> {
+    let ctype = body.content_type(status);
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut compressed = None;
-    let body = match &reply.body {
+    let body = match &*body {
         crate::rest::Body::Stream(f) => {
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
             let f = f.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
             compressed = coding;
             let write = move || {
                 let w = ChannelWriter { tx: tx.clone(), buf: Vec::with_capacity(1 << 16) };
@@ -1301,34 +1319,33 @@ fn response_with(reply: &Reply, coding: Option<Coding>) -> Response<AxumBody> {
         // compressor (not first as text, then compressed: the text and the
         // compressed copy were held together), text and bytes compressed
         // from where they are.
-        body => match (body, coding) {
-            (crate::rest::Body::Json(v), Some(c)) => {
-                match pack_with(c, |w| serde_json::to_writer(w, v).map_err(std::io::Error::other)) {
-                    Some((plain, packed)) if plain >= COMPRESS_FROM_BYTES => {
-                        compressed = Some(c);
-                        AxumBody::from(packed)
+        held => {
+            let packed = match (held, coding) {
+                (crate::rest::Body::Json(v), Some(c)) => {
+                    match pack_with(c, |w| serde_json::to_writer(w, v).map_err(std::io::Error::other)) {
+                        Some((plain, packed)) if plain >= COMPRESS_FROM_BYTES => Some((c, packed)),
+                        _ => None,
                     }
-                    _ => AxumBody::from(reply.body_bytes()),
                 }
-            }
-            (crate::rest::Body::Text(t) | crate::rest::Body::Xml(t), Some(c)) if t.len() >= COMPRESS_FROM_BYTES => {
-                match pack(t.as_bytes(), c) {
-                    Some(packed) => {
-                        compressed = Some(c);
-                        AxumBody::from(packed)
-                    }
-                    None => AxumBody::from(t.clone()),
+                (crate::rest::Body::Text(t) | crate::rest::Body::Xml(t), Some(c)) if t.len() >= COMPRESS_FROM_BYTES => {
+                    pack(t.as_bytes(), c).map(|packed| (c, packed))
                 }
-            }
-            (crate::rest::Body::Bytes(b), Some(c)) if b.len() >= COMPRESS_FROM_BYTES => match pack(b, c) {
-                Some(packed) => {
+                (crate::rest::Body::Bytes(b), Some(c)) if b.len() >= COMPRESS_FROM_BYTES => {
+                    pack(b, c).map(|packed| (c, packed))
+                }
+                _ => None,
+            };
+            match packed {
+                Some((c, packed)) => {
                     compressed = Some(c);
                     AxumBody::from(packed)
                 }
-                None => AxumBody::from(b.clone()),
-            },
-            _ => AxumBody::from(reply.body_bytes()),
-        },
+                None => AxumBody::from(match body {
+                    std::borrow::Cow::Owned(body) => body.into_bytes(),
+                    std::borrow::Cow::Borrowed(body) => body.to_bytes(),
+                }),
+            }
+        }
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
@@ -1341,7 +1358,7 @@ fn response_with(reply: &Reply, coding: Option<Coding>) -> Response<AxumBody> {
     if let Some(ct) = ctype {
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     }
-    for (k, v) in &reply.headers {
+    for (k, v) in headers {
         if let Ok(v) = HeaderValue::from_str(v) {
             h.insert(*k, v);
         }
@@ -1811,7 +1828,7 @@ impl AsyncJobs {
                 gone = 0;
             }
             if jobs.len() - gone >= self.max {
-                return response_of(&Reply::error(503, "278", "too many asynchronous requests"));
+                return response_of(Reply::error(503, "278", "too many asynchronous requests"));
             }
             let id = self.new_id();
             let user = work.identity.user.clone();
@@ -1862,7 +1879,7 @@ impl AsyncJobs {
         coding: Option<Coding>,
     ) -> Response<AxumBody> {
         let mut jobs = self.jobs.lock();
-        let not_found = || response_of(&Reply::error(404, "278", format!("Resource '{raw_path}' not found")));
+        let not_found = || response_of(Reply::error(404, "278", format!("Resource '{raw_path}' not found")));
         // (Another user's result is not there for this one.)
         let Some(job) = jobs.get_mut(id).filter(|job| job.user.eq_ignore_ascii_case(asker.user)) else {
             return not_found();
@@ -1889,7 +1906,7 @@ impl AsyncJobs {
             }
             ("GET", JobState::Done(reply)) => reply.clone(),
             ("GET", JobState::Deleted) => {
-                return response_of(&Reply::error(410, "278", "The asynchronous result is no longer available."))
+                return response_of(Reply::error(410, "278", "The asynchronous result is no longer available."))
             }
             ("DELETE", JobState::Deleted) => return not_found(),
             ("DELETE", _) => {
@@ -1900,7 +1917,7 @@ impl AsyncJobs {
                 job.bytes = 0;
                 return empty_response(StatusCode::NO_CONTENT);
             }
-            (m, _) => return response_of(&Reply::error(405, "278", format!("{m} not allowed on _async resources."))),
+            (m, _) => return response_of(Reply::error(405, "278", format!("{m} not allowed on _async resources."))),
         };
         // (Written and compressed with the table let go.)
         drop(jobs);
@@ -1913,9 +1930,9 @@ impl AsyncJobs {
                     let mut plain = Reply::json(reply.status, v);
                     plain.headers =
                         reply.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("ETag")).cloned().collect();
-                    fetched(response_with(&plain, coding))
+                    fetched(response_with(plain, coding))
                 }
-                _ => fetched(response_with(&reply, coding)),
+                _ => fetched(response_of_kept(&reply, coding)),
             },
             None => {
                 let message = http_message(&reply);
@@ -1981,6 +1998,33 @@ mod compression_tests {
         (encoding, bytes)
     }
 
+    /// A body held in memory and sent as it is goes into the response
+    /// where it is: text and bytes are moved, not copied (a reply's body
+    /// and its copy were held together).
+    #[test]
+    fn a_held_body_is_moved_into_the_response() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let first_chunk =
+            |resp: Response<AxumBody>| rt.block_on(async { resp.into_body().collect().await.unwrap().to_bytes() });
+        let bytes = vec![7u8; 1 << 20];
+        let at = bytes.as_ptr();
+        let sent = first_chunk(response_with(Reply::new(200, crate::rest::Body::Bytes(bytes)), None));
+        assert_eq!((sent.as_ptr(), sent.len()), (at, 1 << 20));
+        let text = "x".repeat(1 << 20);
+        let at = text.as_ptr();
+        // (Asked for compressed, but not worth compressing: sent as it is.)
+        let small = "y".repeat(100);
+        let small_at = small.as_ptr();
+        let sent = first_chunk(response_with(Reply::new(200, crate::rest::Body::Text(text)), None));
+        assert_eq!((sent.as_ptr(), sent.len()), (at, 1 << 20));
+        let sent = first_chunk(response_with(Reply::new(200, crate::rest::Body::Text(small)), Some(Coding::Gzip)));
+        assert_eq!((sent.as_ptr(), &sent[..]), (small_at, "y".repeat(100).as_bytes()));
+        // A kept reply (an asynchronous result) is copied and stays whole.
+        let kept = Reply::new(200, crate::rest::Body::Text("z".repeat(10)));
+        let sent = first_chunk(response_of_kept(&kept, None));
+        assert_eq!((&sent[..], kept.body_bytes()), (&b"zzzzzzzzzz"[..], b"zzzzzzzzzz".to_vec()));
+    }
+
     fn unpacked(bytes: &[u8], coding: &str) -> Vec<u8> {
         let mut out = Vec::new();
         match coding {
@@ -2000,7 +2044,7 @@ mod compression_tests {
         let held = Reply::json(200, serde_json::json!({ "value": rows }));
         let plain = held.body_bytes();
         for coding in [Coding::Gzip, Coding::Brotli(1)] {
-            let (encoding, bytes) = body_of(response_with(&held, Some(coding)));
+            let (encoding, bytes) = body_of(response_with(held.clone(), Some(coding)));
             assert_eq!(encoding.as_deref(), Some(coding.name()));
             assert!(bytes.len() * 3 < plain.len(), "{coding:?}: {} of {}", bytes.len(), plain.len());
             assert_eq!(unpacked(&bytes, coding.name()), plain);
@@ -2012,15 +2056,15 @@ mod compression_tests {
                     produced.chunks(700).try_for_each(|c| w.write_all(c))
                 })),
             );
-            let (encoding, bytes) = body_of(response_with(&streamed, Some(coding)));
+            let (encoding, bytes) = body_of(response_with(streamed.clone(), Some(coding)));
             assert_eq!(encoding.as_deref(), Some(coding.name()));
             assert_eq!(unpacked(&bytes, coding.name()), plain);
-            assert_eq!(body_of(response_with(&streamed, None)), (None, plain.clone()));
+            assert_eq!(body_of(response_with(streamed.clone(), None)), (None, plain.clone()));
 
             let small = Reply::json(200, serde_json::json!({ "Name": "x" }));
-            assert_eq!(body_of(response_with(&small, Some(coding))), (None, small.body_bytes()));
+            assert_eq!(body_of(response_with(small.clone(), Some(coding))), (None, small.body_bytes()));
         }
-        assert_eq!(body_of(response_with(&held, None)), (None, plain));
+        assert_eq!(body_of(response_with(held.clone(), None)), (None, plain));
     }
 
     /// A streamed body whose writing fails ends in an error, compressed or
@@ -2037,7 +2081,7 @@ mod compression_tests {
             })),
         );
         for coding in [None, Some(Coding::Gzip), Some(Coding::Brotli(1))] {
-            let resp = response_with(&streamed, coding);
+            let resp = response_with(streamed.clone(), coding);
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let read = rt.block_on(async { resp.into_body().collect().await });
             assert!(read.is_err(), "{coding:?}: the body ended as if it were whole");
@@ -2071,7 +2115,7 @@ mod compression_tests {
         for _ in 0..8 {
             let bytes = rt.block_on(async {
                 tokio::spawn({
-                    let resp = response_with(&streamed, None);
+                    let resp = response_with(streamed.clone(), None);
                     async move { resp.into_body().collect().await.unwrap().to_bytes().to_vec() }
                 })
                 .await
@@ -2081,7 +2125,7 @@ mod compression_tests {
         }
         assert_eq!(*wrote_on.lock().unwrap(), vec!["request-thread".to_string(); 8]);
         wrote_on.lock().unwrap().clear();
-        assert_eq!(body_of(response_with(&streamed, None)).1, b"[1,2,3]");
+        assert_eq!(body_of(response_with(streamed.clone(), None)).1, b"[1,2,3]");
         assert_eq!(*wrote_on.lock().unwrap(), ["saltydb-stream"]);
     }
 
@@ -2101,11 +2145,11 @@ mod compression_tests {
             })),
         );
         for coding in [Coding::Gzip, Coding::Brotli(1)] {
-            let (encoding, bytes) = body_of(response_with(&streamed, Some(coding)));
+            let (encoding, bytes) = body_of(response_with(streamed.clone(), Some(coding)));
             assert_eq!(encoding.as_deref(), Some(coding.name()));
             assert!(unpacked(&bytes, coding.name()) == plain, "{coding:?}");
             // The client gone before the body's end.
-            drop(response_with(&streamed, Some(coding)));
+            drop(response_with(streamed.clone(), Some(coding)));
         }
         let t = std::time::Instant::now();
         while BESIDE.load(Ordering::Acquire) != 0 {
@@ -2159,7 +2203,7 @@ mod compression_tests {
         }
         for coding in [Coding::Gzip, Coding::Brotli(1)] {
             let t = std::time::Instant::now();
-            let (_, packed) = body_of(response_with(&reply, Some(coding)));
+            let (_, packed) = body_of(response_with(reply.clone(), Some(coding)));
             let took = t.elapsed();
             println!(
                 "{coding:?}: {:.1} MB to {:.1} MB in {took:?} ({:.0} MB/s, serialization included)",
