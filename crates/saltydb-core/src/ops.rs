@@ -531,6 +531,17 @@ pub struct NamedCells {
     pub add: bool,
 }
 
+/// An element a cell address named where its operation was staged (see
+/// [`Op::Addressed`]): its id there, its name and type, and the hierarchy
+/// whose own consolidation it is (`None`: a leaf).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddressedElement {
+    pub id: ElementId,
+    pub name: String,
+    pub element_type: ElementType,
+    pub hierarchy: Option<String>,
+}
+
 /// An object `tm1.Lock` locks: a locked cube takes no cell writes, a
 /// locked dimension no structure changes, a locked element no writes to
 /// its cells (for anyone, administrators included).
@@ -955,6 +966,20 @@ pub enum Op {
         cube: String,
         #[serde(with = "cell_frame")]
         cells: Vec<CellWrite>,
+    },
+    /// An operation with cell addresses (a write of an attribute or control
+    /// cube, a write into a sandbox, an annotation, holds) and, per
+    /// dimension of its cube, the elements its ids named where it was
+    /// staged: a transaction's, sent to a cluster's catalog. Staged, its
+    /// addresses are followed by name to those elements on the model as
+    /// the operations before it left it, as a transaction's commit on one
+    /// node follows them (cells of an element that is not there are left
+    /// out), and it is logged as followed. (Ids alone named whatever
+    /// element had them on the catalog's model: another writer's, added
+    /// meanwhile.)
+    Addressed {
+        meant: Vec<Vec<AddressedElement>>,
+        op: Box<Op>,
     },
 }
 

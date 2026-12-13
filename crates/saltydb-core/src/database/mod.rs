@@ -1461,13 +1461,23 @@ impl Database {
         let ts = timestamp_us / 1000;
         let mut model = (*self.model()).clone();
         let mut effects = Vec::new();
-        let staged: Result<()> = ops.iter().try_for_each(|op| stage(&mut model, op, &mut effects, cache_limit, ts));
+        // Logged as staged: a transaction's operation sent with what its
+        // ids meant, with its addresses followed (see `Op::Addressed`).
+        let mut logged = Vec::with_capacity(ops.len());
+        let staged: Result<()> = ops.iter().try_for_each(|op| match transaction::followed_on(&model, op) {
+            Some(op) => {
+                stage(&mut model, &op, &mut effects, cache_limit, ts)?;
+                logged.push(op.into_owned());
+                Ok(())
+            }
+            None => Ok(()),
+        });
         let outcome = match staged {
             Ok(()) => {
                 self.wal.append_record(&LogRecord {
                     lsn,
                     timestamp_us,
-                    ops: ops.to_vec(),
+                    ops: logged,
                     catalog_lsn: 0,
                     user: None,
                     users: Vec::new(),
@@ -2826,10 +2836,48 @@ impl Database {
     /// the catalog and written into the sandboxes in place. The model is not
     /// copied, and model changes are only held off while it is logged.
     pub(super) fn execute_sandbox_writes(&self, ops: Vec<Op>) -> Result<u64> {
-        let encoded = Wal::encode_ops(&ops)?;
+        self.execute_sandbox_writes_staged(ops, None)
+    }
+
+    /// As [`Self::execute_sandbox_writes`], for writes whose addresses are
+    /// ids of `staged_on` (a transaction's model): where the model has
+    /// changed since, each address is followed to the element it named
+    /// (see `transaction::follow`), and cells of an element deleted
+    /// meanwhile are left out, as the delete would have purged them had
+    /// the writes come first. (They were checked against the model as it
+    /// is alone: a write after such a delete failed whole, and one after an
+    /// element was added could not tell.)
+    pub(super) fn execute_sandbox_writes_staged(&self, ops: Vec<Op>, staged_on: Option<&Model>) -> Result<u64> {
+        let mut encoded = Wal::encode_ops(&ops)?;
         let gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
         self.refuse_if_broken()?;
         let model = self.model();
+        let ops = match staged_on {
+            Some(then) if then.generation != model.generation => {
+                let mut changed = false;
+                let mut kept = Vec::with_capacity(ops.len());
+                for op in ops {
+                    let dims = transaction::addresses(&op)
+                        .and_then(|cube| then.cube(cube).and_then(|c| then.cube_dimensions(c)).ok());
+                    match dims.map_or(transaction::Followed::Same, |dims| transaction::follow(&op, &dims, &model)) {
+                        transaction::Followed::Same => kept.push(op),
+                        transaction::Followed::Changed(op) => {
+                            changed = true;
+                            kept.push(*op);
+                        }
+                        transaction::Followed::Gone => changed = true,
+                    }
+                }
+                if kept.is_empty() {
+                    return Ok(self.wal.last_lsn());
+                }
+                if changed {
+                    encoded = Wal::encode_ops(&kept)?;
+                }
+                kept
+            }
+            _ => ops,
+        };
         let mut cubes = Vec::with_capacity(ops.len());
         let mut sandboxes: Vec<((NameKey, NameKey), Arc<crate::sandbox::Sandbox>)> = Vec::new();
         for op in &ops {
@@ -2925,21 +2973,17 @@ impl Database {
     /// Commits a transaction's operations on a cluster, where one consensus
     /// group cannot yet take model changes together with cell writes, nor
     /// cell writes of several shards (that needs two-phase commit): model
-    /// changes (and control cube writes) commit first, then the cell writes
-    /// of each shard. Cell coordinates are re-resolved by element name
+    /// changes (and every other operation bound for the catalog) commit
+    /// first, in their order, as one entry, then the cell writes of each
+    /// shard. The catalog follows the cell addresses of the operations it
+    /// takes by name as it stages them (see `transaction::for_cluster`);
+    /// cell coordinates of data cubes are re-resolved by element name
     /// against the committed model, since element ids are assigned by the
     /// catalog group. Each step is atomic; the sequence is not.
     fn commit_staged_on_cluster(&self, staged: &Model, ops: Vec<Op>, holder: u64) -> Result<u64> {
         // The shard leaders let the owner's writes through (see
         // [`Transaction::own`]).
-        let before = CURRENT_HOLDER.with(|h| h.replace(holder));
-        struct Restore(u64);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CURRENT_HOLDER.with(|h| h.set(self.0));
-            }
-        }
-        let _restore = Restore(before);
+        let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
         if let Some(lsn) = self.commit_staged_two_phase(staged, &ops)? {
             return Ok(lsn);
         }
@@ -3331,6 +3375,16 @@ thread_local! {
     static CURRENT_HOLDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Puts back the holder [`CURRENT_HOLDER`] had when it is dropped (a panic
+/// on the way included).
+struct RestoreHolder(u64);
+
+impl Drop for RestoreHolder {
+    fn drop(&mut self) {
+        CURRENT_HOLDER.with(|h| h.set(self.0));
+    }
+}
+
 fn remove_temp_files(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
@@ -3575,6 +3629,52 @@ mod broken_tests {
         assert_eq!(units("Nails"), 12.0);
     }
 
+    /// A model change committed by another writer in the moment before a
+    /// transaction's commit takes the gate: what the transaction's
+    /// addresses meant is worked out outside the gate (it stages the model
+    /// changes once more, and held off every writer of the database), and
+    /// the cells of the element the transaction added still land at it.
+    #[test]
+    fn the_addresses_of_a_commit_are_not_followed_under_the_gate() {
+        use crate::ops::CellWrite;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let element = |dimension: &str, name: &str| Op::AddElement {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: crate::dimension::ElementType::Numeric,
+        };
+        db.execute(vec![
+            Op::CreateDimension { name: "Item".into() },
+            element("Item", "Nails"),
+            Op::CreateDimension { name: "Figure".into() },
+            element("Figure", "Units"),
+            Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] },
+        ])
+        .unwrap();
+        let mut t = db.begin();
+        t.execute(vec![element("Item", "Bolts")]).unwrap();
+        let bolts = t.model().dimension("Item").unwrap().lookup("Item", "Bolts").unwrap();
+        t.execute(vec![Op::WriteCells {
+            cube: "Stock".into(),
+            cells: vec![CellWrite { coords: vec![bolts, 0], value: CellValue::Number(5.0) }],
+        }])
+        .unwrap();
+        transaction::BEFORE_GATE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |db: &Database| {
+                db.execute(vec![element("Item", "Screws")]).unwrap();
+            }))
+        });
+        transaction::STAGED_UNDER_GATE.with(|n| n.set(0));
+        t.commit().unwrap();
+        assert_eq!(transaction::STAGED_UNDER_GATE.with(|n| n.get()), 0);
+        let units = |item: &str| db.read_cell("Stock", &[item.into(), "Units".into()]).unwrap().as_number().unwrap();
+        assert_eq!((units("Bolts"), units("Screws")), (5.0, 0.0));
+    }
+
     /// A database that broke down takes no more changes; it still answers.
     #[test]
     fn a_broken_database_takes_no_more_changes() {
@@ -3591,5 +3691,461 @@ mod broken_tests {
         t.execute(vec![Op::CreateDimension { name: "F".into() }]).unwrap();
         assert!(t.commit().is_err());
         assert!(db.model().dimension("D").is_ok() && db.model().dimension("E").is_err());
+    }
+}
+
+#[cfg(test)]
+mod cluster_commit_tests {
+    use super::*;
+    use crate::annotation::Annotation;
+    use crate::dimension::{AttrValue, AttributeKind, ElementType};
+
+    /// A cluster of one node, as a database sees it: the catalog and shard
+    /// 0 are this database's own, their entries applied as every node
+    /// applies them.
+    struct OneNode {
+        db: parking_lot::Mutex<Weak<Database>>,
+    }
+
+    impl Remote for OneNode {
+        fn execute(&self, _database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+            let db = self.db.lock().upgrade().unwrap();
+            if let Some(shard) = shard {
+                let (write, accepted) = db.prepare_shard(shard, &ops, 0)?;
+                let lsn = db.applied_lsn(Some(shard)) + 1;
+                let lsn = db.apply_shard_entry(shard, lsn, now_ms() * 1000, &write, &ops)??;
+                drop(accepted);
+                return Ok(RemoteExecuted { lsn, catalog_lsn: write.catalog_lsn });
+            }
+            let ops = db.prepare_catalog(ops)?;
+            let lsn = db.last_lsn() + 1;
+            let lsn = db.apply_catalog_entry(lsn, now_ms() * 1000, &ops)??;
+            Ok(RemoteExecuted { lsn, catalog_lsn: lsn })
+        }
+        fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
+            Ok(0)
+        }
+        fn unlock_cube(&self, _: &str, _: u32, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
+            Ok(true)
+        }
+        fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
+            Ok(Vec::new())
+        }
+        fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
+            Ok(0)
+        }
+        fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn read_cells(&self, _: &str, _: u32, _: &str, _: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+            Ok(Vec::new())
+        }
+        fn serves_reads(&self, _: &str, _: u32) -> bool {
+            true
+        }
+        fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
+            None
+        }
+        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn add(dimension: &str, name: &str) -> Op {
+        Op::AddElement {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: ElementType::Numeric,
+        }
+    }
+
+    fn delete(dimension: &str, name: &str) -> Op {
+        Op::DeleteElement { dimension: dimension.into(), hierarchy: String::new(), name: name.into() }
+    }
+
+    fn code(dimension: &str) -> Op {
+        Op::AddAttribute { dimension: dimension.into(), name: "Code".into(), kind: AttributeKind::String }
+    }
+
+    /// The ids of a cell of `cube` in `t`'s model.
+    fn at(t: &Transaction<'_>, cube: &str, names: &[&str]) -> Vec<ElementId> {
+        let model = t.model();
+        let specs: Vec<ElementSpec> = names.iter().map(|n| (*n).into()).collect();
+        model.resolve(model.cube(cube).unwrap(), &specs).unwrap()
+    }
+
+    /// A write of attribute `Code` of an element, by its id in `t`'s model.
+    fn write_code(t: &Transaction<'_>, dimension: &str, element: &str, value: &str) -> Op {
+        let cube = format!("{ATTRIBUTES_PREFIX}{dimension}");
+        let coords = at(t, &cube, &[element, "Code"]);
+        Op::WriteCells { cube, cells: vec![CellWrite { coords, value: CellValue::String(value.into()) }] }
+    }
+
+    /// A database with dimension Region (North, South) and its attribute
+    /// Code, dimension Measure (Units) and cube Sales over the two, with
+    /// sandbox S of ann: a cluster of one node, or alone.
+    fn region(dir: &Path, cluster: bool) -> Arc<Database> {
+        let mut c = DatabaseConfig::in_dir("D", dir);
+        c.storage.sync_mode = SyncMode::Never;
+        c.sharding.shards = 1;
+        if cluster {
+            c.sharding.role = Some(crate::config::ClusterRole {
+                node: 1,
+                local_shards: vec![0],
+                catalog: true,
+                follower_reads: false,
+            });
+        }
+        let db = Database::open(c).unwrap();
+        if cluster {
+            db.set_remote(Arc::new(OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) }));
+        }
+        db.execute(vec![Op::CreateDimension { name: "Region".into() }, add("Region", "North"), add("Region", "South")])
+            .unwrap();
+        db.execute(vec![code("Region")]).unwrap();
+        db.execute(vec![Op::CreateDimension { name: "Measure".into() }, add("Measure", "Units")]).unwrap();
+        db.execute(vec![Op::CreateCube { name: "Sales".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
+            .unwrap();
+        db.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "S".into() }]).unwrap();
+        db
+    }
+
+    fn code_of(db: &Database, element: &str) -> Option<String> {
+        let model = db.model();
+        let d = model.dimension("Region").unwrap();
+        let id = d.lookup("Region", element).ok()?;
+        match d.attribute_value("Code", id) {
+            Some(AttrValue::Text(t)) => Some(t.clone()),
+            None => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The cells written into sandbox S, by element names.
+    fn inside(db: &Database) -> Option<Vec<(Vec<String>, CellValue)>> {
+        let model = db.model();
+        let s = model.sandbox("ann", "S")?;
+        let mut out = Vec::new();
+        for (cube, cells) in s.changes() {
+            let dims = model.cube_dimensions(model.cube(&cube).unwrap()).unwrap();
+            for c in cells {
+                let names: Vec<String> =
+                    dims.iter().zip(&c.coords).map(|(d, id)| d.element_name(*id).to_string()).collect();
+                out.push((names, c.value));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(out)
+    }
+
+    /// The annotations, by id, with the element names of their cells.
+    fn notes(db: &Database) -> Vec<(String, Vec<String>)> {
+        let model = db.model();
+        let mut out: Vec<(String, Vec<String>)> = model
+            .annotations()
+            .iter()
+            .map(|a| {
+                let dims = model.cube_dimensions(model.cube(&a.cube).unwrap()).unwrap();
+                let names = dims.iter().zip(&a.coords).map(|(d, id)| d.element_name(*id).to_string()).collect();
+                (a.id.clone(), names)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn units(db: &Database, region: &str) -> f64 {
+        db.read_cell("Sales", &[region.into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0)
+    }
+
+    /// Runs `script` on a database alone and on a cluster of one node,
+    /// and gives what `seen` makes of both (the same).
+    fn on_both<T: PartialEq + std::fmt::Debug>(mut script: impl FnMut(&Database), seen: impl Fn(&Database) -> T) -> T {
+        let mut out = Vec::new();
+        for cluster in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = region(dir.path(), cluster);
+            script(&db);
+            out.push(seen(&db));
+        }
+        let cluster = out.pop().unwrap();
+        let alone = out.pop().unwrap();
+        assert_eq!(cluster, alone, "a cluster ends where one node ends");
+        alone
+    }
+
+    /// Commits `t`, another writer's element West added to Region first.
+    fn commit_after_west(db: &Database, t: Transaction<'_>) {
+        db.execute(vec![add("Region", "West")]).unwrap();
+        t.commit().unwrap();
+    }
+
+    /// On a cluster, a transaction's attribute write of an element it
+    /// added counts what its own later operations did to that element as
+    /// on one node: a value of an element it deleted and added again is
+    /// gone (on a cluster it stayed, followed by name to the element added
+    /// again), and a write into a dimension it made and deleted is dropped
+    /// (it failed, after the model changes had committed: the commit said
+    /// it failed), or into one it made again under the name (the value is
+    /// not the dimension's made again).
+    #[test]
+    fn a_write_counts_the_transactions_own_later_changes() {
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "East")]).unwrap();
+                let w = write_code(&t, "Region", "East", "E");
+                t.execute(vec![w, delete("Region", "East"), add("Region", "East")]).unwrap();
+                // (A write of the element added again stays.)
+                t.execute(vec![add("Region", "Mid")]).unwrap();
+                let w = write_code(&t, "Region", "Mid", "M");
+                t.execute(vec![w]).unwrap();
+                commit_after_west(db, t);
+
+                let mut t = db.begin();
+                t.execute(vec![Op::CreateDimension { name: "Scratch".into() }, add("Scratch", "x"), code("Scratch")])
+                    .unwrap();
+                let w = write_code(&t, "Scratch", "x", "X");
+                t.execute(vec![w]).unwrap();
+                t.execute(vec![Op::DeleteDimension { name: "Scratch".into() }, add("Region", "Low")]).unwrap();
+                t.commit().unwrap();
+
+                // Made again under the name: another dimension, without the value.
+                let mut t = db.begin();
+                let scratch =
+                    || vec![Op::CreateDimension { name: "Scratch".into() }, add("Scratch", "y"), code("Scratch")];
+                t.execute(scratch()).unwrap();
+                let w = write_code(&t, "Scratch", "y", "Y");
+                t.execute(vec![w]).unwrap();
+                t.execute(vec![Op::DeleteDimension { name: "Scratch".into() }]).unwrap();
+                t.execute(scratch()).unwrap();
+                t.commit().unwrap();
+            },
+            |db| {
+                let model = db.model();
+                let d = model.dimension("Scratch").unwrap();
+                let y = d.lookup("Scratch", "y").unwrap();
+                let low = model.dimension("Region").unwrap().lookup("Region", "Low").is_ok();
+                let codes = ["East", "Mid", "West"].map(|e| code_of(db, e));
+                (codes, low, d.attribute_value("Code", y).cloned())
+            },
+        );
+        assert_eq!(seen, ([None, Some("M".into()), None], true, None));
+    }
+
+    /// A transaction that added an element and wrote an attribute of it
+    /// and of another, committed after another writer deleted the other:
+    /// the write of that one is left out and the rest commits, on a
+    /// cluster as on one node (on a cluster, the commit failed whole). The
+    /// holder of a commit on a cluster is put back. An attribute deleted
+    /// meanwhile fails the commit by name on both, and nothing of it is
+    /// committed.
+    #[test]
+    fn a_write_of_an_element_deleted_meanwhile_is_left_out() {
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "East"), add("Region", "Mid")]).unwrap();
+                let mut w = write_code(&t, "Region", "East", "E");
+                let Op::WriteCells { cells, .. } = &mut w else { unreachable!() };
+                let Op::WriteCells { cells: south, .. } = write_code(&t, "Region", "South", "S") else {
+                    unreachable!()
+                };
+                cells.extend(south);
+                t.execute(vec![w]).unwrap();
+                db.execute(vec![delete("Region", "South")]).unwrap();
+                CURRENT_HOLDER.with(|h| h.set(7));
+                t.commit().unwrap();
+                assert_eq!(CURRENT_HOLDER.with(|h| h.get()), 7);
+            },
+            |db| {
+                let d = db.model().dimension("Region").unwrap().clone();
+                (d.lookup("Region", "South").is_ok(), d.lookup("Region", "Mid").is_ok(), code_of(db, "East"))
+            },
+        );
+        assert_eq!(seen, (false, true, Some("E".into())));
+
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "Far")]).unwrap();
+                let w = write_code(&t, "Region", "Far", "F");
+                t.execute(vec![w]).unwrap();
+                db.execute(vec![Op::DeleteAttribute { dimension: "Region".into(), name: "Code".into() }]).unwrap();
+                let failed = t.commit().unwrap_err().to_string();
+                assert!(failed.contains("ElementAttributes_Region"), "{failed}");
+            },
+            |db| db.model().dimension("Region").unwrap().lookup("Region", "Far").is_ok(),
+        );
+        assert!(!seen);
+    }
+
+    fn edge(dimension: &str, parent: &str, child: &str) -> Op {
+        Op::AddEdge {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            parent: parent.into(),
+            child: child.into(),
+            weight: 1.0,
+        }
+    }
+
+    /// An attribute written of an element a transaction added, which a
+    /// later operation of it made a consolidation (the same id, another
+    /// type), committed after another writer added an element: the value
+    /// is the element's on a cluster as on one node, and the other
+    /// element has none. (On a cluster it was dropped: the type it was
+    /// written with was looked for where the transaction left it.)
+    #[test]
+    fn a_write_of_an_element_a_later_operation_retyped_stays() {
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "East")]).unwrap();
+                let w = write_code(&t, "Region", "East", "E");
+                t.execute(vec![w, edge("Region", "East", "North")]).unwrap();
+                commit_after_west(db, t);
+            },
+            |db| {
+                let d = db.model().dimension("Region").unwrap().clone();
+                let east = d.element(d.lookup("Region", "East").unwrap()).unwrap().etype;
+                (east, code_of(db, "East"), code_of(db, "West"))
+            },
+        );
+        assert_eq!(seen, (ElementType::Consolidated, Some("E".into()), None));
+    }
+
+    /// Writes into a sandbox naming an element a transaction added, then
+    /// the sandbox discarded or deleted by the transaction: on a cluster as
+    /// on one node, nothing of them is left (on a cluster, they were
+    /// written after the discard, or failed after the delete with the rest
+    /// committed), while a write after the discard stays at the element it
+    /// named, not at the other writer's.
+    #[test]
+    fn writes_into_a_sandbox_keep_their_place_among_the_operations() {
+        let sandbox = |name: &str| Op::CreateSandbox { owner: "ann".into(), name: name.into() };
+        let write = |t: &Transaction<'_>, name: &str, region: &str, v: f64| Op::SandboxWrite {
+            owner: "ann".into(),
+            name: name.into(),
+            cube: "Sales".into(),
+            cells: vec![CellWrite { coords: at(t, "Sales", &[region, "Units"]), value: CellValue::Number(v) }],
+        };
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "East")]).unwrap();
+                let w = write(&t, "S", "East", 5.0);
+                t.execute(vec![w, Op::DiscardSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }])
+                    .unwrap();
+                t.execute(vec![add("Region", "Mid")]).unwrap();
+                let w = write(&t, "S", "Mid", 9.0);
+                t.execute(vec![w, sandbox("T")]).unwrap();
+                let w = write(&t, "T", "East", 7.0);
+                t.execute(vec![w, Op::DeleteSandbox { owner: "ann".into(), name: "T".into() }]).unwrap();
+                commit_after_west(db, t);
+            },
+            |db| (inside(db), db.model().sandbox("ann", "T").is_some()),
+        );
+        assert_eq!(seen, (Some(vec![(vec!["Mid".into(), "Units".into()], CellValue::Number(9.0))]), false));
+    }
+
+    /// An annotation of a cell of an element a transaction added, deleted
+    /// by the transaction: gone on a cluster as on one node (on a cluster,
+    /// it was set after the delete, and stayed), while another stays at
+    /// the element it named, not at the other writer's.
+    #[test]
+    fn an_annotation_set_and_deleted_by_a_transaction_is_gone() {
+        let note = |t: &Transaction<'_>, id: &str| Op::SetAnnotation {
+            annotation: Annotation {
+                id: id.into(),
+                cube: "Sales".into(),
+                coords: at(t, "Sales", &["East", "Units"]),
+                text: "a note".into(),
+                creator: "ann".into(),
+                created_ms: 1,
+                updated_by: None,
+                updated_ms: None,
+                extra: Vec::new(),
+            },
+        };
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "East")]).unwrap();
+                let (a, b) = (note(&t, "a"), note(&t, "b"));
+                t.execute(vec![a, Op::DeleteAnnotation { id: "a".into() }, b]).unwrap();
+                commit_after_west(db, t);
+            },
+            notes,
+        );
+        assert_eq!(seen, vec![("b".to_string(), vec!["East".to_string(), "Units".to_string()])]);
+    }
+
+    /// A data cube's cell of an element a transaction wrote, then deleted
+    /// and added again: empty on a cluster as on one node (on a cluster,
+    /// the write was named on the model as the transaction left it, and
+    /// landed on the element added again), and its other cells stay.
+    #[test]
+    fn a_data_cell_of_an_element_deleted_and_added_again_is_gone() {
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                t.execute(vec![add("Region", "East")]).unwrap();
+                let cells = [("East", 5.0), ("North", 3.0)]
+                    .map(|(r, v)| CellWrite { coords: at(&t, "Sales", &[r, "Units"]), value: CellValue::Number(v) });
+                t.execute(vec![Op::WriteCells { cube: "Sales".into(), cells: cells.into() }]).unwrap();
+                t.execute(vec![delete("Region", "East"), add("Region", "East")]).unwrap();
+                commit_after_west(db, t);
+            },
+            |db| ["East", "North", "West"].map(|r| units(db, r)),
+        );
+        assert_eq!(seen, [0.0, 3.0, 0.0]);
+    }
+
+    /// A run on a cluster that adds 100,000 elements and writes an
+    /// attribute of each commits in a time that goes with its operations:
+    /// each element is named once for the catalog and followed once there.
+    /// (Each write was looked at again after every later operation of the
+    /// run: some 5,000,000,000 looks.) It ends as on one node.
+    #[test]
+    fn a_large_run_commits_on_a_cluster_in_a_time_that_goes_with_its_operations() {
+        const N: usize = 100_000;
+        let mut took = Vec::new();
+        let seen = on_both(
+            |db| {
+                let mut t = db.begin();
+                let mut ops = Vec::with_capacity(2 * N);
+                // (North and South are 0 and 1, the attribute Code 0.)
+                for i in 0..N {
+                    ops.push(add("Region", &format!("E{i}")));
+                    ops.push(Op::WriteCells {
+                        cube: format!("{ATTRIBUTES_PREFIX}Region"),
+                        cells: vec![CellWrite {
+                            coords: vec![(2 + i) as ElementId, 0],
+                            value: CellValue::String(format!("c{i}")),
+                        }],
+                    });
+                }
+                t.execute(ops).unwrap();
+                transaction::ADDRESSES_NAMED.with(|n| n.set(0));
+                let started = Instant::now();
+                t.commit().unwrap();
+                took.push(started.elapsed());
+                let named = transaction::ADDRESSES_NAMED.with(|n| n.get());
+                if db.config.sharding.role.is_some() {
+                    assert_eq!(named, 4 * N as u64, "each element and the attribute, named and followed once each");
+                }
+            },
+            |db| {
+                let d = db.model().dimension("Region").unwrap().clone();
+                (d.default_hierarchy().unwrap().len(), code_of(db, "E0"), code_of(db, &format!("E{}", N - 1)))
+            },
+        );
+        assert_eq!(seen, (N + 2, Some("c0".into()), Some(format!("c{}", N - 1))));
+        assert!(took[1] < Duration::from_secs(60), "{took:?}");
     }
 }

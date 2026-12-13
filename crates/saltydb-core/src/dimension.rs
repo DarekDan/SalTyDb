@@ -1355,13 +1355,26 @@ impl Dimension {
     /// to different elements.)
     pub fn element_as_in(&self, other: &Dimension, id: ElementId) -> Option<ElementId> {
         let then = other.element(id)?;
-        let key = NameKey::new(&then.name);
+        self.element_like(id, &then.name, then.etype, then.hierarchy.as_ref())
+    }
+
+    /// The element named `name`, of type `etype`, a consolidation of
+    /// `hierarchy`'s own (`None`: a leaf): the one at `id` if that is it,
+    /// else the one of that name (see [`Self::element_as_in`]).
+    pub fn element_like(
+        &self,
+        id: ElementId,
+        name: &str,
+        etype: ElementType,
+        hierarchy: Option<&NameKey>,
+    ) -> Option<ElementId> {
+        let key = NameKey::new(name);
         let alike =
-            |e: &ElementEntry| e.etype == then.etype && e.hierarchy == then.hierarchy && NameKey::new(&e.name) == key;
+            |e: &ElementEntry| e.etype == etype && e.hierarchy.as_ref() == hierarchy && NameKey::new(&e.name) == key;
         if self.element(id).is_some_and(alike) {
             return Some(id);
         }
-        let found = match &then.hierarchy {
+        let found = match hierarchy {
             None => self.leaves.get(&key).copied(),
             Some(h) => self.hierarchies.get(h).and_then(|h| h.by_name.get(&key).copied()),
         }?;

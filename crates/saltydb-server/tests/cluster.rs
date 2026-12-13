@@ -1965,3 +1965,135 @@ fn a_cube_loaded_through_a_replica_is_read_whole_at_once() {
         n.stop();
     }
 }
+
+/// A run on a cluster that adds an element and writes its attribute,
+/// committed after another node added an element to the same dimension:
+/// the value is the run's element's on every node, and the other element
+/// has none. (The catalog gave the run's element the next id on its own
+/// model, and the write, an id of the run's model, landed on the other
+/// node's element.)
+#[test]
+fn a_runs_attribute_of_its_new_element_stays_with_it_on_a_cluster() {
+    use saltydb_core::{AttrValue, CellValue, ElementType};
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(2, 1);
+    let a = cl.start(0, dir.path());
+    let b = cl.start(1, dir.path());
+    a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    a.ok(
+        "POST",
+        "/Dimensions('Region')/Hierarchies('Region')/ElementAttributes",
+        json!({ "Name": "Code", "Type": "String" }),
+    );
+    wait_until("the attribute on b", || b.db().model().dimension("}ElementAttributes_Region").is_ok());
+    let add = |name: &str| Op::AddElement {
+        dimension: "Region".into(),
+        hierarchy: String::new(),
+        name: name.into(),
+        element_type: ElementType::Numeric,
+    };
+    let db = b.db();
+    let mut tx = db.begin();
+    tx.execute(vec![add("East")]).unwrap();
+    let model = tx.model();
+    let cube = model.cube("}ElementAttributes_Region").unwrap();
+    let coords = model.resolve(cube, &["East".into(), "Code".into()]).unwrap();
+    tx.execute(vec![Op::WriteCells {
+        cube: "}ElementAttributes_Region".into(),
+        cells: vec![CellWrite { coords: coords.clone(), value: CellValue::String("E".into()) }],
+    }])
+    .unwrap();
+    a.db().execute(vec![add("West")]).unwrap();
+    let west = a.db().model().dimension("Region").unwrap().lookup("Region", "West").unwrap();
+    assert_eq!(west, coords[0], "the other node's element took the run's id");
+    tx.commit().unwrap();
+    for (name, n) in [("a", &a), ("b", &b)] {
+        wait_for(&format!("the attribute on {name}"), || {
+            let model = n.db().model();
+            let d = model.dimension("Region").map_err(|e| e.to_string())?;
+            let code = |e: &str| d.lookup("Region", e).ok().and_then(|id| d.attribute_value("Code", id).cloned());
+            match (code("East"), code("West")) {
+                (Some(AttrValue::Text(t)), None) if t == "E" => Ok(()),
+                seen => Err(format!("{seen:?}")),
+            }
+        });
+    }
+    a.stop();
+    b.stop();
+}
+
+/// A run on a cluster that writes attributes of elements it added ends as
+/// the same run on one node does, on every node: the value of an element
+/// it deleted and added again is gone, and a write into a dimension it
+/// made and deleted again is dropped (the catalog stages the run's
+/// operations in their order, following each write's elements by name
+/// where it stands among them).
+#[test]
+fn a_runs_later_attribute_writes_count_its_own_later_changes_on_a_cluster() {
+    use saltydb_core::{AttrValue, AttributeKind, CellValue, ElementType};
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let cl = Cluster::new(2, 1);
+    let a = cl.start(0, dir.path());
+    let b = cl.start(1, dir.path());
+    a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
+    a.ok(
+        "POST",
+        "/Dimensions('Region')/Hierarchies('Region')/ElementAttributes",
+        json!({ "Name": "Code", "Type": "String" }),
+    );
+    wait_until("the attribute on b", || b.db().model().dimension("}ElementAttributes_Region").is_ok());
+    let add = |dimension: &str, name: &str| Op::AddElement {
+        dimension: dimension.into(),
+        hierarchy: String::new(),
+        name: name.into(),
+        element_type: ElementType::Numeric,
+    };
+    let code = |tx: &saltydb_core::Transaction<'_>, dimension: &str, element: &str, value: &str| {
+        let cube = format!("}}ElementAttributes_{dimension}");
+        let model = tx.model();
+        let coords = model.resolve(model.cube(&cube).unwrap(), &[element.into(), "Code".into()]).unwrap();
+        Op::WriteCells { cube, cells: vec![CellWrite { coords, value: CellValue::String(value.into()) }] }
+    };
+    let db = b.db();
+    let mut tx = db.begin();
+    tx.execute(vec![add("Region", "East")]).unwrap();
+    let w = code(&tx, "Region", "East", "E");
+    tx.execute(vec![w]).unwrap();
+    tx.execute(vec![
+        Op::DeleteElement { dimension: "Region".into(), hierarchy: String::new(), name: "East".into() },
+        add("Region", "East"),
+        add("Region", "West"),
+    ])
+    .unwrap();
+    let w = code(&tx, "Region", "West", "W");
+    tx.execute(vec![w]).unwrap();
+    tx.commit().unwrap();
+
+    let mut tx = db.begin();
+    tx.execute(vec![
+        Op::CreateDimension { name: "Scratch".into() },
+        add("Scratch", "x"),
+        Op::AddAttribute { dimension: "Scratch".into(), name: "Code".into(), kind: AttributeKind::String },
+    ])
+    .unwrap();
+    let w = code(&tx, "Scratch", "x", "X");
+    tx.execute(vec![w]).unwrap();
+    tx.execute(vec![Op::DeleteDimension { name: "Scratch".into() }, add("Region", "Mid")]).unwrap();
+    tx.commit().unwrap();
+    for (name, n) in [("a", &a), ("b", &b)] {
+        wait_for(&format!("the runs on {name}"), || {
+            let model = n.db().model();
+            let d = model.dimension("Region").map_err(|e| e.to_string())?;
+            let code = |e: &str| d.lookup("Region", e).ok().map(|id| d.attribute_value("Code", id).cloned());
+            let scratch = model.dimension("Scratch").is_ok();
+            match (code("East"), code("West"), code("Mid"), scratch) {
+                (Some(None), Some(Some(AttrValue::Text(w))), Some(None), false) if w == "W" => Ok(()),
+                seen => Err(format!("{seen:?}")),
+            }
+        });
+    }
+    a.stop();
+    b.stop();
+}

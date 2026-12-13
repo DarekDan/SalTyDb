@@ -237,6 +237,43 @@ fn a_transactions_cells_of_an_element_deleted_meanwhile_are_left_out() {
     }
 }
 
+/// A transaction's holds follow the elements they named as its cells do:
+/// a hold of an element it added stays at that element where another
+/// writer added one to the same dimension meanwhile, and a hold of an
+/// element deleted meanwhile is left out while the rest commits, live and
+/// from the log. (The first held the other writer's element; the second
+/// failed the commit whole.)
+#[test]
+fn a_transactions_holds_follow_its_elements() {
+    use saltydb_core::spread::{HoldAction, HoldChange};
+    let db = small();
+    let mut tx = db.begin();
+    tx.execute(vec![add("A", "", "d", ElementType::Numeric), edge("A", "", "Tot", "d", 1.0)]).unwrap();
+    let model = tx.model();
+    let at = |names: &[&str]| model.resolve(model.cube("C").unwrap(), &specs(names)).unwrap();
+    let cells = vec![at(&["d", "v"]), at(&["a", "v"]), at(&["b", "v"])];
+    tx.execute(vec![Op::SetHolds {
+        user: "ann".into(),
+        cube: "C".into(),
+        change: HoldChange { action: HoldAction::Hold, cells },
+    }])
+    .unwrap();
+    db.execute(vec![add("A", "", "e", ElementType::Numeric), delete("A", "", "b")]).unwrap();
+    assert_eq!(ids(&db, "C", &["e", "v"]), at(&["d", "v"]), "the other element took the transaction's id");
+    tx.commit().unwrap();
+    let check = |db: &Db| {
+        let mut held: Vec<Vec<saltydb_core::ElementId>> =
+            db.model().holds("ann", "C").expect("the holds").leaves.iter().cloned().collect();
+        held.sort();
+        let mut want = vec![ids(db, "C", &["d", "v"]), ids(db, "C", &["a", "v"])];
+        want.sort();
+        assert_eq!(held, want);
+    };
+    check(&db);
+    let db = db.reopen();
+    check(&db);
+}
+
 /// A write that names an element that is gone is refused with the
 /// element's name and dimension, not its place in the dimension.
 #[test]

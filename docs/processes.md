@@ -276,13 +276,25 @@ changes (cell writes, consolidations and rules over them included), and commits 
 record. Readers see nothing of it before it commits.
 
 When other model changes were committed while the run went on, its changes are staged again on
-the model as it is at its commit, and each cell it wrote (and each annotation) goes to the element
-it named: an element the run added stays the run's even where another writer added one to the same
-dimension meanwhile. Cells of an element another writer deleted meanwhile are left out, as the
-delete would have purged them had the run committed first; the run's other changes commit (an
-element of that name added later starts empty). A model change of the run that conflicts with one
-committed meanwhile (the same element added by both, say) fails the commit by name, and nothing of
-the run is committed.
+the model as it is at its commit, and each cell it wrote (and each write into a sandbox, annotation
+and spreading hold) goes to the element it named, by name: an element the run added stays the run's
+even where another writer added one to the same dimension meanwhile. Cells of an element another
+writer deleted meanwhile go to the element of that name and type the model has at the commit, if
+it has one (the element was deleted and added again meanwhile); where it has none they are left
+out, as the delete would have purged them had the run committed first, and the run's other changes
+commit (an element of that name added after the commit starts empty). A run that only wrote into
+sandboxes commits the same way. A model change of the run that conflicts with one committed
+meanwhile (the same element added by both, say) fails the commit by name, and nothing of the run is
+committed.
+
+On a cluster the run ends as on one node. Its model changes, writes of attribute and control
+cubes, writes into sandboxes, annotations and holds go to the catalog as one entry, in the order
+the run made them, each write with the names of the elements it named; the catalog stages them on
+its model as it is and follows each write to its elements by name where it stands among the rest,
+as one node does (the catalog gives an element the run added its id as it commits). Its cell writes
+of data cubes go to their shards by element names, resolved where the catalog's entry leaves the
+model: cells of an element the run itself deleted later (added again or not), or of a cube it
+deleted later, are left out, as on one node.
 
 | How the run ends | Its changes |
 | --- | --- |

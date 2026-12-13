@@ -159,6 +159,11 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::AssignShard { .. }
         | Op::WriteCells { .. }
         | Op::IncrementCells { .. } => stage_objects(model, op, effects, cache_limit, now),
+        // (Its addresses followed onto the model as it is here.)
+        Op::Addressed { .. } => match super::transaction::followed_on(model, op) {
+            Some(op) => stage(model, &op, effects, cache_limit, now),
+            None => Ok(()),
+        },
     }
 }
 

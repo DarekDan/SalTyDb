@@ -75,7 +75,7 @@ pub(super) fn is_tx_op(op: &Op) -> bool {
     matches!(op, Op::PrepareTx { .. } | Op::CommitTx { .. } | Op::AbortTx { .. })
 }
 
-fn is_data(op: &Op) -> bool {
+pub(super) fn is_data(op: &Op) -> bool {
     op.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}'))
 }
 

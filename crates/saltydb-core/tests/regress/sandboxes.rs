@@ -134,6 +134,42 @@ fn elements_added_later_are_usable_inside() {
     assert_eq!(shown(&db, &["Tot", "v"]), 13.0);
 }
 
+/// A transaction that only writes into a sandbox, committed after another
+/// writer deleted an element it wrote: those cells are left out (as the
+/// delete would have purged them) and the rest commits, live and from the
+/// log; an element of that name added later is empty inside. (The commit
+/// failed whole: the writes were checked against the model as it is,
+/// where their transaction's commit of other changes follows them.)
+#[test]
+fn writes_inside_of_an_element_deleted_meanwhile_are_left_out() {
+    let db = boxed();
+    let mut tx = db.begin();
+    let cells = [(&["a", "v"], 10.0), (&["b", "v"], 20.0)]
+        .map(|(at, v)| CellWrite { coords: ids(&db, "C", at), value: CellValue::Number(v) });
+    tx.execute(vec![Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "C".into(), cells: cells.into() }])
+        .unwrap();
+    db.execute(vec![delete("A", "", "b")]).unwrap();
+    tx.commit().unwrap();
+    let check = |db: &Db| {
+        // 10 - 4
+        assert_eq!((shown(db, &["a", "v"]), shown(db, &["Tot", "v"])), (10.0, 6.0));
+    };
+    check(&db);
+    let db = db.reopen();
+    check(&db);
+    db.execute(vec![add("A", "", "b", ElementType::Numeric)]).unwrap();
+    assert_eq!(shown(&db, &["b", "v"]), 0.0);
+    // Nothing was written: no record.
+    let mut tx = db.begin();
+    let b = ids(&db, "C", &["b", "v"]);
+    let cells = vec![CellWrite { coords: b, value: CellValue::Number(1.0) }];
+    tx.execute(vec![Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "C".into(), cells }]).unwrap();
+    db.execute(vec![delete("A", "", "b")]).unwrap();
+    let last = db.last_lsn();
+    tx.commit().unwrap();
+    assert_eq!(db.last_lsn(), last);
+}
+
 /// An element deleted and put back has no cell in the sandbox either.
 #[test]
 fn an_element_put_back_is_empty_inside() {

@@ -142,8 +142,12 @@ const PART_TTL_US: u64 = 3_600_000_000;
 impl Cmd {
     /// Operations and cells: what the command's size goes by.
     fn weight(&self) -> usize {
-        let cells =
-            |ops: &[Op]| ops.iter().map(|op| 1 + op.cell_writes().map_or(0, |(_, cells)| cells.len())).sum::<usize>();
+        // (A transaction's write sent with what its ids meant: its cells.)
+        let written = |op: &Op| match op {
+            Op::Addressed { op, .. } => op.cell_writes().map_or(0, |(_, cells)| cells.len()),
+            op => op.cell_writes().map_or(0, |(_, cells)| cells.len()),
+        };
+        let cells = |ops: &[Op]| ops.iter().map(|op| 1 + written(op)).sum::<usize>();
         cells(&self.ops) + self.batch.iter().map(Cmd::weight).sum::<usize>()
     }
 
@@ -1983,6 +1987,24 @@ mod tests {
         assert!(pieces[0].pieces(16).is_none());
         // Another command has another id.
         assert_ne!(cmd.pieces(4_096).unwrap()[0].part.as_ref().unwrap().id, pieces[0].part.as_ref().unwrap().id);
+    }
+
+    /// A transaction's write sent to the catalog with what its ids meant
+    /// weighs its cells, as the write does by itself: a large one is cut
+    /// into pieces. (It weighed one operation, and went as one entry
+    /// whatever its size.)
+    #[test]
+    fn a_write_sent_with_what_its_ids_meant_weighs_its_cells() {
+        use saltydb_core::{CellValue, CellWrite};
+        let cells: Vec<CellWrite> =
+            (0..5_000).map(|i| CellWrite { coords: vec![i, 0], value: CellValue::String(format!("c{i}")) }).collect();
+        let write = Op::WriteCells { cube: "}ElementAttributes_Wide".into(), cells };
+        let cmd =
+            |op: Op| Cmd { timestamp_us: 1, ops: vec![op], shard: None, batch: Vec::new(), part: None, user: None };
+        let alone = cmd(write.clone());
+        let addressed = cmd(Op::Addressed { meant: Vec::new(), op: Box::new(write) });
+        assert_eq!(addressed.weight(), alone.weight());
+        assert!(addressed.pieces(4_096).is_some());
     }
 
     /// The pieces of a command are kept as their entries are applied (an
