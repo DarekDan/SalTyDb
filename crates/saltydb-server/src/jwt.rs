@@ -446,4 +446,23 @@ mod tests {
         let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_str(RSA_JWK).unwrap();
         assert_eq!(jwk.thumbprint(ThumbprintHash::SHA256).unwrap().len(), 43);
     }
+
+    #[test]
+    fn the_published_key_of_a_signing_key_checks_its_tokens() {
+        // (The key set entry the library makes of a signing key, through the
+        // key utilities: RSA and both ECDSA curves. The library makes an
+        // Ed25519 entry only of a key without its public half, which ring
+        // does not write, so that one is checked on its own below.)
+        install();
+        for alg in ALL.into_iter().filter(|a| matches!(a.family(), AlgorithmFamily::Rsa | AlgorithmFamily::Ec)) {
+            let (signing, _, _) = keys(alg);
+            let jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&signing, alg).unwrap();
+            let published = DecodingKey::from_jwk(&jwk).unwrap();
+            assert!(decodes(&encode(alg, &signing), alg, &published), "{alg:?}: its published key refused its token");
+        }
+        let pkcs8 = sig::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let public = sig::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap().public_key().as_ref().to_vec();
+        assert_eq!(ed_pub_components_from_private_key(pkcs8.as_ref(), &EllipticCurve::Ed25519).unwrap(), public);
+        assert!(ed_pub_components_from_private_key(pkcs8.as_ref(), &EllipticCurve::P256).is_err());
+    }
 }
