@@ -386,6 +386,97 @@ fn memory_of_zero_out_and_rule_extract() {
     assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 0);
 }
 
+/// A million stored cells written to zero in one transaction, as
+/// `ViewZeroOut` does: what the list of writes, the staging and the
+/// commit each hold at most; alone, and after a change to the model in
+/// the same transaction (a view made first, as a process does before it
+/// zeroes the view out), when the writes are kept as operations and as
+/// effects both.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_transaction_writing_a_million_zeros() {
+    use saltydb_core::{CellValue, CellWrite};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 500)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix}{i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let grid = model.cube("Grid").unwrap().clone();
+    let n = 1_000_000usize;
+    let coords: Vec<Vec<saltydb_core::ElementId>> = (0..n)
+        .map(|i| {
+            let (r, c) = (format!("r{}", i / 500), format!("c{}", i % 500));
+            model.resolve(&grid, &[r.as_str().into(), c.as_str().into()]).unwrap()
+        })
+        .collect();
+    drop((model, grid));
+    let cells = coords
+        .iter()
+        .enumerate()
+        .map(|(i, k)| CellWrite { coords: k.clone(), value: CellValue::Number(i as f64 + 1.0) });
+    db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: cells.collect() }]).unwrap();
+    let mb = |b: usize| b >> 20;
+    for with_view in [false, true] {
+        let start = LIVE.load(Relaxed);
+        PEAK.store(start, Relaxed);
+        let writes: Vec<CellWrite> =
+            coords.iter().map(|k| CellWrite { coords: k.clone(), value: CellValue::Number(0.0) }).collect();
+        let listed = LIVE.load(Relaxed) - start;
+        let mut t = db.begin();
+        if with_view {
+            let view = saltydb_core::view::View {
+                name: "all".into(),
+                kind: saltydb_core::view::ViewKind::Native(saltydb_core::view::NativeView {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    titles: Vec::new(),
+                    suppress_empty_columns: false,
+                    suppress_empty_rows: false,
+                    format_string: String::new(),
+                    extract: saltydb_core::view::ViewExtract::default(),
+                }),
+            };
+            t.execute(vec![Op::CreateView { cube: "Grid".into(), view }]).unwrap();
+        }
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        t.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: writes }]).unwrap();
+        let staging = PEAK.load(Relaxed) - before;
+        let staged = LIVE.load(Relaxed) - start;
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        t.commit().unwrap();
+        println!(
+            "{}: the list of writes {} MB; staging {} MB at most over it, {} MB held once staged; the commit {} MB at most over that ({} MB over the start)",
+            if with_view { "after a model change" } else { "alone" },
+            mb(listed),
+            mb(staging),
+            mb(staged),
+            mb(PEAK.load(Relaxed) - before),
+            mb(PEAK.load(Relaxed) - start)
+        );
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 0);
+        // (Written again for the next round.)
+        let cells = coords.iter().map(|k| CellWrite { coords: k.clone(), value: CellValue::Number(1.0) }).collect();
+        db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    }
+}
+
 /// What one write costs beside a reader in a cube of string cells, and
 /// what reading a total costs inside a transaction that has written many
 /// cells: neither copies the cells there are.
