@@ -589,33 +589,41 @@ fn a_copy_is_not_read_behind_what_the_leader_answered() {
                 continue;
             }
             for by_query in [true, false] {
-                // For two seconds after a commit of two shards, the reads
-                // of the node it went through go to their leaders.
-                reader.db().execute(vec![write("C0", value), write("C1", value)]).unwrap();
-                value += 1.0;
-                led_by.db().execute(vec![write(c, value)]).unwrap();
-                let served = reader.db().reads_served_by_replicas();
-                let got = if by_query {
-                    let of = "SELECT {[Region].[Region].[North]} ON 0 FROM";
-                    let q = format!("{of} [{c}] WHERE ([Measure].[Measure].[Sales])");
-                    reader.mdx(&q)[0].as_f64()
-                } else {
-                    let (db, m) = (reader.db(), reader.db().model());
-                    let cube = m.cube(c).unwrap();
-                    let at = m.resolve(cube, &["North".into(), "Sales".into()]).unwrap();
-                    db.read_cells(&m, cube, vec![at]).unwrap()[0].as_number()
-                };
-                if reader.db().reads_served_by_replicas() != served {
-                    // (Slow: the two seconds are over, and the reader's copy
-                    // answered. It has the reader's own write; the leader's
-                    // write it was not told of may be a heartbeat away.)
-                    assert!(got == Some(value - 1.0) || got == Some(value), "{got:?} of {value} (query: {by_query})");
-                    continue;
+                // (Again when the copy answered: under load the two seconds
+                // can be over before the read.)
+                for _ in 0..5 {
+                    // For two seconds after a commit of two shards, the reads
+                    // of the node it went through go to their leaders.
+                    reader.db().execute(vec![write("C0", value), write("C1", value)]).unwrap();
+                    value += 1.0;
+                    led_by.db().execute(vec![write(c, value)]).unwrap();
+                    let served = reader.db().reads_served_by_replicas();
+                    let got = if by_query {
+                        let of = "SELECT {[Region].[Region].[North]} ON 0 FROM";
+                        let q = format!("{of} [{c}] WHERE ([Measure].[Measure].[Sales])");
+                        reader.mdx(&q)[0].as_f64()
+                    } else {
+                        let (db, m) = (reader.db(), reader.db().model());
+                        let cube = m.cube(c).unwrap();
+                        let at = m.resolve(cube, &["North".into(), "Sales".into()]).unwrap();
+                        db.read_cells(&m, cube, vec![at]).unwrap()[0].as_number()
+                    };
+                    if reader.db().reads_served_by_replicas() != served {
+                        // (Slow: the two seconds are over, and the reader's copy
+                        // answered. It has the reader's own write; the leader's
+                        // write it was not told of may be a heartbeat away.)
+                        assert!(
+                            got == Some(value - 1.0) || got == Some(value),
+                            "{got:?} of {value} (query: {by_query})"
+                        );
+                        continue;
+                    }
+                    assert_eq!(got, Some(value), "read through the leader (query: {by_query})");
+                    asked += 1;
+                    let (seen, applied) = (reader.db().seen_lsn(shard(c)), led_by.db().applied_lsn(Some(shard(c))));
+                    assert!(seen >= applied, "seen {seen}, the leader answered at {applied} (query: {by_query})");
+                    break;
                 }
-                assert_eq!(got, Some(value), "read through the leader (query: {by_query})");
-                asked += 1;
-                let (seen, applied) = (reader.db().seen_lsn(shard(c)), led_by.db().applied_lsn(Some(shard(c))));
-                assert!(seen >= applied, "seen {seen}, the leader answered at {applied} (query: {by_query})");
             }
         }
     }
