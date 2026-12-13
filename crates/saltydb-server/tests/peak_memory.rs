@@ -112,8 +112,13 @@ fn send(method: &str, api: &str, path: &str, body: Option<Value>) -> (u16, usize
 /// body's writer, is let go of first: it would count against the next.)
 fn peak_of<R>(f: impl FnOnce() -> R) -> (R, usize) {
     let mut before = LIVE.load(Ordering::Relaxed);
+    // (At most two seconds: something of the process's own that never
+    // settles only adds to a run, and `least_peak` keeps the least.)
     let mut still = 0;
-    while still < 5 {
+    for _ in 0..100 {
+        if still == 5 {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
         let now = LIVE.load(Ordering::Relaxed);
         still = if now == before { still + 1 } else { 0 };

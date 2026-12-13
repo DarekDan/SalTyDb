@@ -369,10 +369,23 @@ const MESSAGE_ENTRIES: usize = 100_000;
 /// (The lines are counted first and only the latest are read into
 /// entries: the latest 100,000 were made into maps and held, then
 /// filtered.)
-fn message_entries(mut wanted: impl FnMut(&str) -> bool, mut visit: impl FnMut(Map<String, Value>) -> bool) {
+fn message_entries(wanted: impl FnMut(&str) -> bool, visit: impl FnMut(Map<String, Value>) -> bool) {
+    if let Some(log) = EVENT_LOG.get() {
+        message_entries_in(&log.directory, MESSAGE_ENTRIES, wanted, visit);
+    }
+}
+
+/// `message_entries` of the event log in `directory`, of its latest `most`
+/// lines. (A line that is not text is passed over, not the end of its
+/// file: the lines after it are counted, so they keep their numbers.)
+fn message_entries_in(
+    directory: &std::path::Path,
+    most: usize,
+    mut wanted: impl FnMut(&str) -> bool,
+    mut visit: impl FnMut(Map<String, Value>) -> bool,
+) {
     use std::io::{BufRead, Read};
-    let Some(log) = EVENT_LOG.get() else { return };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&log.directory)
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
         .map(|d| {
             d.flatten()
                 .map(|e| e.path())
@@ -394,18 +407,22 @@ fn message_entries(mut wanted: impl FnMut(&str) -> bool, mut visit: impl FnMut(M
         }
         lines + usize::from(last != b'\n')
     };
-    let total: usize = files.iter().map(lines_of).sum();
-    let first = total.saturating_sub(MESSAGE_ENTRIES);
-    let mut id = 0usize;
-    for f in files {
-        let Ok(file) = std::fs::File::open(&f) else { continue };
-        for line in std::io::BufReader::new(file).lines() {
+    let counts: Vec<usize> = files.iter().map(lines_of).collect();
+    let first = counts.iter().sum::<usize>().saturating_sub(most);
+    let (mut id, mut start) = (0usize, 0usize);
+    for (f, count) in files.iter().zip(counts) {
+        // (A file's lines are numbered from those counted before it, even
+        // where one of those could not be read to its end.)
+        id = id.max(start);
+        start += count;
+        let Ok(file) = std::fs::File::open(f) else { continue };
+        for line in std::io::BufReader::new(file).split(b'\n') {
             let Ok(line) = line else { break };
             id += 1;
             if id <= first {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
             let mut message = v["fields"]["message"].as_str().unwrap_or_default().to_string();
             if let Some(fields) = v["fields"].as_object() {
                 for (k, x) in fields {
@@ -500,5 +517,51 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
             Ok(Reply::no_content())
         }
         _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    /// An event log entry's `ID` is its line in the whole log, and only the
+    /// latest lines are read: a line that is not text (or not an entry) is
+    /// passed over and the lines after it, in its file and the next, keep
+    /// their numbers.
+    #[test]
+    fn an_entry_is_numbered_by_its_line_in_the_whole_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |i: usize| {
+            format!("{{\"level\":\"INFO\",\"fields\":{{\"message\":\"m{i}\"}},\"target\":\"t\"}}\n").into_bytes()
+        };
+        let mut first = Vec::new();
+        first.extend(line(0));
+        first.extend(b"\xff\xfe not text\n");
+        first.extend(line(2));
+        first.extend(b"not an entry\r\n");
+        first.extend(line(4));
+        std::fs::write(dir.path().join("saltydb-events.2026-12-01.log"), first).unwrap();
+        let mut second = line(5);
+        second.extend(line(6));
+        // (The last line, still being written: no line end yet.)
+        second.extend(&line(7)[..line(7).len() - 1]);
+        std::fs::write(dir.path().join("saltydb-events.2026-12-02.log"), second).unwrap();
+        let read = |most: usize| {
+            let mut out = Vec::new();
+            message_entries_in(
+                dir.path(),
+                most,
+                |_| true,
+                |m| {
+                    out.push((m["ID"].as_u64().unwrap(), m["Message"].as_str().unwrap().to_string()));
+                    true
+                },
+            );
+            out
+        };
+        let all: Vec<(u64, String)> = [0, 2, 4, 5, 6, 7].iter().map(|i| (*i as u64, format!("m{i}"))).collect();
+        assert_eq!(read(100), all);
+        assert_eq!(read(4), all[2..]);
+        assert_eq!(read(2), all[4..]);
     }
 }
