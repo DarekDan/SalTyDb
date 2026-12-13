@@ -853,7 +853,10 @@ impl Found {
 /// The cells of a view by walking the combinations of its members (see
 /// `view_cells`), read in blocks: the leaves alone when consolidated cells
 /// are left out (every combination was read, the totals computed and then
-/// left out), with the strings stored at consolidated coordinates.
+/// left out), with the strings stored at consolidated coordinates. Kept by
+/// their places as they are read, 16 bytes a number (each was listed with
+/// its coordinates: a process reading a million walked cells held 80 MB
+/// at most, now 31 MB).
 fn walk(
     model: &Model,
     cube: &Arc<Cube>,
@@ -873,7 +876,16 @@ fn walk(
         CellValue::Number(n) => *n == 0.0,
         CellValue::String(s) => s.is_empty(),
     };
-    let mut out: Vec<(Vec<ElementId>, CellValue)> = Vec::new();
+    let mut found = Found::new(order.fits);
+    let mut keep = |coords: &[ElementId], value: CellValue| match value {
+        _ if ex.skip_zeroes && empty(&value) => {}
+        CellValue::Number(x) => found.number(order, coords, x),
+        CellValue::String(s) => {
+            if !(ex.skip_consolidated_strings && !ex.skip_calcs && consolidated(dims, coords)) {
+                found.text(order, coords, &s);
+            }
+        }
+    };
     if !walked.iter().any(Vec::is_empty) {
         let mut idx = vec![0usize; walked.len()];
         let mut block: Vec<Vec<ElementId>> = Vec::with_capacity(EXTRACT_BLOCK.min(total.unwrap_or(0)));
@@ -912,27 +924,20 @@ fn walk(
                     if g {
                         continue;
                     }
-                    let value = values.next().expect("one each");
-                    if !(ex.skip_zeroes && empty(&value)) {
-                        out.push((coords, value));
-                    }
+                    keep(&coords, values.next().expect("one each"));
                 }
             } else {
                 let refs: Vec<&[ElementId]> = block.iter().map(Vec::as_slice).collect();
                 let values = model.read_many(cube, &refs).map_err(|e| e.to_string())?;
                 for (coords, value) in block.drain(..).zip(values) {
-                    if !(ex.skip_zeroes && empty(&value)) {
-                        out.push((coords, value));
-                    }
+                    keep(&coords, value);
                 }
-            }
-            if ex.skip_consolidated_strings && !ex.skip_calcs {
-                out.retain(|(coords, value)| !(matches!(value, CellValue::String(_)) && consolidated(dims, coords)));
             }
         }
     }
-    // The strings stored at consolidated coordinates, in their places (as
-    // the model reads them: a rule may lie over one).
+    // The strings stored at consolidated coordinates (as the model reads
+    // them: a rule may lie over one), put in their places among the walked
+    // cells when the cells are put in the view's order.
     if ex.skip_calcs && !ex.skip_consolidated_strings {
         let mut at_totals: Vec<Vec<ElementId>> = Vec::new();
         cube.with_store(|s| {
@@ -942,22 +947,16 @@ fn walk(
                 }
             })
         });
-        if !at_totals.is_empty() {
-            let mut indexed: Vec<(Vec<u32>, (Vec<ElementId>, CellValue))> =
-                out.into_iter().filter_map(|c| order.index(&c.0).map(|i| (i, c))).collect();
-            for k in at_totals {
-                let (value, rule) = model.read_cell_ex(cube, &k).map_err(|e| e.to_string())?;
-                if matches!(&value, CellValue::String(s) if !s.is_empty()) && !(ex.skip_rule_values && rule) {
-                    if let Some(i) = order.index(&k) {
-                        indexed.push((i, (k, value)));
-                    }
+        for k in at_totals {
+            let (value, rule) = model.read_cell_ex(cube, &k).map_err(|e| e.to_string())?;
+            if let CellValue::String(s) = &value {
+                if !s.is_empty() && !(ex.skip_rule_values && rule) {
+                    found.text(order, &k, s);
                 }
             }
-            indexed.sort_by(|a, b| a.0.cmp(&b.0));
-            out = indexed.into_iter().map(|(_, c)| c).collect();
         }
     }
-    Ok(ViewCells::Listed(out))
+    Ok(found.cells(members.to_vec()))
 }
 
 #[cfg(test)]
@@ -989,6 +988,106 @@ mod tests {
         );
         let listed = ViewCells::Listed(vec![(vec![1, 2], CellValue::Number(4.0))]);
         assert_eq!(listed.into_iter().count(), 1);
+    }
+
+    /// A walked extract (zeros kept, or consolidated cells given) is held
+    /// by the cells' places, 16 bytes a number, not listed with their
+    /// coordinates, and comes out in the view's order, the strings stored
+    /// at consolidated coordinates in their places among the leaves.
+    #[test]
+    fn walked_extracts_are_held_by_place_in_the_views_order() {
+        use saltydb_core::config::{DatabaseConfig, SyncMode};
+        use saltydb_core::ops::{CellWrite, Op};
+        use saltydb_core::view::{NativeView, View, ViewKind};
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("T", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = saltydb_core::Database::open(c).unwrap();
+        let add = |d: &str, name: &str, element_type| Op::AddElement {
+            dimension: d.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type,
+        };
+        let mut ops = vec![Op::CreateDimension { name: "R".into() }, Op::CreateDimension { name: "M".into() }];
+        ops.extend([add("R", "r0", ElementType::Numeric), add("R", "r1", ElementType::Numeric)]);
+        ops.push(add("R", "all", ElementType::Consolidated));
+        for child in ["r0", "r1"] {
+            ops.push(Op::AddEdge {
+                dimension: "R".into(),
+                hierarchy: String::new(),
+                parent: "all".into(),
+                child: child.into(),
+                weight: 1.0,
+            });
+        }
+        ops.extend([add("M", "n", ElementType::Numeric), add("M", "s", ElementType::String)]);
+        ops.push(Op::CreateCube { name: "C".into(), dimensions: vec!["R".into(), "M".into()] });
+        db.execute(ops).unwrap();
+        let model = db.model();
+        let cube = model.cube("C").unwrap().clone();
+        let at = |r: &str, m: &str| model.resolve(&cube, &[r.into(), m.into()]).unwrap();
+        let cells = vec![
+            CellWrite { coords: at("r1", "n"), value: CellValue::Number(2.5) },
+            CellWrite { coords: at("all", "s"), value: CellValue::String("note".into()) },
+            CellWrite { coords: at("r0", "s"), value: CellValue::String("leaf".into()) },
+        ];
+        db.execute(vec![Op::WriteCells { cube: "C".into(), cells }]).unwrap();
+        let view = NativeView {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            titles: Vec::new(),
+            suppress_empty_columns: false,
+            suppress_empty_rows: false,
+            format_string: String::new(),
+            extract: ViewExtract::default(),
+        };
+        db.execute(vec![Op::CreateView {
+            cube: "C".into(),
+            view: View { name: "v".into(), kind: ViewKind::Native(view) },
+        }])
+        .unwrap();
+        let model = db.model();
+        let cube = model.cube("C").unwrap().clone();
+        let names = |cells: ViewCells| -> Vec<(String, CellValue)> {
+            assert!(matches!(cells, ViewCells::Placed { .. }), "held by place");
+            let dims = model.cube_dimensions(&cube).unwrap();
+            cells
+                .into_iter()
+                .map(|(k, v)| {
+                    let names: Vec<&str> = k.iter().zip(&dims).map(|(e, d)| d.element_name(*e)).collect();
+                    (names.join(":"), v)
+                })
+                .collect()
+        };
+        let n = CellValue::Number;
+        let s = |t: &str| CellValue::String(t.into());
+        // Zeros kept, consolidated cells left out: the leaves walked, the
+        // string at the total in its place.
+        let leaves = ViewExtract { skip_zeroes: false, skip_calcs: true, ..ViewExtract::default() };
+        let got = names(view_cells(&model, &cube, "v", Some(leaves)).unwrap());
+        assert_eq!(
+            got,
+            [
+                ("r0:n".to_string(), n(0.0)),
+                ("r0:s".to_string(), s("leaf")),
+                ("r1:n".to_string(), n(2.5)),
+                ("r1:s".to_string(), s("")),
+                ("all:s".to_string(), s("note")),
+            ]
+        );
+        // Every cell, the total computed.
+        let all = ViewExtract { skip_zeroes: true, skip_calcs: false, ..ViewExtract::default() };
+        let got = names(view_cells(&model, &cube, "v", Some(all)).unwrap());
+        assert_eq!(
+            got,
+            [
+                ("r0:s".to_string(), s("leaf")),
+                ("r1:n".to_string(), n(2.5)),
+                ("all:n".to_string(), n(2.5)),
+                ("all:s".to_string(), s("note")),
+            ]
+        );
     }
 
     #[test]

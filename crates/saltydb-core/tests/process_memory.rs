@@ -30,6 +30,10 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Taken by the tests that assert on what is held at most, which they
+/// read from one counter: one at a time.
+static MEASURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A process writing a million cells one by one: the most it holds beyond
 /// what was allocated before it started, per cell.
 #[test]
@@ -171,6 +175,10 @@ fn memory_of_data_sources() {
     p.variables = vec![var("vR", VarKind::String, 1), var("vC", VarKind::String, 2), var("vN", VarKind::Numeric, 3)];
     p.data = "n = n + 1; t = t + vN;".into();
     measure("view source, counted", &p);
+    // The same with zeros kept: the view's combinations walked.
+    p.prolog = "ViewCreate('Grid', 'zeros'); ViewExtractSkipZeroesSet('Grid', 'zeros', 0); n = 0; t = 0;".into();
+    p.data_source.properties[1].1 = SourceValue::Text("zeros".into());
+    measure("view source, zeros kept (walked)", &p);
 }
 
 /// A rule consolidation read again after every write: what the engine's
@@ -376,6 +384,97 @@ fn memory_of_zero_out_and_rule_extract() {
     p.prolog = "ViewCreate('Grid', 'all'); ViewZeroOut('Grid', 'all');".into();
     measure("ViewZeroOut", &p);
     assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 0);
+}
+
+/// A million stored cells written to zero in one transaction, as
+/// `ViewZeroOut` does: what the list of writes, the staging and the
+/// commit each hold at most; alone, and after a change to the model in
+/// the same transaction (a view made first, as a process does before it
+/// zeroes the view out), when the writes are kept as operations and as
+/// effects both.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_a_transaction_writing_a_million_zeros() {
+    use saltydb_core::{CellValue, CellWrite};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "r", 2000), ("C", "c", 500)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix}{i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let grid = model.cube("Grid").unwrap().clone();
+    let n = 1_000_000usize;
+    let coords: Vec<Vec<saltydb_core::ElementId>> = (0..n)
+        .map(|i| {
+            let (r, c) = (format!("r{}", i / 500), format!("c{}", i % 500));
+            model.resolve(&grid, &[r.as_str().into(), c.as_str().into()]).unwrap()
+        })
+        .collect();
+    drop((model, grid));
+    let cells = coords
+        .iter()
+        .enumerate()
+        .map(|(i, k)| CellWrite { coords: k.clone(), value: CellValue::Number(i as f64 + 1.0) });
+    db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: cells.collect() }]).unwrap();
+    let mb = |b: usize| b >> 20;
+    for with_view in [false, true] {
+        let start = LIVE.load(Relaxed);
+        PEAK.store(start, Relaxed);
+        let writes: Vec<CellWrite> =
+            coords.iter().map(|k| CellWrite { coords: k.clone(), value: CellValue::Number(0.0) }).collect();
+        let listed = LIVE.load(Relaxed) - start;
+        let mut t = db.begin();
+        if with_view {
+            let view = saltydb_core::view::View {
+                name: "all".into(),
+                kind: saltydb_core::view::ViewKind::Native(saltydb_core::view::NativeView {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    titles: Vec::new(),
+                    suppress_empty_columns: false,
+                    suppress_empty_rows: false,
+                    format_string: String::new(),
+                    extract: saltydb_core::view::ViewExtract::default(),
+                }),
+            };
+            t.execute(vec![Op::CreateView { cube: "Grid".into(), view }]).unwrap();
+        }
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        t.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: writes }]).unwrap();
+        let staging = PEAK.load(Relaxed) - before;
+        let staged = LIVE.load(Relaxed) - start;
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        t.commit().unwrap();
+        println!(
+            "{}: the list of writes {} MB; staging {} MB at most over it, {} MB held once staged; the commit {} MB at most over that ({} MB over the start)",
+            if with_view { "after a model change" } else { "alone" },
+            mb(listed),
+            mb(staging),
+            mb(staged),
+            mb(PEAK.load(Relaxed) - before),
+            mb(PEAK.load(Relaxed) - start)
+        );
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 0);
+        // (Written again for the next round.)
+        let cells = coords.iter().map(|k| CellWrite { coords: k.clone(), value: CellValue::Number(1.0) }).collect();
+        db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    }
 }
 
 /// What one write costs beside a reader in a cube of string cells, and
@@ -914,6 +1013,128 @@ fn memory_of_a_grid_of_millions_of_cells() {
     }
 }
 
+/// A NON EMPTY grid of three million cells, a hundred by a hundred of
+/// them kept, read cell by cell (the narrowing from the stored cells off):
+/// its blocks are what it holds, not every cell's coordinates and value
+/// (172 MB were held until NON EMPTY had seen them all; 71 now).
+#[test]
+fn a_non_empty_grid_holds_a_block_not_every_cell() {
+    let peak = non_empty_grid(
+        "SELECT NON EMPTY {[C].[C].Members} ON 0, NON EMPTY {[R].[R].Members} ON 1 FROM [Grid] WHERE ([M].[M].[measure 0])",
+        1.0,
+    );
+    assert!(peak < 100 << 20, "{} MB held at most", peak >> 20);
+}
+
+/// The same grid with a calculated member beside each row: its cells are
+/// worked out where they are wanted, not each held before NON EMPTY, and the
+/// cells are read in blocks a quarter as large (240 MB were held at most;
+/// 151 now).
+#[test]
+fn a_non_empty_calculated_grid_does_not_hold_every_cell() {
+    let peak = non_empty_grid(
+        "WITH MEMBER [M].[M].[double] AS [M].[M].[measure 0] * 2 \
+         SELECT NON EMPTY {[C].[C].Members} ON 0, NON EMPTY {[R].[R].Members} * {[M].[M].[double]} ON 1 FROM [Grid]",
+        2.0,
+    );
+    assert!(peak < 200 << 20, "{} MB held at most", peak >> 20);
+}
+
+/// A grid of 1500 rows by 2000 columns with a hundred rows and columns
+/// holding values, read with this query (the narrowing from the stored
+/// cells off): what it holds at most, its cells checked against what was
+/// stored times `factor`.
+fn non_empty_grid(mdx: &str, factor: f64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _one = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    for (name, prefix, count) in [("R", "row", 1500), ("C", "column", 2000), ("M", "measure", 1)] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..count {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{prefix} {i}"),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into(), "M".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("Grid").unwrap();
+    let cells: Vec<saltydb_core::CellWrite> = (0..100)
+        .flat_map(|i| (0..100).map(move |j| (i, j)))
+        .filter(|(i, j)| i == j || (i * 3 + j) % 7 == 0)
+        .map(|(i, j)| saltydb_core::CellWrite {
+            coords: model
+                .resolve(
+                    cube,
+                    &[
+                        format!("row {}", i * 15).as_str().into(),
+                        format!("column {}", j * 20).as_str().into(),
+                        "measure 0".into(),
+                    ],
+                )
+                .unwrap(),
+            value: saltydb_core::CellValue::Number((i * 100 + j) as f64 + 0.5),
+        })
+        .collect();
+    let (stored, sum): (usize, f64) = (
+        cells.len(),
+        cells.iter().map(|c| if let saltydb_core::CellValue::Number(x) = c.value { x } else { 0.0 }).sum(),
+    );
+    drop(model);
+    db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    let q = saltydb_core::mdx::parse_query(mdx).unwrap();
+    let sparse_from = saltydb_core::mdx::eval::SPARSE_NON_EMPTY_CELLS.swap(u64::MAX, Relaxed);
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let r = saltydb_core::mdx::execute(
+        &db.model(),
+        &q,
+        saltydb_core::mdx::MdxOptions::default(),
+        &saltydb_core::mdx::AllowAll,
+    );
+    let peak = PEAK.load(Relaxed) - before;
+    saltydb_core::mdx::eval::SPARSE_NON_EMPTY_CELLS.store(sparse_from, Relaxed);
+    let r = r.unwrap();
+    assert_eq!((r.axes[0].tuples.len(), r.axes[1].tuples.len(), r.cells.len()), (100, 100, 10_000));
+    // Each kept cell has its own coordinates and value (columns fastest).
+    let model = db.model();
+    let cube = model.cube("Grid").unwrap();
+    let (mut found, mut total) = (0, 0.0);
+    for (i, j) in (0..100).flat_map(|i| (0..100).map(move |j| (i, j))) {
+        let cell = r.cells.get(i * 100 + j).unwrap();
+        let at = model
+            .resolve(
+                cube,
+                &[
+                    format!("row {}", i * 15).as_str().into(),
+                    format!("column {}", j * 20).as_str().into(),
+                    "measure 0".into(),
+                ],
+            )
+            .unwrap();
+        if !cell.calculated {
+            assert_eq!(cell.coords.as_deref(), Some(at.as_slice()));
+        }
+        match cell.value {
+            saltydb_core::CellValue::Number(x) if x != 0.0 => {
+                assert_eq!(x, ((i * 100 + j) as f64 + 0.5) * factor);
+                (found, total) = (found + 1, total + x);
+            }
+            _ => assert!(cell.is_null),
+        }
+    }
+    assert_eq!((found, total), (stored, sum * factor));
+    peak
+}
+
 /// A checkpoint writes a sandbox cube's cells from the batches they were
 /// written in where no cell is in two of them (one batch, or the pieces a
 /// database opened from its image holds): a list of the latest of every
@@ -921,6 +1142,7 @@ fn memory_of_a_grid_of_millions_of_cells() {
 /// written twice its latest value is written.
 #[test]
 fn a_checkpoint_writes_sandbox_cells_from_where_they_are() {
+    let _one = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use saltydb_core::{CellValue, CellWrite, ElementType};
     let dir = tempfile::tempdir().unwrap();
     let config = || {
