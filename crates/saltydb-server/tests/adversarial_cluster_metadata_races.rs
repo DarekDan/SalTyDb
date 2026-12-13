@@ -52,7 +52,10 @@ impl Drop for Turn {
 
 use saltydb_server::testkit::free_port;
 
-const SECRET: &str = "adversarial-metadata-secret";
+/// The clusters' secret: this process's own.
+fn secret() -> &'static str {
+    saltydb_server::testkit::cluster_secret()
+}
 const IDS: [&str; 3] = ["a", "b", "c"];
 const DB: &str = "SalTyDB";
 const ADMIN_PASSWORD: &str = "admin-pw-of-length";
@@ -95,7 +98,7 @@ impl Cluster {
         cfg.cluster = Some(ClusterConfig {
             node_id: IDS[me].into(),
             catalog_node: "a".into(),
-            secret: SECRET.into(),
+            secret: secret().into(),
             secret_file: None,
             shards: 0,
             replicas: 3,

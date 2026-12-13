@@ -77,22 +77,85 @@ pub fn serve_database(name: &str, dir: &Path, tune: impl FnOnce(&mut DatabaseCon
 /// side by side were given the same one, or a connection of another test
 /// took it as its own end, and the nodes of two test clusters, named alike,
 /// then spoke to each other.)
+///
+/// Nor is a port given to two test processes alive at once: the ports come
+/// in blocks, and a process takes a block by locking a file of the system's
+/// temporary folder that stays locked until it exits (two copies of one
+/// test program, run side by side from two working copies, were each given
+/// a port the other's node had been told and had not yet bound, and their
+/// clusters joined).
 pub fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
     const FIRST: u32 = 10_000;
-    const PORTS: u32 = 20_000;
-    static NEXT: AtomicU32 = AtomicU32::new(u32::MAX);
-    // (Each process starts at a place of its own: test programs run side
-    // by side under some runners.)
-    let start = std::process::id().wrapping_mul(2_654_435_761) % PORTS;
-    let _ = NEXT.compare_exchange(u32::MAX, start, Ordering::Relaxed, Ordering::Relaxed);
-    for _ in 0..PORTS {
-        let port = (FIRST + NEXT.fetch_add(1, Ordering::Relaxed) % PORTS) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+    const BLOCK: u32 = 100;
+    const BLOCKS: u32 = 200;
+    struct Ports {
+        /// The lock files of the blocks taken, held for the process's life.
+        held: Vec<std::fs::File>,
+        /// The next port of the block taken last, and the end of it.
+        next: u32,
+        end: u32,
+        /// The next block to try, and how many were tried.
+        block: u32,
+        tried: u32,
+    }
+    static PORTS: Mutex<Option<Ports>> = Mutex::new(None);
+    let mut guard = PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    // (Each process starts at a place of its own: fewer blocks are found
+    // taken on the way. `SALTYDB_TEST_PORT_BLOCK` names the place, for the
+    // test of this.)
+    let ports = guard.get_or_insert_with(|| Ports {
+        held: Vec::new(),
+        next: 0,
+        end: 0,
+        block: std::env::var("SALTYDB_TEST_PORT_BLOCK")
+            .ok()
+            .and_then(|b| b.parse().ok())
+            .unwrap_or_else(|| std::process::id().wrapping_mul(2_654_435_761) % BLOCKS),
+        tried: 0,
+    });
+    let dir = std::env::temp_dir().join("saltydb-test-ports");
+    loop {
+        while ports.next < ports.end {
+            let port = ports.next as u16;
+            ports.next += 1;
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        assert!(ports.tried < BLOCKS, "no block of ports is free of other test processes");
+        let block = ports.block % BLOCKS;
+        ports.block += 1;
+        ports.tried += 1;
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{block}.lock")))
+        else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            ports.held.push(file);
+            ports.next = FIRST + block * BLOCK;
+            ports.end = ports.next + BLOCK;
         }
     }
-    panic!("no port of this machine is free");
+}
+
+/// The secret of the test clusters of this process: its own, so that the
+/// nodes of two test processes never admit each other, whatever ports they
+/// were told.
+pub fn cluster_secret() -> &'static str {
+    use std::sync::OnceLock;
+    static SECRET: OnceLock<String> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        // (A stack address differs from run to run too.)
+        let here = &nanos as *const u128 as usize;
+        format!("test-cluster-{:x}-{nanos:x}-{here:x}", std::process::id())
+    })
 }
 
 /// HTTP for the tests: no proxy is taken from the environment; any method

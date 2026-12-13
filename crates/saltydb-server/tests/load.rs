@@ -94,7 +94,7 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
             cfg.cluster = Some(ClusterConfig {
                 node_id: ids[me].clone(),
                 catalog_node: "a".into(),
-                secret: "load-test-secret".into(),
+                secret: saltydb_server::testkit::cluster_secret().into(),
                 secret_file: None,
                 shards: 0,
                 replicas: std::env::var("SALTYDB_LOAD_REPLICAS")

@@ -420,7 +420,7 @@ impl Fleet {
         cfg.cluster = Some(ClusterConfig {
             node_id: IDS[me].into(),
             catalog_node: "a".into(),
-            secret: "adversarial-metadata-secret".into(),
+            secret: saltydb_server::testkit::cluster_secret().into(),
             secret_file: None,
             shards: 0,
             replicas: self.replicas,

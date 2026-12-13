@@ -212,7 +212,7 @@ async fn run_case(
                     c.cluster = Some(ClusterConfig {
                         node_id: (*id).into(),
                         catalog_node: "a".into(),
-                        secret: "blackbox-secret".into(),
+                        secret: saltydb_server::testkit::cluster_secret().into(),
                         secret_file: None,
                         shards: 0,
                         replicas: 0,
