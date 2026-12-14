@@ -261,7 +261,7 @@ impl WireCellset {
 
 /// Places of cells, one after another, `width` ids each: one block for a
 /// read of any number of cells, not one a cell.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Addresses {
     pub(super) width: u32,
     pub(super) ids: Vec<ElementId>,

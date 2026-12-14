@@ -145,6 +145,12 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             // install happened to finish in time (a replica three entries
             // behind took 7 to over 30 s to catch up, for 90,000 cells).
             install_snapshot_timeout: SNAPSHOT_PIECE_TIMEOUT_MS,
+            snapshot_max_chunk_size: SNAPSHOT_PIECE_BYTES as u64,
+            // A follower that lost entries it had acknowledged (the end of
+            // a log that is not synced, `SyncMode: Never`, at a crash) is
+            // sent them again; without this its leader stops on finding it
+            // behind what it acknowledged.
+            allow_log_reversion: Some(true),
             ..Default::default()
         }
         .validate()
@@ -197,7 +203,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
             if metrics.changed().await.is_err() {
                 return;
             }
-            let state = metrics.borrow().running_state.clone();
+            let state = metrics.borrow_watched().running_state.clone();
             match state {
                 Ok(()) => {
                     if let Some(c) = stopping.upgrade() {
@@ -208,7 +214,7 @@ pub(super) fn start_group(cluster: &Arc<Cluster>, db: &Arc<Database>, group: Gro
                         left = now;
                     }
                 }
-                Err(openraft::error::Fatal::Stopped) => return,
+                Err(openraft::errors::Fatal::Stopped) => return,
                 // (The node stops: entries held for a snapshot's install
                 // are refused, and the group ends with a storage error.)
                 Err(_) if stopping.upgrade().is_none_or(|c| c.stop.load(Ordering::Acquire)) => {
@@ -261,8 +267,97 @@ async fn watch_log_size(raft: Raft, log: LogStore, after: u64) {
             }
             // Time for it to be built before the log is looked at again.
             tokio::time::sleep(Duration::from_secs(4)).await;
-        } else if raft.metrics().borrow().running_state.is_err() {
+        } else if raft.metrics().borrow_watched().running_state.is_err() {
             return;
+        }
+    }
+}
+
+impl Cluster {
+    /// Takes a piece of a snapshot a group's leader sends (see
+    /// `Msg::Snapshot`): written to the transfer's own files, and with the
+    /// last piece the snapshot is handed to the group's consensus, which
+    /// installs it (or does not: this node has its entries already) before
+    /// the piece is answered. A transfer is given up, and its files
+    /// removed, when a piece of it fails or does not follow the one before
+    /// it, when another transfer for the group begins, and when its
+    /// snapshot is not installed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn receive_piece(
+        &self,
+        db: &str,
+        group: Group,
+        raft: Raft,
+        id: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+        end: Option<Box<SnapshotEnd>>,
+    ) -> Result<Msg> {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let key = (db.to_string(), group);
+        let mut transfer = if offset == 0 {
+            let log = self.logs.lock().get(&key).cloned().ok_or_else(|| io_err("the group is not started here"))?;
+            // (The one before it first: its files are closed and removed.)
+            drop(self.receiving.lock().remove(&key));
+            let data = log.receive_snapshot().map_err(io_err)?;
+            let files = match (data.data_path(), data.parts_dir()) {
+                (Some(d), Some(p)) => (d.to_path_buf(), p.to_path_buf()),
+                _ => return Err(io_err("a snapshot is received into files")),
+            };
+            Transfer { id, next: 0, data: Some(data), files, log }
+        } else {
+            let mut receiving = self.receiving.lock();
+            match receiving.remove(&key) {
+                Some(t) if t.id == id && t.next == offset => t,
+                // (A piece of a transfer given up for this one: this one goes on.)
+                Some(t) if t.id != id => {
+                    receiving.insert(key, t);
+                    return Err(io_err(format!("transfer {id:x} of a snapshot was given up for a later one")));
+                }
+                Some(t) => {
+                    drop(receiving);
+                    let expected = t.next;
+                    drop(t);
+                    return Err(io_err(format!(
+                        "a piece of a snapshot at offset {offset} where {expected} was expected: the transfer is given up"
+                    )));
+                }
+                None => return Err(io_err(format!("no transfer {id:x} of a snapshot is under way"))),
+            }
+        };
+        let Some(mut data) = transfer.data.take() else { return Err(io_err("the transfer was given up")) };
+        let len = bytes.len() as u64;
+        let last = end.is_some();
+        let written = self.run(async move {
+            data.seek(std::io::SeekFrom::Start(offset)).await?;
+            data.write_all(&bytes).await?;
+            if last {
+                data.shutdown().await?;
+            }
+            std::io::Result::Ok(data)
+        })?;
+        // (An error drops the transfer: its files go.)
+        let data = written.map_err(io_err)?;
+        transfer.next = offset + len;
+        let Some(end) = end else {
+            transfer.data = Some(data);
+            self.receiving.lock().insert(key, transfer);
+            return Ok(Msg::SnapshotPiece);
+        };
+        let SnapshotEnd { vote, meta, bytes } = *end;
+        if bytes != transfer.next {
+            return Err(io_err(format!(
+                "a snapshot of {bytes} bytes arrived as {}: the transfer is given up",
+                transfer.next
+            )));
+        }
+        let installed =
+            self.run(async move { raft.install_full_snapshot(vote, Snapshot { meta, snapshot: data }).await })?;
+        // (Its files go unless they are the group's snapshot now.)
+        drop(transfer);
+        match installed {
+            Ok(r) => Ok(Msg::SnapshotOk(r)),
+            Err(e) => Err(io_err(e)),
         }
     }
 }
@@ -390,6 +485,13 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
     };
     let admission = admitted.and_then(|_| registry.upgrade()).map(|r| r.admission.clone());
     let _permit = admission.as_ref().zip(admitted).map(|(a, read)| a.enter(read));
+    answer(registry, cluster, msg)
+}
+
+/// A peer's message answered, once admitted (see `handle`). A read this
+/// node routes to the leader of a group, and finds itself the leader
+/// (elected while the read was routed), is answered here too.
+pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> Result<Msg> {
     Ok(match msg {
         Msg::Append { db, group, req } => {
             let (raft, held) = raft_for(registry, cluster, &db, group)?;
@@ -401,12 +503,12 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             let (came, commit) = (Instant::now(), req.leader_commit);
             match cluster.run(async move { raft.append_entries(req).await })? {
                 Ok(r) => {
-                    if let Some(c) = commit.filter(|_| !matches!(r, AppendEntriesResponse::HigherVote(_))) {
+                    if let Some(c) = commit.filter(|_| !matches!(r, Err(AppendError::HigherVote(_)))) {
                         let mut contact = cluster.contact.lock();
                         let kept = contact.entry((db.clone(), group)).or_insert((came, c.index));
                         *kept = (kept.0.max(came), kept.1.max(c.index));
                     }
-                    Msg::AppendOk(r)
+                    Msg::AppendOk(r.into())
                 }
                 Err(e) => return Err(io_err(e)),
             }
@@ -419,13 +521,26 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                 Err(e) => return Err(io_err(e)),
             }
         }
-        Msg::Snapshot { db, group, req } => {
+        Msg::PreVote { db, group, req } => {
             let (raft, held) = raft_for(registry, cluster, &db, group)?;
             Cluster::refuse_while_held(&held, &db, group)?;
-            match cluster.run(async move { raft.install_snapshot(req).await })? {
-                Ok(r) => Msg::SnapshotOk(r),
+            match cluster.run(async move { raft.pre_vote(req).await })? {
+                Ok(r) => Msg::VoteOk(r),
                 Err(e) => return Err(io_err(e)),
             }
+        }
+        Msg::TransferLeader { db, group, req } => {
+            let (raft, held) = raft_for(registry, cluster, &db, group)?;
+            Cluster::refuse_while_held(&held, &db, group)?;
+            match cluster.run(async move { raft.handle_transfer_leader(req).await })? {
+                Ok(r) => Msg::TransferLeaderOk(r),
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        Msg::Snapshot { db, group, id, offset, data, end } => {
+            let (raft, held) = raft_for(registry, cluster, &db, group)?;
+            Cluster::refuse_while_held(&held, &db, group)?;
+            cluster.receive_piece(&db, group, raft, id, offset, data.0, end)?
         }
         Msg::Execute { db, group, ops, holder, catalog, user } => {
             let db = cluster.database(registry, &db)?;

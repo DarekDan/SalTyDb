@@ -142,10 +142,15 @@ writes a snapshot and purges its consensus log up to it.
 * No snapshot is built while the pieces of a large command are still coming, so a snapshot's
   position never lies between them.
 
-A snapshot is sent to a replica as one stream, in chunks: the manifest, then each part's
-bytes. The replica writes it out as it arrives, the manifest into a file
-(`snapshot.receiving`) and each part into a file of its own (so a shard received is written
-once), takes the parts as run files of its own (other names of them, under its own ids),
+A snapshot is sent to a replica as one stream, in pieces of 4 MB at most, each acknowledged
+before the next is read: the manifest, then each part's bytes. The last piece carries what the
+snapshot is of and its length, and is answered once the replica has installed the snapshot. The
+replica writes the stream out as it arrives, the manifest into a file
+(`snapshot.receiving-<n>`) and each part into a file of its own (so a shard received is written
+once), all of them new for the transfer: a transfer that fails (a piece lost, the leader
+changed, a length that does not match) is given up with its files and begun again from its
+start, and one begun for a group gives up the one before it, so two transfers never write into
+one file. It takes the parts as run files of its own (other names of them, under its own ids),
 maps them as the runs of its stores, and keeps the manifest and the parts as its own
 snapshot; nothing holds a whole snapshot in memory. It then continues its database log after the snapshot position and writes a
 database checkpoint (which refers to the same run files), so the installed state is durable.
@@ -162,8 +167,7 @@ once the install is done (the purge is taken in memory meanwhile), so a node sto
 starts at the position its database holds and is sent the snapshot again. Entries appended after
 the snapshot meanwhile (a leader elected during the install sends them) are acknowledged only once
 the install is done: those a node stopped half way cuts at its start were never counted toward a
-commit. Until then the node's member of that group takes nothing more (the consensus library
-waits for each append to be acknowledged) and refuses the group's consensus messages at once
+commit. Until then the node's member of that group refuses the group's consensus messages at once
 (told by a flag kept beside the group, read without a lock by every message); its leader tries
 again after a pause. A shard group with no other member to make up a quorum
 with its leader takes no writes until the install is done (seconds to minutes for a large
@@ -205,7 +209,10 @@ against 19 MB, 46 ms and 366 ms as a list of `[coordinates, value]` pairs (the f
 **Formats are not kept across versions while SalTyDB is in beta.** A log, checkpoint or key filter
 of another version is refused when a database opens, not read: a data directory is made again by
 the version that uses it (port the model in again), and the nodes of a cluster are upgraded
-together.
+together. The same holds for a consensus group's folder (`raft/<group>/`): the file `format` in
+it names the version of what the folder keeps (2), and a folder of another version, or one with
+consensus state and no such file, stops the node's start with an error that names the folder and
+both versions.
 
 * Records are streamed sequentially and carry a monotonically increasing LSN.
 * Length and CRC framing let recovery detect a torn final write after a crash or power

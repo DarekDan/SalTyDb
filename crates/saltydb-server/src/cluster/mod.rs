@@ -23,13 +23,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::config::ClusterConfig;
-use openraft::error::{InstallSnapshotError, RPCError, RaftError, Unreachable};
-use openraft::network::RPCOption;
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::{ClientWriteError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse, VoteRequest,
-    VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
+use openraft::BasicNode;
 use parking_lot::{Mutex, RwLock};
 use saltydb_core::mdx::{self, AxisMember, AxisResult, CellsetResult, MdxOptions};
 use saltydb_core::{
@@ -38,7 +39,8 @@ use saltydb_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::peer_wire::{PeerTls, Wire};
-use crate::raft::{Cmd, Group, LogStore, NodeId, Raft, StateMachine, TypeConfig};
+use crate::raft::{Cmd, Group, LogId, LogStore, NodeId, Raft, Snapshot, SnapshotMeta, StateMachine, TypeConfig, Vote};
+use crate::snapshot::SnapshotData;
 use crate::Registry;
 
 const MAX_FRAME: usize = 1 << 30;
@@ -69,19 +71,40 @@ enum Msg {
         group: Group,
         req: AppendEntriesRequest<TypeConfig>,
     },
-    AppendOk(AppendEntriesResponse<NodeId>),
+    AppendOk(net::Appended),
     Vote {
         db: String,
         group: Group,
-        req: VoteRequest<NodeId>,
+        req: VoteRequest<TypeConfig>,
     },
-    VoteOk(VoteResponse<NodeId>),
+    VoteOk(VoteResponse<TypeConfig>),
+    /// Whether the node would vote for the sender (answered `VoteOk`).
+    PreVote {
+        db: String,
+        group: Group,
+        req: VoteRequest<TypeConfig>,
+    },
+    /// The group's leader hands the group over to one of its members.
+    TransferLeader {
+        db: String,
+        group: Group,
+        req: TransferLeaderRequest<TypeConfig>,
+    },
+    TransferLeaderOk(TransferLeaderResponse<TypeConfig>),
+    /// A piece of a snapshot the group's leader sends: the bytes at
+    /// `offset` of transfer `id`, the pieces of a transfer in order.
+    /// Answered `SnapshotPiece`; the last piece (`end`) once the snapshot
+    /// is installed, with `SnapshotOk`.
     Snapshot {
         db: String,
         group: Group,
-        req: InstallSnapshotRequest<TypeConfig>,
+        id: u64,
+        offset: u64,
+        data: crate::raft::Bytes,
+        end: Option<Box<SnapshotEnd>>,
     },
-    SnapshotOk(InstallSnapshotResponse<NodeId>),
+    SnapshotPiece,
+    SnapshotOk(SnapshotResponse<TypeConfig>),
     /// A transaction for the group's leader to commit, on behalf of
     /// transaction `holder` (0: none; see `Remote::execute_as`).
     Execute {
@@ -300,12 +323,66 @@ enum Routed<T> {
     NotLeader(Option<NodeId>),
 }
 
+/// What the last piece of a snapshot carries: the vote of the leader that
+/// sends it, what the snapshot is of, and how many bytes it has.
+#[derive(Debug, Serialize, Deserialize)]
+struct SnapshotEnd {
+    vote: Vote,
+    meta: SnapshotMeta,
+    bytes: u64,
+}
+
+/// Most bytes of a snapshot in one message.
+const SNAPSHOT_PIECE_BYTES: usize = 4 << 20;
+
+/// A snapshot being received from a group's leader.
+struct Transfer {
+    id: u64,
+    /// The offset of the next piece.
+    next: u64,
+    /// What it is written into (taken out to be installed).
+    data: Option<SnapshotData>,
+    /// The files it is written into, removed with a transfer that is
+    /// given up or whose snapshot is not installed.
+    files: (std::path::PathBuf, std::path::PathBuf),
+    log: LogStore,
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        // (The files closed first: an open file is not removed everywhere.)
+        self.data = None;
+        self.log.discard_received(&self.files.0, &self.files.1);
+    }
+}
+
+/// How long ago the request was sent that a majority of a group last
+/// acknowledged to its leader `me` (`None`: none yet, or not the leader).
+/// The age is worked out when it is asked for, from the time the consensus
+/// task published: worked out by that task as it published its state, a
+/// task held up for longer than the lease (a machine starved of CPU) left
+/// the last, fresh-looking age standing, and the leader answered reads
+/// while the others might have elected another.
+fn acknowledged_for(m: &openraft::RaftMetrics<TypeConfig>, me: NodeId) -> Option<Duration> {
+    use openraft::Instant as _;
+    // (A leader that is its group's only voter needs no one's
+    // acknowledgement: members being added have no vote yet.)
+    let voters = m.membership_config.membership().get_joint_config();
+    if !voters.is_empty() && voters.iter().all(|v| v.len() == 1 && v.contains(&me)) {
+        return Some(Duration::ZERO);
+    }
+    m.last_quorum_acked.map(|at| at.elapsed())
+}
+
 /// What became of a write proposed to a group.
 #[derive(Clone)]
 enum Proposed {
     Reply(crate::raft::CmdReply),
     NotLeader(Option<NodeId>),
     TimedOut,
+    /// The leader lost the group with the entry in its log: whether the
+    /// entry is committed is not known.
+    Discarded,
     Failed(String),
 }
 
@@ -347,9 +424,10 @@ async fn propose_entry(raft: &Raft, cmd: Cmd, wait: Duration) -> Proposed {
     match tokio::time::timeout(wait, raft.client_write(cmd)).await {
         Err(_) => Proposed::TimedOut,
         Ok(Ok(resp)) => Proposed::Reply(resp.data),
-        Ok(Err(openraft::error::RaftError::APIError(openraft::error::ClientWriteError::ForwardToLeader(f)))) => {
-            Proposed::NotLeader(f.leader_id)
-        }
+        // (Also a leader that a majority has not acknowledged for its
+        // lease: it names no leader, and is asked again.)
+        Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => Proposed::NotLeader(f.leader_id),
+        Ok(Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)))) => Proposed::Discarded,
         Ok(Err(e)) => Proposed::Failed(e.to_string()),
     }
 }
@@ -432,6 +510,9 @@ pub struct Cluster {
     /// The logs of the groups started (told first when the node stops: see
     /// `LogStore::stop`).
     logs: Mutex<HashMap<(String, Group), LogStore>>,
+    /// The snapshot each group is receiving from its leader (one a group:
+    /// a transfer begun gives up the one before it).
+    receiving: Mutex<HashMap<(String, Group), Transfer>>,
     /// Held while a group is started (see `start_group`), and while the
     /// node stops takes the groups (none is started after that).
     starting: Mutex<()>,
@@ -488,22 +569,22 @@ impl Cluster {
     ) -> Result<Vec<CellValue>> {
         let catalog = self.catalog_seen(database);
         let coords = Addresses::of(&coords)?;
-        let msg = Msg::ReadCells { db: database.into(), cube: cube.into(), coords, sandbox, catalog };
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || Ok(Routed::NotLeader(None)),
-            &msg,
-            |m| match m {
-                Msg::CellsAt { cells, positions } => {
-                    self.saw_positions(database, &positions);
-                    Ok(Routed::Done(cells))
-                }
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg = || Msg::ReadCells {
+            db: database.into(),
+            cube: cube.into(),
+            coords: coords.clone(),
+            sandbox: sandbox.clone(),
+            catalog,
+        };
+        let decode = |m| match m {
+            Msg::CellsAt { cells, positions } => {
+                self.saw_positions(database, &positions);
+                Ok(Routed::Done(cells))
+            }
+            Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
+            other => Err(io_err(format!("unexpected reply {other:?}"))),
+        };
+        self.route(database, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)
     }
 
     /// Notes how far the shards were that another node's answer was read
@@ -563,6 +644,7 @@ impl Cluster {
             handle,
             groups: RwLock::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
+            receiving: Mutex::new(HashMap::new()),
             starting: Mutex::new(()),
             proposers: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
@@ -748,7 +830,8 @@ impl Cluster {
         if !self.is_leader(&raft) {
             return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
-        let current: BTreeSet<NodeId> = raft.metrics().borrow().membership_config.membership().voter_ids().collect();
+        let current: BTreeSet<NodeId> =
+            raft.metrics().borrow_watched().membership_config.membership().voter_ids().collect();
         let wanted: BTreeSet<NodeId> = members.iter().map(|n| n.id).collect();
         if current == wanted {
             return Ok(Routed::Done(()));
@@ -760,7 +843,7 @@ impl Cluster {
             })?;
             match added {
                 Ok(Ok(_)) => {}
-                Ok(Err(RaftError::APIError(openraft::error::ClientWriteError::ForwardToLeader(f)))) => {
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
                     return Ok(Routed::NotLeader(f.leader_id))
                 }
                 Ok(Err(e)) => {
@@ -782,25 +865,28 @@ impl Cluster {
                 self.run(async move { tokio::time::timeout(WRITE_TIMEOUT, r.change_membership(wanted, false)).await })?;
             return match changed {
                 Ok(Ok(_)) => Ok(Routed::Done(())),
-                Ok(Err(RaftError::APIError(openraft::error::ClientWriteError::ForwardToLeader(f)))) => {
+                Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
                     Ok(Routed::NotLeader(f.leader_id))
                 }
-                Ok(Err(RaftError::APIError(openraft::error::ClientWriteError::ChangeMembershipError(
-                    openraft::error::ChangeMembershipError::InProgress(_),
+                // (A change before this one still committing, or a leader
+                // just elected whose first entry has yet to commit.)
+                Ok(Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                    openraft::errors::ChangeMembershipError::InProgress(_)
+                    | openraft::errors::ChangeMembershipError::UncommittedLeaderLog(_),
                 )))) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
                 Ok(Err(e)) => {
                     let m = raft.metrics();
-                    let m = m.borrow();
+                    let m = m.borrow_watched();
                     Err(io_err(format!("cannot change the members of {}: {e} (committed {:?}, last {:?}, replication {:?}, voters {:?})", group_name(database, group), m.last_applied, m.last_log_index, m.replication, m.membership_config.membership().voter_ids().collect::<Vec<_>>())))
                 }
                 Err(_) => {
                     // (What the group was at: whether it has a leader, the
                     // configuration it is in, how far each member got.)
                     let m = raft.metrics();
-                    let m = m.borrow();
+                    let m = m.borrow_watched();
                     Err(io_err(format!(
                         "{} did not reach a quorum for its new members (leader {:?}, term {}, committed {:?}, last {:?}, membership {:?}, replication {:?})",
                         group_name(database, group),
@@ -1027,7 +1113,7 @@ impl Cluster {
                 // term, the last entry of its log and the last it applied.
                 let (term, last_log, applied) = self.raft(db, g).map_or((0, None, None), |r| {
                     let m = r.metrics();
-                    let m = m.borrow();
+                    let m = m.borrow_watched();
                     (m.current_term, m.last_log_index, m.last_applied.map(|l| l.index))
                 });
                 serde_json::json!({
@@ -1145,7 +1231,7 @@ impl Cluster {
 
     fn is_leader(&self, raft: &Raft) -> bool {
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         m.current_leader == Some(self.me) && m.state == openraft::ServerState::Leader
     }
 
@@ -1157,7 +1243,7 @@ impl Cluster {
     /// change that drops it has yet to commit (it leads until then).
     fn raft_leader(&self, raft: &Raft) -> Option<NodeId> {
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         let leader = m.current_leader?;
         if leader == self.me {
             return (m.state == openraft::ServerState::Leader).then_some(leader);
@@ -1194,7 +1280,7 @@ impl Cluster {
     /// `Some(true)` by the joint members on the way to ones without it.
     fn left_out(&self, raft: &Raft) -> Option<bool> {
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         let config = &m.membership_config;
         if config.log_id().is_none() || *config.log_id() > m.last_applied {
             return None;
@@ -1217,7 +1303,7 @@ impl Cluster {
     fn committed_voters(&self, db: &str, group: Group) -> Option<Vec<NodeId>> {
         let raft = self.raft(db, group)?;
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         let config = &m.membership_config;
         let applied = config.log_id().is_some() && *config.log_id() <= m.last_applied;
         applied.then(|| config.membership().voter_ids().collect())
@@ -1520,6 +1606,19 @@ impl Cluster {
                 ),
             })
             }
+            // (As a write that timed out: not known to have failed.)
+            Proposed::Discarded => {
+                if let Some(accepted) = accepted.take() {
+                    Self::count_until_resolved(late, accepted);
+                }
+                Err(Error::Cluster {
+                    sent: true,
+                    message: format!(
+                        "{} changed its leader with the change in the old leader's log. Whether it was made is not known: it may still be. Read it back before sending it again",
+                        group_name(db.name(), group)
+                    ),
+                })
+            }
             Proposed::Failed(why) => Err(io_err(format!("consensus write failed: {why}"))),
         }
     }
@@ -1558,7 +1657,7 @@ impl Cluster {
         let others: Vec<NodeId> = self.members(Some(shard)).into_iter().filter(|n| *n != self.me).collect();
         let logged = {
             let m = raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             m.replication
                 .as_ref()
                 .is_some_and(|r| others.iter().all(|n| r.get(n).copied().flatten().is_some_and(|l| l.index >= index)))
@@ -1590,7 +1689,7 @@ impl Cluster {
     fn applied_here(&self, database: &str, shard: u32, index: u64) -> bool {
         let Some(raft) = self.raft(database, Some(shard)) else { return false };
         let m = raft.metrics();
-        let applied = m.borrow().last_applied;
+        let applied = m.borrow_watched().last_applied;
         applied.is_some_and(|l| l.index >= index)
     }
 
@@ -1625,13 +1724,13 @@ impl Cluster {
     /// of at once: an entry still in the log is applied if a majority takes
     /// it later, into a cube a move had begun to copy meanwhile.)
     fn count_until_resolved(raft: Raft, accepted: saltydb_core::WritesAccepted) {
-        let upto = raft.metrics().borrow().last_log_index.unwrap_or(0);
+        let upto = raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
         let started = std::thread::Builder::new().name("saltydb-late-write".into()).spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(600);
             loop {
                 let (applied, leads) = {
                     let m = raft.metrics();
-                    let m = m.borrow();
+                    let m = m.borrow_watched();
                     (m.last_applied.map_or(0, |l| l.index), m.state == openraft::ServerState::Leader)
                 };
                 if applied >= upto || !leads || Instant::now() >= deadline {
@@ -1703,27 +1802,22 @@ impl Cluster {
         sandbox: Option<(String, String, u64)>,
         session_subsets: Vec<crate::session_subsets::Entry>,
     ) -> Result<CellsetResult> {
-        let msg = Msg::ExecuteMdx {
+        let catalog = self.catalog_seen(db);
+        let msg = || Msg::ExecuteMdx {
             db: db.into(),
             mdx: text.into(),
             strict_names: opts.strict_names,
             identity: Some((identity.user.clone(), identity.groups.clone(), identity.admin)),
-            sandbox,
-            session_subsets,
-            catalog: self.catalog_seen(db),
+            sandbox: sandbox.clone(),
+            session_subsets: session_subsets.clone(),
+            catalog,
         };
-        let wire = self.route(
-            db,
-            Some(shard),
-            true,
-            || Ok(Routed::NotLeader(None)),
-            &msg,
-            |m| match m {
-                Msg::Cellset(w) => Ok(Routed::Done(w)),
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )?;
+        let decode = |m| match m {
+            Msg::Cellset(w) => Ok(Routed::Done(w)),
+            Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
+            other => Err(io_err(format!("unexpected reply {other:?}"))),
+        };
+        let wire = self.route(db, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)?;
         self.saw_positions(db, &wire.positions);
         wire.into_result(model)
     }
@@ -2006,7 +2100,7 @@ impl Remote for Cluster {
         let Some(raft) = self.raft(database, Some(shard)) else { return Ok(()) };
         let term = {
             let m = raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             if m.current_leader != Some(self.me) {
                 return Ok(());
             }
@@ -2074,18 +2168,20 @@ impl Remote for Cluster {
             // the first it logs.)
             let (leads, acknowledged, caught_up) = {
                 let m = raft.metrics();
-                let m = m.borrow();
+                let m = m.borrow_watched();
                 (
                     m.current_leader == Some(self.me) && m.state == openraft::ServerState::Leader,
-                    m.millis_since_quorum_ack,
+                    acknowledged_for(&m, self.me),
                     m.last_applied.is_some_and(|at| at.leader_id.term == m.current_term),
                 )
             };
             if !leads {
                 return false;
             }
-            let lease = self.config.election_timeout_ms() * 2 * LEADER_LEASE_SHARE.0 / LEADER_LEASE_SHARE.1;
-            if caught_up && acknowledged.is_some_and(|ms| ms <= lease) {
+            let lease = Duration::from_millis(
+                self.config.election_timeout_ms() * 2 * LEADER_LEASE_SHARE.0 / LEADER_LEASE_SHARE.1,
+            );
+            if caught_up && acknowledged.is_some_and(|age| age <= lease) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -2108,29 +2204,32 @@ impl Remote for Cluster {
         under: Vec<ElementId>,
     ) -> Result<Vec<(Vec<ElementId>, f64)>> {
         let catalog = self.catalog_seen(database);
-        let msg = Msg::LeafCells { db: database.into(), cube: cube.into(), under, catalog };
-        self.route(
-            database,
-            Some(shard),
-            true,
-            || Ok(Routed::NotLeader(None)),
-            &msg,
-            |m| match m {
-                Msg::LeavesAt { places, values, positions } => {
-                    let leaves = places.zip(values)?;
-                    self.saw_positions(database, &positions);
-                    Ok(Routed::Done(leaves))
-                }
-                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
-                other => Err(io_err(format!("unexpected reply {other:?}"))),
-            },
-        )
+        let msg = || Msg::LeafCells { db: database.into(), cube: cube.into(), under: under.clone(), catalog };
+        let decode = |m| match m {
+            Msg::LeavesAt { places, values, positions } => {
+                let leaves = places.zip(values)?;
+                self.saw_positions(database, &positions);
+                Ok(Routed::Done(leaves))
+            }
+            Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
+            other => Err(io_err(format!("unexpected reply {other:?}"))),
+        };
+        self.route(database, Some(shard), true, || decode(self.here(msg())?), &msg(), decode)
     }
 }
 
 impl Cluster {
     fn registry_hint(&self) -> Weak<Registry> {
         self.registry.lock().clone()
+    }
+
+    /// A read routed to a group's leader that finds this node the leader:
+    /// asked before (where it was not, or its lease was not yet good), it
+    /// may have been elected since. Answered here as another node's request
+    /// would be; were it not, the read went from member to member, each
+    /// naming this node, until it gave up.
+    fn here(&self, msg: Msg) -> Result<Msg> {
+        serve::answer(&self.registry_hint(), self, msg)
     }
 }
 
@@ -2158,6 +2257,36 @@ pub fn send_cellset(result: CellsetResult, model: &Model) -> Result<CellsetResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The age of a leader's last acknowledgement by a majority is worked
+    /// out when it is asked for, from when that acknowledged request was
+    /// sent: the same published state reads older as time passes (a leader
+    /// whose consensus task is held up does not keep a fresh-looking lease).
+    /// A sole voter needs no acknowledgement; a node that is not it has none.
+    #[test]
+    fn a_leaders_acknowledgement_ages_as_it_is_read() {
+        let members = |ids: &[NodeId]| {
+            Arc::new(crate::raft::StoredMembership::new(
+                None,
+                openraft::Membership::new_with_defaults(vec![ids.iter().copied().collect()], ids.iter().copied()),
+            ))
+        };
+        let mut m = openraft::RaftMetrics::<TypeConfig>::new_initial(1);
+        m.membership_config = members(&[1, 2, 3]);
+        assert_eq!(acknowledged_for(&m, 1), None, "none acknowledged yet");
+        let at = <openraft::type_config::alias::InstantOf<TypeConfig> as openraft::Instant>::now()
+            - Duration::from_millis(300);
+        m.last_quorum_acked = Some(openraft::metrics::SerdeInstant::new(at));
+        let first = acknowledged_for(&m, 1).unwrap();
+        assert!(first >= Duration::from_millis(300), "{first:?}");
+        std::thread::sleep(Duration::from_millis(60));
+        let later = acknowledged_for(&m, 1).unwrap();
+        assert!(later >= first + Duration::from_millis(60), "{first:?} then {later:?}");
+        m.membership_config = members(&[1]);
+        m.last_quorum_acked = None;
+        assert_eq!(acknowledged_for(&m, 1), Some(Duration::ZERO));
+        assert_eq!(acknowledged_for(&m, 2), None);
+    }
 
     #[test]
     fn secrets_compare_whole() {
@@ -2537,13 +2666,51 @@ mod tests {
         let raft = cluster.raft("P", Some(mine)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let m = raft.metrics().borrow().clone();
+            let m = raft.metrics().borrow_watched().clone();
             assert!(m.running_state.is_ok(), "{:?}", m.running_state);
             if m.current_leader == Some(cluster.me) {
                 break;
             }
             assert!(Instant::now() < deadline, "no leader: {m:?}");
             std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(registry);
+    }
+
+    /// A read routed to the leader of a shard's group that finds this node
+    /// the leader (elected while the read was routed: a node started again
+    /// won its group back) is answered here: it went from member to member,
+    /// each naming this node, and gave up after the routing timeout with "no
+    /// leader". (Here the shard's only member; the cube asked for does not
+    /// exist, so the answer is the error this node's own handling gives.)
+    #[test]
+    fn a_read_routed_to_this_node_as_the_leader_is_answered_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
+        let cfg = crate::config::Config::from_json(&format!(
+            r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+        ))
+        .unwrap();
+        let mine = cfg.cluster.as_ref().unwrap().local_shards()[0];
+        let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+        let cluster = registry.cluster().unwrap().clone();
+        let db = registry.get("P").unwrap().clone();
+        // (As the peer service does when it starts.)
+        *cluster.registry.lock() = Arc::downgrade(&registry);
+        start_group(&cluster, &db, Some(mine), true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cluster.leader_hint("P", Some(mine)) != Some(cluster.me) {
+            assert!(Instant::now() < deadline, "no leader");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        let e = cluster.read_cells_from("P", mine, "Nowhere", vec![vec![0]], None).unwrap_err().to_string();
+        let leaves = cluster.leaf_cells("P", mine, "Nowhere", vec![0]).unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        for e in [e, leaves] {
+            assert!(e.contains("Nowhere") && !e.contains("no leader"), "{e}");
         }
         drop(registry);
     }
@@ -2573,7 +2740,7 @@ mod tests {
         let raft = cluster.raft("P", Some(mine)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let applied = loop {
-            let m = raft.metrics().borrow().clone();
+            let m = raft.metrics().borrow_watched().clone();
             if let Some(applied) = m.last_applied.filter(|_| m.current_leader == Some(cluster.me)) {
                 break applied;
             }
@@ -2622,7 +2789,7 @@ mod tests {
                 let vote = Msg::Vote {
                     db: "P".into(),
                     group: Some(mine),
-                    req: VoteRequest { vote: openraft::Vote::new(9, 9), last_log_id: None },
+                    req: VoteRequest::new(openraft::Vote::new(9, 9), None),
                 };
                 for m in [message(), vote] {
                     answers.push(handle(&w, &c, m).map(|_| ()).map_err(|e| e.to_string()));

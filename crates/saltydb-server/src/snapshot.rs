@@ -30,6 +30,8 @@ pub enum SnapshotData {
 /// manifest's end the parts'. (Received into one file and taken apart
 /// afterwards, a shard was written twice by the node that needed it.)
 pub struct Receiving {
+    /// The manifest's (or image's) file.
+    data: PathBuf,
     dir: PathBuf,
     /// The manifest's file, then the parts' (once their list has passed).
     files: Vec<(File, u64, u64)>,
@@ -82,6 +84,7 @@ impl SnapshotData {
     pub fn receive(data: &Path, parts: &Path) -> std::io::Result<SnapshotData> {
         let file = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(data)?;
         Ok(SnapshotData::Receiving(Receiving {
+            data: data.to_path_buf(),
             dir: parts.to_path_buf(),
             files: vec![(File::from_std(file), 0, u64::MAX)],
             pos: 0,
@@ -101,6 +104,14 @@ impl SnapshotData {
     pub fn parts_dir(&self) -> Option<&Path> {
         match self {
             SnapshotData::Receiving(r) => Some(&r.dir),
+            SnapshotData::Parts(_) => None,
+        }
+    }
+
+    /// The file a snapshot being received puts its manifest (or image) in.
+    pub fn data_path(&self) -> Option<&Path> {
+        match self {
+            SnapshotData::Receiving(r) => Some(&r.data),
             SnapshotData::Parts(_) => None,
         }
     }

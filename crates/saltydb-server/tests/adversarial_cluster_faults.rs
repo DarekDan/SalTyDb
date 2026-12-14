@@ -2067,7 +2067,7 @@ impl Fleet {
         wait_until("a log purged past an entry", || {
             std::fs::read(&mark)
                 .ok()
-                .and_then(|b| ciborium::from_reader::<openraft::LogId<u64>, _>(&b[..]).ok())
+                .and_then(|b| ciborium::from_reader::<saltydb_server::raft::LogId, _>(&b[..]).ok())
                 .is_some_and(|l| l.index > index)
         });
     }
@@ -2167,6 +2167,51 @@ fn a_follower_stopped_while_it_takes_a_snapshot() {
     ledger.check(&fleet, "K0");
     ledger.fill_again(&fleet, &[2, 1, 0], "K0", 20..26);
     ledger.check(&fleet, "K0");
+}
+
+/// A follower that is being sent snapshots has the leaders of the shard
+/// and of the catalog stopped under it, one after another and a little
+/// later each round (in the middle of a transfer, or of its install), and
+/// started again: each new leader's transfer gives up the one before it.
+/// The follower ends with what the others hold, and no transfer's files
+/// are left in its group folders.
+#[test]
+fn snapshot_transfers_given_up_for_new_leaders_leave_nothing_behind() {
+    let fleet = Fleet::snapshotting(3, 3);
+    fleet.model(3, 2, 900);
+    let mut ledger = Ledger::default();
+    let shard = fleet.shard("K0");
+    fleet.stop(2);
+    let updates: Vec<Value> =
+        (100..900).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
+    fleet.n(0).ok_again("POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    ledger.made.extend(100..900);
+    ledger.fill_again(&fleet, &[0, 1], "K0", 0..20);
+    fleet.purged_shard("K0");
+    fleet.purged(fleet.leader(None), "catalog");
+    fleet.start(2);
+    for round in 0..4u64 {
+        std::thread::sleep(Duration::from_millis(15 * round));
+        let group = if round % 2 == 0 { Some(shard) } else { None };
+        let leader = fleet.leader(group);
+        if leader != 2 {
+            fleet.stop(leader);
+            fleet.start(leader);
+        }
+    }
+    ledger.check(&fleet, "K0");
+    ledger.fill_again(&fleet, &[2, 1, 0], "K0", 20..26);
+    ledger.check(&fleet, "K0");
+    let raft = fleet.folder(2).join("raft");
+    wait_until("no snapshot transfer's files left", || {
+        std::fs::read_dir(&raft).unwrap().flatten().all(|g| {
+            std::fs::read_dir(g.path())
+                .map(|files| {
+                    files.flatten().all(|f| !f.file_name().to_string_lossy().starts_with("snapshot.receiving"))
+                })
+                .unwrap_or(true)
+        })
+    });
 }
 
 /// A node misses texts, numbers, a rule and a sandbox's cells in cubes
@@ -3114,7 +3159,7 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
         let installing_past = |held: u64| {
             std::fs::read(group.join("snapshot.installing"))
                 .ok()
-                .and_then(|b| ciborium::from_reader::<Option<openraft::LogId<u64>>, _>(&b[..]).ok())
+                .and_then(|b| ciborium::from_reader::<Option<saltydb_server::raft::LogId>, _>(&b[..]).ok())
                 .flatten()
                 .is_some_and(|l| l.index > held)
         };
@@ -3122,10 +3167,7 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
             std::fs::read(group.join("snapshot.meta"))
                 .ok()
                 .and_then(|b| {
-                    ciborium::from_reader::<(openraft::SnapshotMeta<u64, openraft::BasicNode>, String, String), _>(
-                        &b[..],
-                    )
-                    .ok()
+                    ciborium::from_reader::<(saltydb_server::raft::SnapshotMeta, String, String), _>(&b[..]).ok()
                 })
                 .and_then(|(meta, _, _)| meta.last_log_id)
                 .is_some_and(|l| l.index > held)

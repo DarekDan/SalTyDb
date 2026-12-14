@@ -281,11 +281,11 @@ What is left after three passes, each with what was measured and why it stays.
 
 1. **A cluster's single writer still pays three syncs in a row** (the leader's log, a follower's,
    the database's own log on apply): 7.6 ms a write, 124 a second, where concurrent writers now
-   share them (above). The consensus library (openraft 0.9) waits for each append to be on disk
-   before it takes the next entry; completing appends from a flusher thread was tried and
+   share them (above). Under openraft 0.9 the consensus library waited for each append to be on
+   disk before it took the next entry; completing appends from a flusher thread was tried and
    taken out (nothing to batch under that library, and the build stalled writes after a
    leader went silent). Model changes and transactions over several shards do not share
-   entries. The library's next version has asynchronous log I/O.
+   entries. The cluster is on openraft 0.10 now; this has not been measured again under it.
 2. **A command in pieces is still held whole in memory** where it is proposed (the
    transaction and its pieces) and where it is applied (a transaction of 100M cells: several
    GB on every replica), and a write sent on to a shard's leader is one message of at most
@@ -1030,7 +1030,7 @@ the request path:
 8. Clippy is clean. What the code base answers no to is stated once, in the workspace's
    `[workspace.lints.clippy]`: index loops over parallel arrays, nested generic types
    written where used, kernels with many arguments. Two allowances are local and say why:
-   openraft's storage error (large, as its traits require) and the stored cellset's enum
+   a command given back whole where it is not split into pieces (moved on at once) and the stored cellset's enum
    (one per cellset; a box would be a pointer to follow per cell read).
 9. The workspace is formatted by `rustfmt` (`cargo fmt --check` passes), with the
    repository's `rustfmt.toml`.
