@@ -469,7 +469,9 @@ each node keeps its own logs) replaces the name by a stand-in made for the occas
   of letters; not inside a longer name; a cube, dimension or process of the same name keeps its
   own). The chain is made again over the entries and checks whole with `--verify-audit-log`; a
   log whose chain is already broken is not rewritten (that would make what was changed in it
-  look whole), and one whose files cannot all be written again is left as it was. A copy
+  look whole), and one whose files cannot all be written again is left as it was. The files
+  are written aside whole first; a server that stops while they take the old ones' places
+  finishes that when it opens the log again (`audit.ndjson.rewriting` marks it). A copy
   of the log taken before (a backup, a log shipper's) still has the name and the old hashes; the
   last line written says how many entries were changed and from which entry the chain was made
   again, without the name.

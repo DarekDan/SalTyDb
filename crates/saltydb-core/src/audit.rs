@@ -124,6 +124,44 @@ fn files_of(path: &std::path::Path) -> Vec<PathBuf> {
     aside
 }
 
+/// The copy a rewrite writes of one of the log's files, beside it.
+fn rewritten_copy(file: &std::path::Path) -> PathBuf {
+    file.with_extension("ndjson.rewritten")
+}
+
+/// The mark a rewrite leaves while it puts its copies in place: present,
+/// every copy was whole on the disk before the first was put in place.
+fn rewrite_mark(path: &std::path::Path) -> PathBuf {
+    path.with_extension("ndjson.rewriting")
+}
+
+/// Puts a rewrite's copies in place of their files, then takes its mark away.
+fn put_rewritten(path: &std::path::Path, made: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    for (aside, file) in made {
+        crate::wal::rename_over(aside, file)?;
+    }
+    if let Some(dir) = path.parent() {
+        crate::wal::sync_dir(dir);
+    }
+    fs::remove_file(rewrite_mark(path))
+}
+
+/// What a rewrite left when the server stopped in it: with its mark, the
+/// copies not yet in place are put there (all were whole: the rewrite is
+/// finished); without it, copies left half written are removed.
+fn finish_rewrite(path: &std::path::Path) -> std::io::Result<()> {
+    let left: Vec<(PathBuf, PathBuf)> =
+        files_of(path).into_iter().map(|f| (rewritten_copy(&f), f)).filter(|(aside, _)| aside.is_file()).collect();
+    if rewrite_mark(path).exists() {
+        tracing::warn!(files = left.len(), "an audit log rewrite the server stopped in is finished");
+        return put_rewritten(path, &left);
+    }
+    for (aside, _) in left {
+        fs::remove_file(aside)?;
+    }
+    Ok(())
+}
+
 /// Takes a line that was not written whole off the end of a log's current
 /// file (a write that failed half way, a server that stopped in one): the
 /// next entry would be written onto its end, one line of two that is no
@@ -175,6 +213,10 @@ impl<T: Numbered> Log<T> {
     }
 
     pub fn open_keeping(path: PathBuf, keeping: Keeping) -> Log<T> {
+        // (A rewrite the server stopped in is finished, or its copies let go.)
+        if let Err(e) = finish_rewrite(&path) {
+            tracing::warn!(error = %e, "an audit log rewrite the server stopped in could not be finished");
+        }
         // (What a stop in the middle of a line left goes first.)
         let trimmed = trim_partial_line(&path);
         if let Err(e) = &trimmed {
@@ -332,12 +374,40 @@ impl<T: Numbered> Log<T> {
                 return Err(e);
             }
         };
-        for (aside, file) in made {
-            fs::rename(&aside, &file)?;
+        if !made.is_empty() {
+            // Every copy is on the disk: marked so, the copies left are put
+            // in place when the log is opened next, if the server stops among
+            // the renames (some files of the new chain, the rest of the old:
+            // the chain broken between them for good, as no broken log is
+            // rewritten, and the name left in the files not yet replaced).
+            if let Err(e) = self.mark_rewritten() {
+                for (aside, _) in &made {
+                    let _ = fs::remove_file(aside);
+                }
+                return Err(e);
+            }
+            if let Err(e) = put_rewritten(&self.path, &made) {
+                // (Not finished at the next open either: entries written
+                // on meanwhile would be lost under the copies.)
+                for (aside, _) in &made {
+                    let _ = fs::remove_file(aside);
+                }
+                let _ = fs::remove_file(rewrite_mark(&self.path));
+                return Err(e);
+            }
         }
         w.last = previous;
         w.len = fs::metadata(&self.path).map_or(0, |m| m.len());
         Ok((changed, first))
+    }
+
+    /// Notes that the copies `rewrite` wrote are whole (see `finish_rewrite`).
+    fn mark_rewritten(&self) -> std::io::Result<()> {
+        File::create(rewrite_mark(&self.path))?.sync_all()?;
+        if let Some(dir) = self.path.parent() {
+            crate::wal::sync_dir(dir);
+        }
+        Ok(())
     }
 
     /// `rewrite`'s files, written aside (`made`: each beside the file it is
@@ -351,7 +421,7 @@ impl<T: Numbered> Log<T> {
         let (mut previous, mut changed, mut first) = (String::new(), 0usize, None);
         for file in files_of(&self.path) {
             let Ok(f) = File::open(&file) else { continue };
-            let aside = file.with_extension("ndjson.rewritten");
+            let aside = rewritten_copy(&file);
             let mut out = BufWriter::with_capacity(1 << 16, File::create(&aside)?);
             made.push((aside.clone(), file.clone()));
             for line in BufReader::new(f).lines() {
@@ -673,6 +743,65 @@ mod chain_tests {
         fs::remove_dir(&blocked).unwrap();
         log.append(vec![entry(12)]);
         assert_eq!(verify(&path), Ok(13));
+    }
+
+    /// Regression: a server that stopped among a rewrite's renames left the
+    /// files put in place on the new chain and the rest on the old, the
+    /// chain broken between them for good (a broken log is not rewritten)
+    /// and the name in the files not yet replaced. Its copies, marked whole,
+    /// are put in place when the log is opened; copies not marked whole
+    /// (stopped while writing them) are removed and the log left as it was.
+    #[test]
+    fn a_rewrite_the_server_stopped_in_is_finished_at_the_next_open() {
+        let erase = |e: &mut AuditEntry| {
+            e.user = "erased".into();
+            true
+        };
+        for marked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE);
+            let keeping = Keeping { max_bytes: 600, keep_days: 0 };
+            let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+            for n in 0..12 {
+                log.append(vec![entry(n)]);
+            }
+            let files = files_of(&path);
+            assert!(files.len() > 2, "{files:?}");
+            let before: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+            {
+                let mut w = log.out.lock();
+                if let Some(mut out) = w.out.take() {
+                    out.flush().unwrap();
+                }
+                let mut made = Vec::new();
+                log.write_rewritten(erase, &mut made).unwrap();
+                assert_eq!(made.len(), files.len());
+                if marked {
+                    // Stopped after the first file was put in place.
+                    log.mark_rewritten().unwrap();
+                    fs::rename(&made[0].0, &made[0].1).unwrap();
+                }
+            }
+            drop(log);
+            let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+            assert_eq!(verify(&path), Ok(12), "marked {marked}");
+            let users: Vec<String> = log.read(|_| true).into_iter().map(|e| e.user).collect();
+            let erased = users.iter().filter(|u| *u == "erased").count();
+            assert_eq!(erased, if marked { 12 } else { 0 });
+            if !marked {
+                let after: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+                assert!(before == after, "a file was changed");
+            }
+            let left: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.to_string_lossy().ends_with(".rewritten") || p.to_string_lossy().ends_with(".rewriting"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            log.append(vec![entry(12)]);
+            assert_eq!(verify(&path), Ok(13));
+        }
     }
 
     /// Entries chain by hash across the files the log is put aside into and
