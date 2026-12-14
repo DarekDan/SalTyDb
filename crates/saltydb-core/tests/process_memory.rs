@@ -1235,3 +1235,81 @@ fn a_checkpoint_writes_sandbox_cells_from_where_they_are() {
     assert_eq!(view.read_cell(cube, &[7, 9]).unwrap().as_number(), Some(5.0));
     assert_eq!(view.read_cell(cube, &[7, 10]).unwrap().as_number(), Some(1.0));
 }
+
+/// Two million cells written in one transaction (in parts of 65,536, or
+/// as one list), logged in one record (cells from 8 million on spilled)
+/// against spilled into a file (from a million on, as now), synced; and
+/// the same cells as one write of a list (not a transaction): what each
+/// holds at most and how long it takes, and what replaying it holds.
+#[test]
+#[ignore = "memory measurement"]
+fn memory_of_large_writes_logged_and_spilled() {
+    use saltydb_core::{CellValue, CellWrite};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |b: usize| b as f64 / (1 << 20) as f64;
+    let n = 2_000_000usize;
+    for (how, spill, parts) in [
+        ("a transaction in parts, one record", 8 << 20, true),
+        ("a transaction in parts, spilled", 1 << 20, true),
+        ("a transaction of one list, one record", 8 << 20, false),
+        ("a transaction of one list, spilled", 1 << 20, false),
+        ("one write of a list", 1 << 20, false),
+    ] {
+        saltydb_core::database::set_spill_cells(spill);
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("T", dir.path());
+        c.storage.sync_mode = SyncMode::Always;
+        let db = Database::open(c.clone()).unwrap();
+        let mut ops = Vec::new();
+        for (name, prefix, count) in [("R", "r", 4000), ("C", "c", 500)] {
+            ops.push(Op::CreateDimension { name: name.into() });
+            for i in 0..count {
+                ops.push(Op::AddElement {
+                    dimension: name.into(),
+                    hierarchy: String::new(),
+                    name: format!("{prefix}{i}"),
+                    element_type: saltydb_core::ElementType::Numeric,
+                });
+            }
+        }
+        ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+        db.execute(ops).unwrap();
+        let cell = |i: usize| CellWrite {
+            coords: vec![(i / 500) as u32, (i % 500) as u32],
+            value: CellValue::Number((i % 1000) as f64 * 0.25 + 1.0),
+        };
+        let start = LIVE.load(Relaxed);
+        PEAK.store(start, Relaxed);
+        let t0 = std::time::Instant::now();
+        if how == "one write of a list" {
+            db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: (0..n).map(cell).collect() }]).unwrap();
+        } else {
+            let mut t = db.begin();
+            let part = if parts { 1 << 16 } else { n };
+            for from in (0..n).step_by(part) {
+                t.execute(vec![Op::WriteCells {
+                    cube: "Grid".into(),
+                    cells: (from..(from + part).min(n)).map(cell).collect(),
+                }])
+                .unwrap();
+            }
+            t.commit().unwrap();
+        }
+        let took = t0.elapsed();
+        println!(
+            "{how}: {:.0} MB at most over the start, {:.0} MB held after, {:.2} s",
+            mb(PEAK.load(Relaxed) - start),
+            mb(LIVE.load(Relaxed).saturating_sub(start)),
+            took.as_secs_f64()
+        );
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0 as usize, n);
+        // Replayed when the database opens again.
+        drop(db);
+        let start = LIVE.load(Relaxed);
+        PEAK.store(start, Relaxed);
+        let db = Database::open(c).unwrap();
+        println!("  replayed: {:.0} MB at most over the start", mb(PEAK.load(Relaxed) - start));
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0 as usize, n);
+    }
+    saltydb_core::database::set_spill_cells(1 << 20);
+}

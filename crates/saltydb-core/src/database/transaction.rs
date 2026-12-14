@@ -333,6 +333,26 @@ impl Transaction<'_> {
             *self.read_model.lock() = None;
             return Ok(());
         }
+        // Views and subsets, while the transaction holds cell writes only:
+        // staged on its model alone, the cells written before and after
+        // held as they were. (A process makes the view it then zeroes out:
+        // a view made first had the cells written kept as operations and
+        // as what they do both: a million of them held 124 MB once staged,
+        // 25 MB without the view.)
+        // They are logged after the cells and published with them (see
+        // `commit`): nothing of the cells depends on them.
+        if !self.keep_effects && !ops.is_empty() && ops.iter().all(Op::leaves_cells) {
+            let mut scratch = self.model.clone();
+            let mut none = Vec::new();
+            for op in &ops {
+                stage(&mut scratch, op, &mut none, cache_limit, self.now)?;
+            }
+            debug_assert!(none.is_empty(), "views and subsets do nothing to cells");
+            self.model = scratch;
+            *self.read_model.lock() = None;
+            self.ops.extend(ops);
+            return Ok(());
+        }
         // Own the cubes written before staging, so their private copies
         // start from a state no other writer changes afterwards.
         for op in &ops {
@@ -653,15 +673,39 @@ impl Transaction<'_> {
         // the model stays as it is, so model changes are only held off
         // (shared gate) while the cells are logged and applied.
         // (`}ClientProperties` writes also change users: they commit as model changes.)
+        // Views and subsets beside them (see `execute`) are a model change
+        // the cells do not depend on: the gate is held alone until the model
+        // with them is published, and shared while the cells go in.
         let cells_only = self.ops.iter().all(|o| {
-            o.cell_writes().is_some_and(|(cube, _)| {
-                !is_attribute_object(cube) && NameKey::new(cube) != NameKey::new(crate::security::CLIENT_PROPERTIES)
-            })
+            o.leaves_cells()
+                || o.cell_writes().is_some_and(|(cube, _)| {
+                    !is_attribute_object(cube) && NameKey::new(cube) != NameKey::new(crate::security::CLIENT_PROPERTIES)
+                })
         });
         if cells_only {
-            let gate = crate::cancel::read(&db.gate, || "the database's model changes to end".into());
+            let views = self.ops.iter().any(Op::leaves_cells);
+            let (shared, alone) = match views {
+                false => (Some(crate::cancel::read(&db.gate, || "the database's model changes to end".into())), None),
+                true => (None, Some(crate::cancel::write(&db.gate, || "the database's writers to end".into()))),
+            };
             db.refuse_if_broken()?;
-            if self.cells_stand_in(&db.model()) {
+            let current = db.model();
+            if self.cells_stand_in(&current) {
+                // The views and subsets staged again on the model as it is
+                // (the same one, unless what changed meanwhile is nothing
+                // the cells depend on).
+                let published = match views {
+                    false => None,
+                    true => {
+                        let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
+                        let mut next = (*current).clone();
+                        for op in self.ops.iter().filter(|o| o.leaves_cells()) {
+                            stage(&mut next, op, &mut Vec::new(), cache_limit, self.now)?;
+                        }
+                        next.generation = current.generation + 1;
+                        Some(next)
+                    }
+                };
                 let effects = std::mem::take(&mut self.effects);
                 // The writes held in private overlays, taken out of them.
                 let streamed: Vec<(Arc<Cube>, crate::store::Overlay)> = self
@@ -768,31 +812,40 @@ impl Transaction<'_> {
                         }
                     }
                 } else {
-                    if log_old {
-                        for (cube, cells) in streamed.iter().chain(&added) {
-                            let numbers = cells
-                                .numbers()
-                                .map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
-                            let texts = cells.texts().map(|(k, s)| CellWrite {
-                                coords: k.to_vec(),
-                                value: CellValue::String(s.to_string()),
-                            });
-                            let old = overlay_old(cube, &mut numbers.chain(texts));
-                            self.ops.push(old);
-                        }
-                    }
                     let overlays: Vec<(&str, &crate::store::Overlay)> =
                         streamed.iter().map(|(cube, cells)| (cube.name(), cells)).collect();
                     let adds: Vec<(&str, &crate::store::Overlay)> =
                         added.iter().map(|(cube, cells)| (cube.name(), cells)).collect();
+                    // (Read as the record is encoded: a list of them, a
+                    // coordinate list each, was made beside the overlay.)
+                    let old: Vec<(&Cube, &crate::store::Overlay)> = match log_old {
+                        true => streamed.iter().chain(&added).map(|(cube, cells)| (&**cube, cells)).collect(),
+                        false => Vec::new(),
+                    };
                     db.wal.append_deferred_from(
-                        &crate::ops::TxOps { clears: &clears, overlays: &overlays, adds: &adds, ops: &self.ops },
+                        &crate::ops::TxOps {
+                            clears: &clears,
+                            overlays: &overlays,
+                            adds: &adds,
+                            ops: &self.ops,
+                            old: &old,
+                        },
                         0,
                     )?
                 };
                 let now = self.now;
                 // (One across every cube the commit writes.)
                 let applying = crate::cube::Applying::begin();
+                // (Published from before the cells are in, with the gate
+                // shared from there, as a model change publishes its own.)
+                if let Some(next) = published {
+                    db.publish(next);
+                }
+                let gate = match (shared, alone) {
+                    (Some(shared), _) => shared,
+                    (None, Some(alone)) => parking_lot::RwLockWriteGuard::downgrade(alone),
+                    (None, None) => unreachable!("the gate is held one way or the other"),
+                };
                 for cube in cleared {
                     Effect::Clear { cube }.apply(now, &db.shards);
                 }
@@ -840,6 +893,9 @@ impl Transaction<'_> {
                 db.notify_catalog();
                 // On disk before it is acknowledged, with the locks released.
                 db.wal.wait_durable(lsn)?;
+                if views {
+                    audit_model_changes(db, &self.ops, now);
+                }
                 return match failed {
                     Some(e) => Err(e),
                     None => Ok(lsn),
@@ -998,24 +1054,30 @@ impl Transaction<'_> {
         drop(gate);
         db.notify_catalog();
         db.wal.wait_durable(lsn)?;
-        if db.config.engine.audit_log {
-            let user = crate::audit::actor();
-            let entries: Vec<crate::audit::AuditEntry> = grouped_ops(&self.ops)
-                .into_iter()
-                .map(|(object_type, object_name, description)| crate::audit::AuditEntry {
-                    id: 0,
-                    time: now,
-                    user: user.clone(),
-                    description,
-                    object_type: object_type.to_string(),
-                    object_name,
-                    hash: String::new(),
-                })
-                .collect();
-            db.audit.append(entries);
-        }
+        audit_model_changes(db, &self.ops, now);
         Ok(lsn)
     }
+}
+
+/// The audit log's entries of a committed model change (`Engine.AuditLog`).
+fn audit_model_changes(db: &Database, ops: &[Op], now: u64) {
+    if !db.config.engine.audit_log {
+        return;
+    }
+    let user = crate::audit::actor();
+    let entries: Vec<crate::audit::AuditEntry> = grouped_ops(ops)
+        .into_iter()
+        .map(|(object_type, object_name, description)| crate::audit::AuditEntry {
+            id: 0,
+            time: now,
+            user: user.clone(),
+            description,
+            object_type: object_type.to_string(),
+            object_name,
+            hash: String::new(),
+        })
+        .collect();
+    db.audit.append(entries);
 }
 
 /// Commits that staged their operations again as a model change does

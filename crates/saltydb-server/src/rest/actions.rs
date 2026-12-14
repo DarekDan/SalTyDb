@@ -216,11 +216,9 @@ pub(super) fn action(
         }
         return Err(unresolved(name, "View"));
     }
-    if let Node::Cellset(cs) = parent {
-        return match crate::compat::unqualify(name).unwrap_or_default().as_str() {
-            "updatecells" => crate::mdx::update_cellset(db, svc, cs, body),
-            _ => Err(unresolved(name, "Cellset")),
-        };
+    // (A cellset's `UpdateCells` is read as its body comes: see `dispatch_resource`.)
+    if let Node::Cellset(_) = parent {
+        return Err(unresolved(name, "Cellset"));
     }
     // tm1.Lock / tm1.Unlock on cubes, dimensions and elements.
     let verb = crate::compat::unqualify(name).unwrap_or_default();
@@ -415,154 +413,6 @@ fn cube_action(
 ) -> R<Reply> {
     // Compatible actions by unqualified name; vendor actions keep their `saltydb.` prefix.
     match crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()).as_str() {
-        // UpdateCells: {"Updates":[{"Tuple@odata.bind":[...], "Value": v}, ...]};
-        // `"Tuple": [names in cube order]` in place of the bindings (a
-        // SalTyDB extension, a fraction of the bytes for bulk loads).
-        "updatecells" => {
-            let updates = body.get("Updates").and_then(Value::as_array).ok_or_else(|| {
-                bad_request(
-                    "No parameters specified. Please specify at least Slice and/or Cell as well as Value parameters.",
-                )
-            })?;
-            let user = principal().user.clone();
-            let holds = model.holds(&user, cube.name()).cloned();
-            let mut writes = Vec::with_capacity(updates.len());
-            let mut hold_ops = Vec::new();
-            let picklists = saltydb_core::picklist::has_sources(model, cube);
-            for u in updates {
-                if let Some(obj) = u.as_object() {
-                    if obj.keys().any(|k| {
-                        !matches!(
-                            k.as_str(),
-                            "Tuple@odata.bind"
-                                | "Tuple"
-                                | "Value"
-                                | "ReferenceCube@odata.bind"
-                                | "ReferenceCell@odata.bind"
-                        )
-                    }) {
-                        return Err(bad_request("An update of the cells has a property it does not take."));
-                    }
-                }
-                let reference = match u.get("ReferenceCell@odata.bind") {
-                    None => None,
-                    Some(cell) => {
-                        let rc = match u.get("ReferenceCube@odata.bind").and_then(Value::as_str) {
-                            None => cube.clone(),
-                            Some(b) => {
-                                let segs = bind_path(b)?;
-                                match segs.as_slice() {
-                                    [Segment { name, key: Some(Key::Single(c)) }]
-                                        if name.eq_ignore_ascii_case("Cubes") =>
-                                    {
-                                        model.cube(c)?.clone()
-                                    }
-                                    _ => return Err(bad_request(format!("invalid cube binding '{b}'"))),
-                                }
-                            }
-                        };
-                        if !principal().cube_level(model, rc.name()).can_read() {
-                            return Err(Error::not_found("Cube", rc.name()).into());
-                        }
-                        let coords = resolve_tuple(model, &rc, &json!({ "Tuple@odata.bind": cell }))?;
-                        Some((rc, coords))
-                    }
-                };
-                let reference =
-                    reference.as_ref().map(|(c, k)| saltydb_core::spread::Reference { cube: c, coords: k.clone() });
-                let (at, value) = (resolve_tuple(model, cube, u)?, json_to_cell_value(u.get("Value"))?);
-                if u.get("Value").is_none() {
-                    return Err(bad_request(
-                        "Missing properties within Updates parameter. The CubeUpdate complex type requires at least Tuple and Value properties.",
-                    ));
-                }
-                spread_capabilities(model, cube, &at, &value)?;
-                let target = picklists.then(|| at.clone());
-                let e = saltydb_core::spread::expand_with(
-                    model,
-                    &*spread_source(db, model),
-                    cube,
-                    at,
-                    value,
-                    holds.as_deref(),
-                    reference.as_ref(),
-                )?;
-                check_picklist(model, cube, target, &e.writes)?;
-                writes.extend(e.writes);
-                if let Some(change) = e.holds {
-                    hold_ops.push(Op::SetHolds { user: user.clone(), cube: cube.name().into(), change });
-                }
-            }
-            if !hold_ops.is_empty() {
-                db.execute(hold_ops)?;
-            }
-            if !writes.is_empty() {
-                db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }])
-                    .map_err(|e| attribute_write_error(cube, e))?;
-            }
-            Ok(Reply::no_content())
-        }
-        // tm1.Update: {"Cells":[{"Tuple@odata.bind":[...]}, ...], "Value": v}
-        // The reference server resolves every listed tuple (any invalid one fails the whole
-        // request) but writes the value to the first cell only. A list of such objects
-        // writes each one's value to its first cell, all of them or (one of them invalid)
-        // none; an empty list writes nothing.
-        "update" => {
-            let entries: Vec<&Value> = match body.as_array() {
-                Some(list) => list.iter().collect(),
-                None => vec![body],
-            };
-            let user = principal().user.clone();
-            let holds = model.holds(&user, cube.name()).cloned();
-            let mut hold_ops = Vec::new();
-            let mut writes = Vec::new();
-            // (A spread code that reaches several cells: see below.)
-            let mut spread = false;
-            let picklists = saltydb_core::picklist::has_sources(model, cube);
-            for entry in entries {
-                let value = json_to_cell_value(entry.get("Value"))?;
-                let cells =
-                    entry.get("Cells").and_then(Value::as_array).ok_or_else(|| bad_request("'Cells' is required"))?;
-                let mut coords = cells.iter().map(|c| resolve_tuple(model, cube, c)).collect::<R<Vec<_>>>()?;
-                if coords.is_empty() {
-                    return Err(Reply::error(400, "500", "'Cells' must contain at least one cell"));
-                }
-                let first = coords.swap_remove(0);
-                spread_capabilities(model, cube, &first, &value)?;
-                let code = matches!(value, CellValue::String(_));
-                let target = picklists.then(|| first.clone());
-                let e = saltydb_core::spread::expand(
-                    model,
-                    &*spread_source(db, model),
-                    cube,
-                    first,
-                    value,
-                    holds.as_deref(),
-                )?;
-                check_picklist(model, cube, target, &e.writes)?;
-                spread |= code && e.writes.len() > 1;
-                writes.extend(e.writes);
-                if let Some(change) = e.holds {
-                    hold_ops.push(Op::SetHolds { user: user.clone(), cube: cube.name().into(), change });
-                }
-            }
-            if !hold_ops.is_empty() {
-                db.execute(hold_ops)?;
-            }
-            if !writes.is_empty() {
-                // A spread code that reaches a rule cell: the reference server
-                // reports the cell as not updatable (a direct write reports the rule).
-                db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }]).map_err(
-                    |err| match err {
-                        saltydb_core::Error::RuleApplies(at) if spread => {
-                            Reply::from(saltydb_core::Error::NotUpdatable(at))
-                        }
-                        other => attribute_write_error(cube, other),
-                    },
-                )?;
-            }
-            Ok(Reply::no_content())
-        }
         // How a cell gets its value: stored, consolidated, or calculated by
         // a rule statement (then with the statement's text).
         "tracecellcalculation" => {
@@ -709,6 +559,191 @@ fn cube_action(
         }
         _ => Err(unresolved(name, "Cube")),
     }
+}
+
+/// Whether a cube's action writes cells from a JSON body of cells
+/// (`UpdateCells`, `Update`): read by [`update_cells`] as it comes.
+pub(super) fn updates_cells(name: &str) -> bool {
+    matches!(
+        crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()).as_str(),
+        "updatecells" | "update"
+    )
+}
+
+/// The cells an `UpdateCells` or `Update` body writes, worked out update
+/// by update as the body is read (see `read_list`): each update a tree of
+/// its own, not the whole body (15 to 20 times its bytes), the writes
+/// gathered and made in one transaction once all of it is read.
+struct CellUpdates<'a> {
+    db: &'a dyn Backend,
+    model: &'a Model,
+    cube: &'a Arc<Cube>,
+    user: String,
+    holds: Option<Arc<saltydb_core::spread::Holds>>,
+    picklists: bool,
+    writes: Vec<saltydb_core::CellWrite>,
+    hold_ops: Vec<Op>,
+    /// (`Update`: a spread code that reaches several cells.)
+    spread: bool,
+}
+
+impl<'a> CellUpdates<'a> {
+    fn new(db: &'a dyn Backend, model: &'a Model, cube: &'a Arc<Cube>) -> CellUpdates<'a> {
+        let user = principal().user.clone();
+        let holds = model.holds(&user, cube.name()).cloned();
+        let picklists = saltydb_core::picklist::has_sources(model, cube);
+        CellUpdates { db, model, cube, user, holds, picklists, writes: Vec::new(), hold_ops: Vec::new(), spread: false }
+    }
+
+    /// A list begins again (a key given twice: the last counts).
+    fn restart(&mut self) {
+        self.writes.clear();
+        self.hold_ops.clear();
+        self.spread = false;
+    }
+
+    /// One update of `UpdateCells`: `{"Tuple@odata.bind":[...], "Value": v}`;
+    /// `"Tuple": [names in cube order]` in place of the bindings (a SalTyDB
+    /// extension, a fraction of the bytes for bulk loads).
+    fn update(&mut self, u: &Value) -> R<()> {
+        let (model, cube) = (self.model, self.cube);
+        if let Some(obj) = u.as_object() {
+            if obj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "Tuple@odata.bind" | "Tuple" | "Value" | "ReferenceCube@odata.bind" | "ReferenceCell@odata.bind"
+                )
+            }) {
+                return Err(bad_request("An update of the cells has a property it does not take."));
+            }
+        }
+        let reference = match u.get("ReferenceCell@odata.bind") {
+            None => None,
+            Some(cell) => {
+                let rc = match u.get("ReferenceCube@odata.bind").and_then(Value::as_str) {
+                    None => cube.clone(),
+                    Some(b) => {
+                        let segs = bind_path(b)?;
+                        match segs.as_slice() {
+                            [Segment { name, key: Some(Key::Single(c)) }] if name.eq_ignore_ascii_case("Cubes") => {
+                                model.cube(c)?.clone()
+                            }
+                            _ => return Err(bad_request(format!("invalid cube binding '{b}'"))),
+                        }
+                    }
+                };
+                if !principal().cube_level(model, rc.name()).can_read() {
+                    return Err(Error::not_found("Cube", rc.name()).into());
+                }
+                let coords = resolve_tuple(model, &rc, &json!({ "Tuple@odata.bind": cell }))?;
+                Some((rc, coords))
+            }
+        };
+        let reference = reference.as_ref().map(|(c, k)| saltydb_core::spread::Reference { cube: c, coords: k.clone() });
+        let (at, value) = (resolve_tuple(model, cube, u)?, json_to_cell_value(u.get("Value"))?);
+        if u.get("Value").is_none() {
+            return Err(bad_request(
+                "Missing properties within Updates parameter. The CubeUpdate complex type requires at least Tuple and Value properties.",
+            ));
+        }
+        spread_capabilities(model, cube, &at, &value)?;
+        let target = self.picklists.then(|| at.clone());
+        let e = saltydb_core::spread::expand_with(
+            model,
+            &*spread_source(self.db, model),
+            cube,
+            at,
+            value,
+            self.holds.as_deref(),
+            reference.as_ref(),
+        )?;
+        check_picklist(model, cube, target, &e.writes)?;
+        self.writes.extend(e.writes);
+        if let Some(change) = e.holds {
+            self.hold_ops.push(Op::SetHolds { user: self.user.clone(), cube: cube.name().into(), change });
+        }
+        Ok(())
+    }
+
+    /// One entry of `Update`: `{"Cells":[{"Tuple@odata.bind":[...]}, ...], "Value": v}`.
+    /// The reference server resolves every listed tuple (any invalid one
+    /// fails the whole request) but writes the value to the first cell only.
+    fn entry(&mut self, entry: &Value) -> R<()> {
+        let (model, cube) = (self.model, self.cube);
+        let value = json_to_cell_value(entry.get("Value"))?;
+        let cells = entry.get("Cells").and_then(Value::as_array).ok_or_else(|| bad_request("'Cells' is required"))?;
+        let mut coords = cells.iter().map(|c| resolve_tuple(model, cube, c)).collect::<R<Vec<_>>>()?;
+        if coords.is_empty() {
+            return Err(Reply::error(400, "500", "'Cells' must contain at least one cell"));
+        }
+        let first = coords.swap_remove(0);
+        spread_capabilities(model, cube, &first, &value)?;
+        let code = matches!(value, CellValue::String(_));
+        let target = self.picklists.then(|| first.clone());
+        let e = saltydb_core::spread::expand(
+            model,
+            &*spread_source(self.db, model),
+            cube,
+            first,
+            value,
+            self.holds.as_deref(),
+        )?;
+        check_picklist(model, cube, target, &e.writes)?;
+        self.spread |= code && e.writes.len() > 1;
+        self.writes.extend(e.writes);
+        if let Some(change) = e.holds {
+            self.hold_ops.push(Op::SetHolds { user: self.user.clone(), cube: cube.name().into(), change });
+        }
+        Ok(())
+    }
+}
+
+/// `Cubes('c')/tm1.UpdateCells` (`{"Updates": [...]}`) and `tm1.Update`
+/// (an entry, or a list of them: each one's value written to its first
+/// cell, all of them or, one of them invalid, none; an empty list writes
+/// nothing), the body read as it comes (see [`CellUpdates`]).
+pub(super) fn update_cells(db: &mut dyn Backend, model: &Model, cube: &Arc<Cube>, name: &str, body: &[u8]) -> R<Reply> {
+    let cells = crate::compat::unqualify(name).unwrap_or_else(|| name.to_ascii_lowercase()) == "updatecells";
+    let mut u = CellUpdates::new(&*db, model, cube);
+    if cells {
+        let listed = read_list(body, Some("Updates"), false, |event| match event {
+            None => {
+                u.restart();
+                Ok(())
+            }
+            Some(update) => u.update(&update),
+        })?;
+        if !matches!(listed, Listed::Under) {
+            return Err(bad_request(
+                "No parameters specified. Please specify at least Slice and/or Cell as well as Value parameters.",
+            ));
+        }
+    } else {
+        let listed = read_list(body, None, true, |event| match event {
+            None => {
+                u.restart();
+                Ok(())
+            }
+            Some(entry) => u.entry(&entry),
+        })?;
+        if let Listed::Other(entry) = listed {
+            u.entry(&entry)?;
+        }
+    }
+    let CellUpdates { writes, hold_ops, spread, .. } = u;
+    if !hold_ops.is_empty() {
+        db.execute(hold_ops)?;
+    }
+    if !writes.is_empty() {
+        // A spread code that reaches a rule cell (`Update`): the reference
+        // server reports the cell as not updatable (a direct write reports
+        // the rule).
+        db.execute(vec![Op::WriteCells { cube: cube.name().into(), cells: writes }]).map_err(|err| match err {
+            saltydb_core::Error::RuleApplies(at) if spread => Reply::from(saltydb_core::Error::NotUpdatable(at)),
+            other => attribute_write_error(cube, other),
+        })?;
+    }
+    Ok(Reply::no_content())
 }
 
 /// `Cubes('c')/saltydb.LoadCells`: cells in a binary body, for loads of

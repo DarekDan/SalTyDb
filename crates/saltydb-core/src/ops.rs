@@ -60,7 +60,7 @@ pub(crate) mod cell_frame {
 
     pub(crate) enum Val<'a> {
         Number(f64),
-        Text(&'a str),
+        Text(std::borrow::Cow<'a, str>),
     }
 
     /// How a frame holds its values.
@@ -107,13 +107,22 @@ pub(crate) mod cell_frame {
     impl Values {
         /// For numbers alone (`None`: there is text among the values): the
         /// form that takes the fewest bytes.
+        #[cfg(test)]
         pub(crate) fn of<I: Iterator<Item = Option<f64>>>(numbers: impl Fn() -> I) -> Values {
+            Values::sized(numbers).0
+        }
+
+        /// [`Values::of`], and the bytes the values take in that form
+        /// (none counted for `Mixed`).
+        fn sized<I: Iterator<Item = Option<f64>>>(numbers: impl Fn() -> I) -> (Values, usize) {
             let mut narrow = true;
+            let mut count = 0usize;
             // The least scale every number so far takes (past the last: none).
             let mut scale = 0usize;
             for n in numbers() {
+                count += 1;
                 match n {
-                    None => return Values::Mixed,
+                    None => return (Values::Mixed, 0),
                     Some(n) => {
                         narrow = narrow && f64::from(n as f32).to_bits() == n.to_bits();
                         while scale <= MAX_SCALE && scaled(n, scale).is_none() {
@@ -122,17 +131,16 @@ pub(crate) mod cell_frame {
                     }
                 }
             }
-            let plain = if narrow { Values::Narrow } else { Values::Wide };
+            let plain = if narrow { (Values::Narrow, count * 4) } else { (Values::Wide, count * 8) };
             if scale > MAX_SCALE {
                 return plain;
             }
-            let (mut bytes, mut count) = (0usize, 0usize);
+            let mut bytes = 0usize;
             for n in numbers().flatten() {
                 bytes += varint_len(zigzag(scaled(n, scale).expect("checked")));
-                count += 1;
             }
-            if bytes < count * if narrow { 4 } else { 8 } {
-                Values::Scaled(scale as u8)
+            if bytes < plain.1 {
+                (Values::Scaled(scale as u8), bytes)
             } else {
                 plain
             }
@@ -172,94 +180,120 @@ pub(crate) mod cell_frame {
         }
     }
 
-    /// Builds a frame cell by cell. `arity`: what every cell has (`None`:
-    /// they differ); `kind`: what [`Values::of`] says of the values.
-    pub(crate) struct Writer {
-        coords: Vec<u8>,
-        values: Vec<u8>,
-        cells: u64,
-        arity: Option<usize>,
-        kind: Values,
+    /// Writes a varint at `at` of a buffer sized for it.
+    fn put_varint_at(buf: &mut [u8], at: &mut usize, mut v: u64) {
+        while v >= 0x80 {
+            buf[*at] = (v as u8) | 0x80;
+            *at += 1;
+            v >>= 7;
+        }
+        buf[*at] = v as u8;
+        *at += 1;
     }
 
-    impl Writer {
-        pub(crate) fn new(arity: Option<usize>, kind: Values, cells: usize) -> Writer {
-            Writer {
-                coords: Vec::with_capacity(cells * arity.unwrap_or(4) * 2),
-                values: Vec::with_capacity(cells * 9),
-                cells: 0,
-                arity,
-                kind,
+    /// The frame of the cells `cells` gives (each time it is called, the
+    /// same cells in the same order): worked out in passes over them, then
+    /// written into one block of the size it takes. (The coordinates and
+    /// the values were written into blocks of their own, then copied into a
+    /// third: twice the frame at once, for a large write.)
+    pub(crate) fn write<'a, I>(cells: impl Fn() -> I) -> Vec<u8>
+    where
+        I: Iterator<Item = (&'a [ElementId], Val<'a>)>,
+    {
+        let (mut count, mut arity, mut same) = (0usize, None::<usize>, true);
+        let (mut ids, mut arities, mut mixed, mut text) = (0usize, 0usize, 0usize, false);
+        for (k, v) in cells() {
+            count += 1;
+            match arity {
+                None => arity = Some(k.len()),
+                Some(a) => same &= a == k.len(),
             }
-        }
-
-        pub(crate) fn push(&mut self, coords: &[ElementId], value: Val<'_>) {
-            debug_assert!(self.arity.is_none_or(|a| a == coords.len()));
-            if self.arity.is_none() {
-                put_varint(&mut self.coords, coords.len() as u64);
-            }
-            for &c in coords {
-                put_varint(&mut self.coords, u64::from(c));
-            }
-            match value {
-                Val::Number(n) if self.kind == Values::Narrow => {
-                    self.values.extend_from_slice(&(n as f32).to_le_bytes());
+            arities += varint_len(k.len() as u64);
+            ids += k.iter().map(|&c| varint_len(u64::from(c))).sum::<usize>();
+            mixed += match &v {
+                Val::Number(_) => 9,
+                Val::Text(t) => {
+                    text = true;
+                    1 + varint_len(t.len() as u64) + t.len()
                 }
-                Val::Number(n) if matches!(self.kind, Values::Scaled(_)) => {
-                    let Values::Scaled(scale) = self.kind else { unreachable!("matched") };
+            };
+        }
+        let arity = arity.filter(|_| same);
+        let (kind, values) = match text {
+            true => (Values::Mixed, mixed),
+            false => match Values::sized(|| {
+                cells().map(|(_, v)| match v {
+                    Val::Number(n) => Some(n),
+                    Val::Text(_) => None,
+                })
+            }) {
+                (Values::Mixed, _) => (Values::Mixed, mixed),
+                sized => sized,
+            },
+        };
+        let coords = ids + if arity.is_some() { 0 } else { arities };
+        let arity_code = arity.map_or(0, |a| a as u64 + 1);
+        let head =
+            2 + varint_len(count as u64) + varint_len(arity_code) + usize::from(matches!(kind, Values::Scaled(_)));
+        let mut out = Vec::with_capacity(head + coords + values);
+        out.push(FORMAT);
+        put_varint(&mut out, count as u64);
+        put_varint(&mut out, arity_code);
+        out.push(kind.byte());
+        if let Values::Scaled(scale) = kind {
+            out.push(scale);
+        }
+        debug_assert_eq!(out.len(), head);
+        let mut at = out.len();
+        let coords_end = at + coords;
+        out.resize(coords_end, 0);
+        let mut written = 0usize;
+        for (k, v) in cells() {
+            written += 1;
+            if arity.is_none() {
+                put_varint_at(&mut out, &mut at, k.len() as u64);
+            }
+            for &c in k {
+                put_varint_at(&mut out, &mut at, u64::from(c));
+            }
+            match v {
+                Val::Number(n) if kind == Values::Narrow => out.extend_from_slice(&(n as f32).to_le_bytes()),
+                Val::Number(n) if matches!(kind, Values::Scaled(_)) => {
+                    let Values::Scaled(scale) = kind else { unreachable!("matched") };
                     let i = scaled(n, scale as usize).expect("the frame's scale holds every value");
-                    put_varint(&mut self.values, zigzag(i));
+                    put_varint(&mut out, zigzag(i));
                 }
                 Val::Number(n) => {
-                    if self.kind == Values::Mixed {
-                        self.values.push(0);
+                    if kind == Values::Mixed {
+                        out.push(0);
                     }
-                    self.values.extend_from_slice(&n.to_le_bytes());
+                    out.extend_from_slice(&n.to_le_bytes());
                 }
                 Val::Text(t) => {
-                    debug_assert!(self.kind == Values::Mixed);
-                    self.values.push(1);
-                    put_varint(&mut self.values, t.len() as u64);
-                    self.values.extend_from_slice(t.as_bytes());
+                    debug_assert!(kind == Values::Mixed);
+                    out.push(1);
+                    put_varint(&mut out, t.len() as u64);
+                    out.extend_from_slice(t.as_bytes());
                 }
             }
-            self.cells += 1;
         }
+        // (A frame whose count or coordinates are not what follows them
+        // would be read back as other cells.)
+        assert!(written == count && at == coords_end, "the cells of a frame changed while it was written");
+        debug_assert_eq!(out.len(), coords_end + values);
+        out
+    }
 
-        pub(crate) fn finish(self) -> Vec<u8> {
-            let mut out = Vec::with_capacity(16 + self.coords.len() + self.values.len());
-            out.push(FORMAT);
-            put_varint(&mut out, self.cells);
-            put_varint(&mut out, self.arity.map_or(0, |a| a as u64 + 1));
-            out.push(self.kind.byte());
-            if let Values::Scaled(scale) = self.kind {
-                out.push(scale);
-            }
-            out.extend_from_slice(&self.coords);
-            out.extend_from_slice(&self.values);
-            out
+    /// The value of a cell as a frame takes it.
+    pub(crate) fn val(value: &CellValue) -> Val<'_> {
+        match value {
+            CellValue::Number(n) => Val::Number(*n),
+            CellValue::String(s) => Val::Text(std::borrow::Cow::Borrowed(s)),
         }
     }
 
     pub(crate) fn encode(cells: &[CellWrite]) -> Vec<u8> {
-        let arity = cells.first().map(|c| c.coords.len()).filter(|a| cells.iter().all(|c| c.coords.len() == *a));
-        let kind = Values::of(|| {
-            cells.iter().map(|c| match &c.value {
-                CellValue::Number(n) => Some(*n),
-                CellValue::String(_) => None,
-            })
-        });
-        let mut w = Writer::new(arity, kind, cells.len());
-        for c in cells {
-            w.push(
-                &c.coords,
-                match &c.value {
-                    CellValue::Number(n) => Val::Number(*n),
-                    CellValue::String(s) => Val::Text(s),
-                },
-            );
-        }
-        w.finish()
+        write(|| cells.iter().map(|c| (&c.coords[..], val(&c.value))))
     }
 
     pub(crate) fn decode(buf: &[u8]) -> Result<Vec<CellWrite>, String> {
@@ -382,7 +416,9 @@ pub(crate) mod cell_frame {
 /// some of its cell writes are kept only as the cells written (a
 /// transaction's private overlay of a cube, see `Transaction`): each
 /// overlay is written as the `WriteCells` operation of its cells, then the
-/// operations kept as such. Read back as a list of operations.
+/// operations kept as such, then what the overlays' cells held before
+/// (`Engine.LogOldValues`), read as they are written. Read back as a list
+/// of operations.
 pub(crate) struct TxOps<'a> {
     /// Cubes cleared ahead of everything else (`Op::ClearCube`).
     pub clears: &'a [Op],
@@ -390,77 +426,89 @@ pub(crate) struct TxOps<'a> {
     /// Sums of increments per cell, written as `IncrementCells`.
     pub adds: &'a [(&'a str, &'a crate::store::Overlay)],
     pub ops: &'a [Op],
+    /// The cubes of overlays whose old values are logged, with the
+    /// overlays: an `Op::OldValues` each, of what the cube stores at each
+    /// cell of the overlay (read under the cube's commit lock, which the
+    /// commit holds while it encodes the record).
+    pub old: &'a [(&'a crate::cube::Cube, &'a crate::store::Overlay)],
 }
 
 impl Serialize for TxOps<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use cell_frame::Val;
         use serde::ser::{SerializeSeq, SerializeStructVariant, SerializeTuple};
-        enum Value<'a> {
-            Number(f64),
-            Text(&'a str),
-        }
-        struct Cell<'a>(&'a [ElementId], Value<'a>);
+        use std::borrow::Cow;
+        struct Cell<'a>(&'a [ElementId], Val<'a>);
         impl Serialize for Cell<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 let mut pair = serializer.serialize_tuple(2)?;
                 pair.serialize_element(self.0)?;
-                match self.1 {
-                    Value::Number(n) => pair.serialize_element(&n)?,
-                    Value::Text(s) => pair.serialize_element(s)?,
+                match &self.1 {
+                    Val::Number(n) => pair.serialize_element(n)?,
+                    Val::Text(s) => pair.serialize_element(s)?,
                 }
                 pair.end()
             }
         }
-        struct Cells<'a>(&'a crate::store::Overlay);
+        /// An overlay's cells: written, or (with the cube) what they held.
+        struct Cells<'a>(&'a crate::store::Overlay, Option<&'a crate::cube::Cube>);
+        impl<'a> Cells<'a> {
+            fn each(&self) -> impl Iterator<Item = (&'a [ElementId], Val<'a>)> + 'a {
+                let (overlay, cube) = (self.0, self.1);
+                let value = move |k: &[ElementId], text: bool, written: Val<'a>| match cube {
+                    None => written,
+                    Some(cube) => match cube.stored_now(k, text) {
+                        CellValue::Number(n) => Val::Number(n),
+                        CellValue::String(s) => Val::Text(Cow::Owned(s)),
+                    },
+                };
+                let numbers = overlay.numbers().map(move |(k, n)| (k, value(k, false, Val::Number(n))));
+                numbers.chain(overlay.texts().map(move |(k, s)| (k, value(k, true, Val::Text(Cow::Borrowed(s))))))
+            }
+        }
         impl Serialize for Cells<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 if !serializer.is_human_readable() {
                     // As `cell_frame::serialize` writes a list of cells.
-                    let mut keys = self.0.numbers().map(|(k, _)| k).chain(self.0.texts().map(|(k, _)| k));
-                    let arity = keys.next().map(<[ElementId]>::len).filter(|a| keys.all(|k| k.len() == *a));
-                    let kind = match self.0.texts().next() {
-                        Some(_) => cell_frame::Values::Mixed,
-                        None => cell_frame::Values::of(|| self.0.numbers().map(|(_, n)| Some(n))),
-                    };
-                    let mut frame = cell_frame::Writer::new(arity, kind, self.0.len());
-                    for (k, n) in self.0.numbers() {
-                        frame.push(k, cell_frame::Val::Number(n));
-                    }
-                    for (k, s) in self.0.texts() {
-                        frame.push(k, cell_frame::Val::Text(s));
-                    }
-                    return serializer.serialize_bytes(&frame.finish());
+                    return serializer.serialize_bytes(&cell_frame::write(|| self.each()));
                 }
-                let numbers = self.0.numbers().map(|(k, n)| Cell(k, Value::Number(n)));
-                serializer.collect_seq(numbers.chain(self.0.texts().map(|(k, s)| Cell(k, Value::Text(s)))))
+                serializer.collect_seq(self.each().map(|(k, v)| Cell(k, v)))
             }
         }
-        struct Write<'a>(&'a str, &'a crate::store::Overlay, bool);
+        /// An operation of an overlay's cells: `WriteCells`,
+        /// `IncrementCells` or `OldValues` (formats that name the variant,
+        /// as the logs' does, read it back as one).
+        struct Write<'a>(&'a str, Cells<'a>, (u32, &'static str));
         impl Serialize for Write<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                // As `Op::WriteCells` (or `Op::IncrementCells`) is written
-                // (formats that name the variant, as the logs' does, read
-                // it back as one).
-                let (index, name) = if self.2 { (52, "IncrementCells") } else { (51, "WriteCells") };
+                let (index, name) = self.2;
                 let mut op = serializer.serialize_struct_variant("Op", index, name, 2)?;
                 op.serialize_field("cube", self.0)?;
-                op.serialize_field("cells", &Cells(self.1))?;
+                op.serialize_field("cells", &self.1)?;
                 op.end()
             }
         }
-        let mut seq = serializer
-            .serialize_seq(Some(self.clears.len() + self.overlays.len() + self.adds.len() + self.ops.len()))?;
+        // (The variants' places in `Op`.)
+        const WRITE: (u32, &str) = (66, "WriteCells");
+        const INCREMENT: (u32, &str) = (67, "IncrementCells");
+        const OLD: (u32, &str) = (79, "OldValues");
+        let mut seq = serializer.serialize_seq(Some(
+            self.clears.len() + self.overlays.len() + self.adds.len() + self.ops.len() + self.old.len(),
+        ))?;
         for op in self.clears {
             seq.serialize_element(op)?;
         }
         for (cube, cells) in self.overlays {
-            seq.serialize_element(&Write(cube, cells, false))?;
+            seq.serialize_element(&Write(cube, Cells(cells, None), WRITE))?;
         }
         for (cube, cells) in self.adds {
-            seq.serialize_element(&Write(cube, cells, true))?;
+            seq.serialize_element(&Write(cube, Cells(cells, None), INCREMENT))?;
         }
         for op in self.ops {
             seq.serialize_element(op)?;
+        }
+        for (cube, cells) in self.old {
+            seq.serialize_element(&Write(cube.name(), Cells(cells, Some(cube)), OLD))?;
         }
         seq.end()
     }
@@ -1130,6 +1178,30 @@ impl Op {
         }
     }
 
+    /// Whether this changes views or subsets alone (public or private):
+    /// nothing of a cube, its cells, its dimensions' elements or what a
+    /// cell address means.
+    pub fn leaves_cells(&self) -> bool {
+        matches!(
+            self,
+            Op::CreateView { .. }
+                | Op::PatchView { .. }
+                | Op::DeleteView { .. }
+                | Op::CreateSubset { .. }
+                | Op::DeleteSubset { .. }
+                | Op::AddSubsetElements { .. }
+                | Op::RemoveSubsetElements { .. }
+                | Op::SetSubsetAll { .. }
+                | Op::CreatePrivateView { .. }
+                | Op::PatchPrivateView { .. }
+                | Op::DeletePrivateView { .. }
+                | Op::CreatePrivateSubset { .. }
+                | Op::DeletePrivateSubset { .. }
+                | Op::AddPrivateSubsetElements { .. }
+                | Op::RemovePrivateSubsetElements { .. }
+        )
+    }
+
     /// Whether this is an increment (values added to the cells).
     pub fn adds(&self) -> bool {
         matches!(self, Op::IncrementCells { .. })
@@ -1286,6 +1358,41 @@ mod cell_write_tests {
         // A count the bytes cannot hold asks for no memory.
         assert!(cell_frame::decode(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f, 5, 1]).is_err());
         assert!(cell_frame::decode(&[1, 1, 2, 3, 7]).is_err(), "values of a kind not known");
+    }
+
+    /// A frame is written into one block of the size it takes: no block
+    /// grown or copied on the way (the coordinates and values were blocks of
+    /// their own, copied into a third, twice the frame at once), for every
+    /// form of its values and of its coordinates.
+    #[test]
+    fn a_frame_is_one_block_of_its_size() {
+        fn numbers(values: &[f64], arity: impl Fn(u32) -> usize) -> Vec<CellWrite> {
+            values
+                .iter()
+                .zip(0u32..)
+                .map(|(v, i)| CellWrite {
+                    coords: (0..arity(i) as u32).map(|d| i * 300 + d * 70_000).collect(),
+                    value: CellValue::Number(*v),
+                })
+                .collect()
+        }
+        let mut sets = vec![
+            numbers(&[1.0, 2.0, 63.0, 5000.0], |_| 3),
+            numbers(&[0.1, 0.25, 1234.5678], |_| 2),
+            numbers(&[0.5, 16_777_216.0, -2.0], |_| 4),
+            numbers(&[1.0 / 3.0, 1e300], |i| 1 + i as usize),
+            Vec::new(),
+        ];
+        let mut mixed = numbers(&[7.0, 1.5], |_| 2);
+        mixed.push(CellWrite { coords: vec![1, 2], value: CellValue::String("a note é".into()) });
+        sets.push(mixed);
+        let many: Vec<f64> = (0..5000).map(f64::from).collect();
+        sets.push(numbers(&many, |_| 5));
+        for cells in sets {
+            let frame = cell_frame::encode(&cells);
+            assert_eq!(frame.capacity(), frame.len(), "{} cells", cells.len());
+            assert_eq!(cell_frame::decode(&frame).unwrap(), cells);
+        }
     }
 
     /// How long a million cells take to write and read, as a frame and as

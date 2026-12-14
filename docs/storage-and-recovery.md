@@ -18,8 +18,10 @@ All data lives in memory. Durability comes from **transaction logs** plus period
   the store (its runs, its buffer of recent writes, its string cells), so it costs a few
   reference counts; the first write after a snapshot was taken copies the buffer (at most
   65,536 cells) or, when it writes a string, the string cells.
-* **Large transactions**: a transaction of 8 million cell writes or more does not put them in
-  its log record (a record holds 1 GB) but in a file beside the log,
+* **Large transactions**: a transaction of a million cell writes (1,048,576) or more, held as the
+  cells written (plain writes, and increments to cubes it only increments), does not put
+  them in its log record (a record is encoded whole, and read back whole on replay) but in a file
+  beside the log, in frames of 262,144 cells,
   `cells-<transaction>.spill`, written and synced before the record that names it is
   appended. Recovery applies the file where the record stands; a checkpoint that covers the
   record removes the file, and a file no record names (its transaction never committed) is

@@ -1133,3 +1133,110 @@ fn cells_are_loaded_in_bulk() {
     }
     assert_eq!(value("R1", "C2"), Value::Null, "nothing of a refused body is written");
 }
+
+/// Cell updates are read as their body comes, with the answers a body
+/// read whole gave: a body that is not JSON further on is refused as such
+/// (not for an update before it); the first update refused is the answer
+/// and nothing is written; `Updates` given twice counts the last time; a
+/// list of `Update` entries and a cellset's `PATCH` of cells too.
+#[test]
+fn cell_updates_read_as_they_come_answer_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start(dir.path());
+    for d in ["R", "C"] {
+        let elements: Vec<Value> = (0..3).map(|i| json!({ "Name": format!("{d}{i}") })).collect();
+        let body = json!({ "Name": d, "Hierarchies": [{ "Name": d, "Elements": elements }] });
+        assert_eq!(call(&base, "POST", "Dimensions", body).0, 201);
+    }
+    let cube = json!({ "Name": "Named", "Dimensions@odata.bind": ["Dimensions('R')", "Dimensions('C')"] });
+    assert_eq!(call(&base, "POST", "Cubes", cube).0, 201);
+    let raw = |path: &str, method: &str, body: &str| -> (u16, String) {
+        let r = http::send(
+            method,
+            &format!("{base}/{path}"),
+            &[("Content-Type", "application/json")],
+            Some(body.as_bytes()),
+        )
+        .unwrap();
+        let status = r.code();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut r.into_reader(), &mut text).unwrap();
+        (status, text)
+    };
+    let value = |r: &str, c: &str| {
+        let mdx = json!({ "MDX": format!("SELECT {{[C].[C].[{c}]}} ON 0, {{[R].[R].[{r}]}} ON 1 FROM [Named]") });
+        call(&base, "POST", "ExecuteMDX?$expand=Cells($select=Value)", mdx).1["Cells"][0]["Value"].clone()
+    };
+    let update = "Cubes('Named')/tm1.UpdateCells";
+    // An element refused, then a body that is not JSON: refused as not JSON.
+    let (s, text) = raw(
+        update,
+        "POST",
+        r#"{"Updates": [{"Tuple": ["R0", "C9"], "Value": 1}, {"Tuple": ["R1", "C1"], "Value": 2},]}"#,
+    );
+    assert_eq!(s, 400);
+    assert!(text.contains("Invalid JSON"), "{text}");
+    let (s, text) =
+        raw(update, "POST", "{\"Updates\": [{\"Tuple\": [\"R0\", \"C9\"], \"Value\": 1}], \"x\": \"a\nb\"}");
+    assert!(s == 400 && text.contains("Invalid JSON"), "{text}");
+    // A JSON body: the first update refused is the answer.
+    let (s, text) = raw(
+        update,
+        "POST",
+        r#"{"Updates": [{"Tuple": ["R0", "C1"], "Value": 1}, {"Tuple": ["R0", "C9"], "Value": 1}, {"Tuple": ["R0", "C1"], "Bad": 1}]}"#,
+    );
+    assert!(s >= 400, "{text}");
+    assert!(!text.contains("Invalid JSON") && !text.contains("does not take"), "{text}");
+    assert_eq!(value("R0", "C1"), Value::Null, "nothing of a refused request is written");
+    // No list of updates.
+    for body in [
+        r#"{"Updates": 5}"#,
+        r#"{"Other": []}"#,
+        "[]",
+        " ",
+        r#"{"Updates": [{"Tuple": ["R0", "C9"], "Value": 1}], "Updates": {}}"#,
+    ] {
+        let (s, text) = raw(update, "POST", body);
+        assert!(s == 400 && text.contains("No parameters"), "{body}: {text}");
+    }
+    // Given twice: the last counts.
+    let (s, _) = raw(
+        update,
+        "POST",
+        r#"{"Updates": [{"Tuple": ["R0", "C9"], "Value": 1}], "Updates": [{"Tuple": ["R2", "C2"], "Value": 4}]}"#,
+    );
+    assert!(s < 300);
+    assert_eq!(value("R2", "C2"), json!(4));
+    // `Update`: a list of entries, or one.
+    let (s, _) = raw(
+        "Cubes('Named')/tm1.Update",
+        "POST",
+        r#"[{"Cells": [{"Tuple": ["R1", "C1"]}], "Value": 6}, {"Cells": [{"Tuple": ["R1", "C2"]}], "Value": 8}]"#,
+    );
+    assert!(s < 300);
+    assert_eq!((value("R1", "C1"), value("R1", "C2")), (json!(6), json!(8)));
+    let (s, text) = raw("Cubes('Named')/tm1.Update", "POST", r#"[{"Cells": [{"Tuple": ["R1", "C9"]}], "Value": 6}, 3"#);
+    assert!(s == 400 && text.contains("Invalid JSON"), "{text}");
+    let (s, _) = raw("Cubes('Named')/tm1.Update", "POST", r#"{"Cells": [{"Tuple": ["R0", "C0"]}], "Value": 9}"#);
+    assert!(s < 300);
+    assert_eq!(value("R0", "C0"), json!(9));
+    // A cellset's cells: by the action, and by `PATCH`.
+    let mdx = json!({ "MDX": "SELECT {[C].[C].[C0], [C].[C].[C1]} ON 0, {[R].[R].[R2]} ON 1 FROM [Named]" });
+    let (s, cs) = call(&base, "POST", "ExecuteMDX", mdx);
+    assert_eq!(s, 201);
+    let id = cs["ID"].as_str().unwrap().to_string();
+    let (s, text) = raw(
+        &format!("Cellsets('{id}')/tm1.UpdateCells"),
+        "POST",
+        r#"{"Updates": [{"Ordinal": 9, "Value": 1}, {"Ordinal": 0, "Value": 1}"#,
+    );
+    assert!(s == 400 && text.contains("Invalid JSON"), "{text}");
+    let (s, _) =
+        raw(&format!("Cellsets('{id}')/tm1.UpdateCells"), "POST", r#"{"Updates": [{"Ordinal": 0, "Value": 11}]}"#);
+    assert!(s < 300);
+    let (s, _) = raw(&format!("Cellsets('{id}')/Cells"), "PATCH", r#"[{"Ordinal": 1, "Value": 12}]"#);
+    assert!(s < 300);
+    assert_eq!((value("R2", "C0"), value("R2", "C1")), (json!(11), json!(12)));
+    let (s, text) = raw(&format!("Cellsets('{id}')/Cells"), "PATCH", r#"{"Ordinal": 1, "Value": 12}"#);
+    assert!(s == 400 && text.contains("No parameters"), "{text}");
+}
