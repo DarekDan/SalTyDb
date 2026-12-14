@@ -1091,7 +1091,7 @@ impl Fleet {
         wait_until("a log purged past an entry", || {
             std::fs::read(&mark)
                 .ok()
-                .and_then(|b| ciborium::from_reader::<openraft::LogId<u64>, _>(&b[..]).ok())
+                .and_then(|b| ciborium::from_reader::<saltydb_server::raft::LogId, _>(&b[..]).ok())
                 .is_some_and(|l| l.index > index)
         });
     }

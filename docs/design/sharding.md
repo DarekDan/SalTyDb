@@ -187,13 +187,19 @@ cubes that exceed one machine.
   last heard from this one (twice `Cluster.ElectionTimeoutMs`; the lease is three fifths of it),
   so no other node can have been elected in that time. A leader cut off from the others still takes
   itself for the leader; without the lease it would answer from the past while they go on.
-  Known limit: the lease rests on clocks and on the consensus task running on time. The age of the
-  majority's last acknowledgement is worked out when the consensus task publishes its state, so a
-  leader whose consensus task is held up for longer than the lease (a machine starved of CPU, a
-  paused process or VM) still sees the last, fresh-looking age. In that time the others may elect
-  a new leader and commit writes, and the old leader can answer reads from before them until its
-  task runs again. Confirming leadership with a majority before each read would close this at
-  up to a heartbeat (about 100 ms) a read; it is not done, so that leader reads stay fast.
+  The lease is counted from when the request was sent that a majority last acknowledged, and its
+  age is worked out as each read is served: a leader whose consensus task is held up for longer
+  than the lease (a machine starved of CPU) finds the acknowledgement old and serves no read until
+  a majority has acknowledged it again. (The age was worked out when the consensus task published
+  its state: held up, the task left the last, fresh-looking age standing, and the leader could
+  answer reads from before writes the others had committed under a new leader.)
+  Known limit: the lease rests on clocks. A process or VM paused between the moment a read finds
+  the lease good and the moment it is answered, for longer than what was left of the lease,
+  answers from before what a new leader committed meanwhile. Confirming leadership with a majority
+  before each read would close this at up to a heartbeat (about 100 ms) a read; it is not done, so
+  that leader reads stay fast. A leader that a majority has not acknowledged for the longest
+  election timeout (twice `Cluster.ElectionTimeoutMs`) takes no new writes either until one has
+  (the writes it has in its log may still commit).
   A leader just elected serves reads once it has applied the first entry of its term, and with it
   everything committed before. Both are waited for up to 600 ms; then the read fails (`503`).
 * **Increments** (`CellIncrementN`) are their own operation: the value is added where the write
@@ -286,7 +292,11 @@ Nodes of different versions do not talk to each other: a cluster is upgraded all
 ## S3 implementation notes
 
 * One openraft group per database for the catalog (all nodes vote) and one per shard
-  (`Cluster.Replicas` copies). Raft messages travel over the peer protocol (`Append`, `Vote`).
+  (`Cluster.Replicas` copies). Raft messages travel over the peer protocol (`Append`, `Vote`,
+  `PreVote`, `TransferLeader`, and `Snapshot` for the pieces of a snapshot). A leader that a
+  change of members leaves out hands the group to the member with the most of its log
+  (`TransferLeader`) before it steps down, so the group is not without a leader for an election
+  timeout.
 * The database is the state machine: group entry `i` becomes record `i` of the catalog or
   shard log, so applied state, checkpoints and recovery are unchanged. A rejected transaction
   is recorded as an empty record on every replica (deterministic outcome).
@@ -339,8 +349,9 @@ Nodes of different versions do not talk to each other: a cluster is upgraded all
   node that does not lead a group never takes itself for the leader from an old vote, nor a
   node the group's committed members leave out. Consensus groups a node is newly placed in
   start when their leader first writes to them. Followers may
-  lose unsynced log entries on a crash (`SyncMode: Never`): openraft's loosened log-revert
-  handling resends them.
+  lose unsynced log entries on a crash (`SyncMode: Never`): the leader sends them again (openraft's
+  `allow_log_reversion`; without it a leader stops on finding a follower behind what it
+  acknowledged).
 
 ## Staging
 

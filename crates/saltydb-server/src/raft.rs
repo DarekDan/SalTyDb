@@ -21,9 +21,6 @@
 //! * **Large commands** go as several entries (see [`Part`]): an entry is
 //!   replicated within a heartbeat or not at all, so its size is bounded.
 
-// The storage error is openraft's, as its traits require it (and large).
-#![allow(clippy::result_large_err)]
-
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -32,11 +29,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
-use openraft::{
-    BasicNode, Entry, EntryPayload, LogId, LogState, RaftLogReader, RaftSnapshotBuilder, Snapshot, SnapshotMeta,
-    StorageError, StorageIOError, StoredMembership, Vote,
+use futures_util::{Stream, TryStreamExt};
+use openraft::storage::{
+    EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
 };
+use openraft::type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
+use openraft::{BasicNode, EntryPayload};
 use parking_lot::Mutex;
 use saltydb_core::config::SyncMode;
 use saltydb_core::{Database, Op, ShardWrite};
@@ -168,6 +166,8 @@ impl Cmd {
     /// own a piece at a time, at most two ahead of the one taken. A command
     /// of a million cells was held as its whole encoding besides itself
     /// while its pieces were proposed one by one.
+    // (The command given back as it is, not boxed: it is moved on at once.)
+    #[allow(clippy::result_large_err)]
     pub fn into_pieces(self, max: usize) -> std::result::Result<Pieces, Cmd> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let max = max.max(1);
@@ -521,20 +521,39 @@ pub struct CmdReply {
     pub batch: Vec<CmdReply>,
 }
 
+// (What the consensus library prints of a command in its own logging.)
+impl std::fmt::Display for Cmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.part {
+            Some(p) => write!(f, "piece {} of {} of command {:x}", p.seq + 1, p.of, p.id),
+            None if !self.batch.is_empty() => write!(f, "{} writes", self.batch.len()),
+            None => write!(f, "{} operations", self.ops.len()),
+        }
+    }
+}
+
 openraft::declare_raft_types!(
     pub TypeConfig:
         D = Cmd,
         R = CmdReply,
         NodeId = u64,
         Node = BasicNode,
-        Entry = Entry<TypeConfig>,
-        SnapshotData = SnapshotData,
-        AsyncRuntime = openraft::TokioRuntime,
 );
 
 pub type NodeId = u64;
-pub type Raft = openraft::Raft<TypeConfig>;
-type SErr = StorageError<NodeId>;
+pub type Raft = openraft::Raft<TypeConfig, StateMachine>;
+pub type LogId = LogIdOf<TypeConfig>;
+pub type Vote = VoteOf<TypeConfig>;
+pub type Entry = EntryOf<TypeConfig>;
+pub type StoredMembership = StoredMembershipOf<TypeConfig>;
+pub type SnapshotMeta = SnapshotMetaOf<TypeConfig>;
+pub type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
+
+/// A log id (tests).
+#[cfg(test)]
+pub(crate) fn leader(term: u64, node: NodeId) -> openraft::type_config::alias::CommittedLeaderIdOf<TypeConfig> {
+    openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig> { term, node_id: node }
+}
 
 /// Group id: `None` = catalog, `Some(s)` = shard `s`.
 pub type Group = Option<u32>;
@@ -573,6 +592,42 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Opt
     }
 }
 
+/// The version of what a group's folder keeps (the log's entries, the
+/// vote, the snapshot's metadata as the consensus library writes them),
+/// in the file `format`. A folder of another version is refused, not
+/// read (see `check_format`).
+const FORMAT_FILE: &str = "format";
+const FORMAT: u32 = 2;
+
+/// Refuses a group's folder written in another format, and marks a new
+/// one with this version's. A folder with consensus state and no mark is
+/// of the version before the mark.
+fn check_format(dir: &Path) -> std::io::Result<()> {
+    let mark = dir.join(FORMAT_FILE);
+    let found = match std::fs::read_to_string(&mark) {
+        Ok(text) => Some(text.trim().parse::<u32>().unwrap_or(0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(std::io::Error::new(e.kind(), format!("{}: {e}", mark.display()))),
+    };
+    if found == Some(FORMAT) {
+        return Ok(());
+    }
+    let holds_state = [LOG_FILE, VOTE_FILE, PURGED_FILE, MEMBERSHIP_FILE, SNAPSHOT_META]
+        .iter()
+        .any(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > 0));
+    if found.is_some() || holds_state {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{}: the consensus state is of format {} and this version reads format {FORMAT}. It is left as it is and not read: make the data directories of the cluster's nodes again with this version (port the model in again)",
+                dir.display(),
+                found.unwrap_or(1)
+            ),
+        ));
+    }
+    write_atomic(dir, FORMAT_FILE, format!("{FORMAT}\n").as_bytes(), true)
+}
+
 const VOTE_FILE: &str = "vote";
 const MEMBERSHIP_FILE: &str = "membership";
 const PURGED_FILE: &str = "purged";
@@ -580,8 +635,10 @@ const SNAPSHOT_META: &str = "snapshot.meta";
 /// Snapshot images are files named after their snapshot (an image may
 /// still be sending while a newer one is written).
 const SNAPSHOT_PREFIX: &str = "snapshot-";
-/// An image being received from the leader.
-const SNAPSHOT_RECEIVING: &str = "snapshot.receiving";
+/// An image being received from the leader (each transfer into a file of
+/// its own: one that is retried, or another begun while the first is being
+/// installed, never writes into the other's file).
+const SNAPSHOT_RECEIVING: &str = "snapshot.receiving-";
 /// An image being built.
 const SNAPSHOT_BUILDING: &str = "snapshot.building";
 /// The log id of the snapshot being installed, kept from before the
@@ -591,11 +648,16 @@ const SNAPSHOT_INSTALLING: &str = "snapshot.installing";
 /// its own: a directory is never renamed, its files may be open).
 const PARTS_PREFIX: &str = "parts-";
 
-/// A new directory name for a snapshot's parts.
-fn new_parts(dir: &Path) -> PathBuf {
+/// A name no other snapshot of this node has.
+fn new_name() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    dir.join(format!("{PARTS_PREFIX}{now:x}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    format!("{now:x}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A new directory name for a snapshot's parts.
+fn new_parts(dir: &Path) -> PathBuf {
+    dir.join(format!("{PARTS_PREFIX}{}", new_name()))
 }
 
 struct LogInner {
@@ -605,15 +667,15 @@ struct LogInner {
     /// (index, offset, frame length) of every entry, in index order.
     offsets: Vec<(u64, u64, u64)>,
     end: u64,
-    last_log_id: Option<LogId<NodeId>>,
-    last_purged: Option<LogId<NodeId>>,
-    vote: Option<Vote<NodeId>>,
-    committed: Option<LogId<NodeId>>,
+    last_log_id: Option<LogId>,
+    last_purged: Option<LogId>,
+    vote: Option<Vote>,
+    committed: Option<LogId>,
     sync: bool,
     /// The most recent entries, contiguous by index, each with its size in
     /// the file: applying and replicating read them from memory instead of
     /// reopening the file.
-    tail: std::collections::VecDeque<(Entry<TypeConfig>, u64)>,
+    tail: std::collections::VecDeque<(Entry, u64)>,
     /// The sizes of the entries in `tail`, added up.
     tail_bytes: u64,
 }
@@ -664,7 +726,7 @@ struct Purging {
     /// How far the state machine has applied (last told).
     applied: u64,
     /// A purge taken in memory only.
-    deferred: Option<LogId<NodeId>>,
+    deferred: Option<LogId>,
     /// The acknowledgements of entries appended after `deferred`, in order,
     /// told once it is recorded.
     held: Vec<Ack>,
@@ -743,6 +805,15 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 impl LogStore {
     pub fn open(dir: &Path, sync_mode: SyncMode) -> std::io::Result<LogStore> {
         std::fs::create_dir_all(dir)?;
+        check_format(dir)?;
+        // (Transfers of a snapshot that a stop cut short.)
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(SNAPSHOT_RECEIVING) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         let path = dir.join(LOG_FILE);
         let file = OpenOptions::new().create(true).read(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
@@ -771,7 +842,7 @@ impl LogStore {
             if n == 0 {
                 break;
             }
-            let entry: Entry<TypeConfig> = ciborium::from_reader(&buf[..]).map_err(|e| {
+            let entry: Entry = ciborium::from_reader(&buf[..]).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -789,7 +860,7 @@ impl LogStore {
             // write cut short. Cut there, entries this node acknowledged
             // were dropped without a word (robustness X6): the log is
             // refused as it is.
-            let whole = |payload: &[u8]| ciborium::from_reader::<Entry<TypeConfig>, _>(payload).is_ok();
+            let whole = |payload: &[u8]| ciborium::from_reader::<Entry, _>(payload).is_ok();
             if let Some(later) = saltydb_core::wal::frame_after(&path, pos, whole)? {
                 return Err(std::io::Error::other(format!(
                     "{}: a damaged entry at offset {pos}, and whole entries after it (from offset {later}): the consensus log is damaged in its middle. It is left as it is; remove this node's data folder to have it join again from a snapshot, or restore it from a backup",
@@ -800,7 +871,7 @@ impl LogStore {
             set_len(&path, pos)?;
         }
         let vote = read_kept(&dir.join(VOTE_FILE))?;
-        let last_purged: Option<LogId<NodeId>> = read_kept(&dir.join(PURGED_FILE))?;
+        let last_purged: Option<LogId> = read_kept(&dir.join(PURGED_FILE))?;
         if last_log_id.is_none() {
             last_log_id = last_purged;
         }
@@ -827,7 +898,7 @@ impl LogStore {
         })
     }
 
-    fn read_range(&self, start: u64, end_excl: u64) -> std::io::Result<Vec<Entry<TypeConfig>>> {
+    fn read_range(&self, start: u64, end_excl: u64) -> std::io::Result<Vec<Entry>> {
         let inner = self.inner.lock();
         if inner.tail.front().is_some_and(|f| f.0.log_id.index <= start) {
             let base = inner.tail[0].0.log_id.index;
@@ -855,7 +926,7 @@ impl LogStore {
     }
 
     /// Log id of entry `index`, if present (or the last purged one).
-    pub fn log_id_at(&self, index: u64) -> Option<LogId<NodeId>> {
+    pub fn log_id_at(&self, index: u64) -> Option<LogId> {
         if let Some(p) = self.inner.lock().last_purged.filter(|p| p.index == index) {
             return Some(p);
         }
@@ -872,7 +943,7 @@ impl LogStore {
     }
 
     /// Removes entries up to `log_id` by rewriting the log file.
-    fn purge_upto(&self, log_id: LogId<NodeId>) -> std::io::Result<()> {
+    fn purge_upto(&self, log_id: LogId) -> std::io::Result<()> {
         let mut inner = self.inner.lock();
         let cut = inner.offsets.partition_point(|(i, _, _)| *i <= log_id.index);
         let mut buf = vec![0u8; 8];
@@ -906,7 +977,7 @@ impl LogStore {
 
     /// A purge as the consensus library sees it, recorded for good only
     /// up to what the state machine has made durable (see [`Purging`]).
-    fn purge_as_far_as_safe(&self, log_id: LogId<NodeId>) -> std::io::Result<()> {
+    fn purge_as_far_as_safe(&self, log_id: LogId) -> std::io::Result<()> {
         let mut purging = self.purging.lock();
         if !purging.installing && log_id.index <= purging.applied {
             self.purge_upto(log_id)?;
@@ -990,7 +1061,7 @@ impl LogStore {
     /// Tests: a purge taken during a snapshot's install (the install not
     /// done), so the entries appended after it are held.
     #[cfg(test)]
-    pub(crate) fn defer_a_purge(&self, log_id: LogId<NodeId>) -> std::io::Result<()> {
+    pub(crate) fn defer_a_purge(&self, log_id: LogId) -> std::io::Result<()> {
         self.purging.lock().installing = true;
         self.purge_as_far_as_safe(log_id)
     }
@@ -1046,7 +1117,7 @@ impl LogStore {
     }
 
     /// Appends entries to the file and the in-memory tail.
-    fn append_entries(&self, entries: impl IntoIterator<Item = Entry<TypeConfig>>) -> std::io::Result<()> {
+    fn append_entries(&self, entries: impl IntoIterator<Item = Entry>) -> std::io::Result<()> {
         let mut inner = self.inner.lock();
         let mut buf = Vec::new();
         let mut frames = Vec::new();
@@ -1109,17 +1180,21 @@ impl RaftLogReader<TypeConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<TypeConfig>>, SErr> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         let (s, e) = bounds(&range);
-        self.read_range(s, e).map_err(|e| StorageIOError::read_logs(&e).into())
+        self.read_range(s, e)
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        Ok(self.inner.lock().vote)
     }
 }
 
 impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = LogStore;
 
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, SErr> {
-        on_disk(|| self.close_a_gap()).map_err(|e| StorageIOError::read_logs(&e))?;
+    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, std::io::Error> {
+        on_disk(|| self.close_a_gap())?;
         let inner = self.inner.lock();
         Ok(LogState { last_purged_log_id: inner.last_purged, last_log_id: inner.last_log_id })
     }
@@ -1128,53 +1203,51 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), SErr> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         on_disk(|| {
             let mut inner = self.inner.lock();
             let mut buf = Vec::new();
-            ciborium::into_writer(vote, &mut buf).map_err(|e| StorageIOError::write_vote(&io(e)))?;
-            write_atomic(&inner.dir, VOTE_FILE, &buf, true).map_err(|e| StorageIOError::write_vote(&e))?;
+            ciborium::into_writer(vote, &mut buf).map_err(io)?;
+            write_atomic(&inner.dir, VOTE_FILE, &buf, true)?;
             inner.vote = Some(*vote);
             Ok(())
         })
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, SErr> {
-        Ok(self.inner.lock().vote)
-    }
-
-    async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), SErr> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         self.inner.lock().committed = committed;
         Ok(())
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, SErr> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         Ok(self.inner.lock().committed)
     }
 
-    async fn append<I>(&mut self, entries: I, callback: LogFlushed<TypeConfig>) -> Result<(), SErr>
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         let result = on_disk(|| self.append_entries(entries));
         match result {
             Ok(()) => {
-                self.tell_when_kept(Box::new(move |r| callback.log_io_completed(r)));
+                self.tell_when_kept(Box::new(move |r| callback.io_completed(r)));
                 Ok(())
             }
             Err(e) => {
-                let err = StorageIOError::write_logs(&e).into();
-                callback.log_io_completed(Err(e));
+                let err = std::io::Error::new(e.kind(), e.to_string());
+                callback.io_completed(Err(e));
                 Err(err)
             }
         }
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
-        let r = on_disk(|| -> std::io::Result<()> {
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), std::io::Error> {
+        // The entries after `last_log_id` go: from the index after it on.
+        let from = last_log_id.map_or(0, |l| l.index + 1);
+        on_disk(|| -> std::io::Result<()> {
             let mut inner = self.inner.lock();
-            let keep = inner.offsets.partition_point(|(i, _, _)| *i < log_id.index);
+            let keep = inner.offsets.partition_point(|(i, _, _)| *i < from);
             if keep == inner.offsets.len() {
                 return Ok(());
             }
@@ -1183,14 +1256,13 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             set_len(&inner.path, cut)?;
             inner.offsets.truncate(keep);
             inner.end = cut;
-            while inner.tail.back().is_some_and(|e| e.0.log_id.index >= log_id.index) {
+            while inner.tail.back().is_some_and(|e| e.0.log_id.index >= from) {
                 if let Some((_, n)) = inner.tail.pop_back() {
                     inner.tail_bytes -= n;
                 }
             }
             Ok(())
-        });
-        r.map_err(|e| StorageIOError::write_logs(&e))?;
+        })?;
         // Recompute the last log id from the file.
         let last = { self.inner.lock().offsets.last().map(|(i, _, _)| *i) };
         let last_id = match last {
@@ -1201,8 +1273,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
-        on_disk(|| self.purge_as_far_as_safe(log_id)).map_err(|e| StorageIOError::write_logs(&e).into())
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
+        on_disk(|| self.purge_as_far_as_safe(log_id))
     }
 }
 
@@ -1229,8 +1301,8 @@ pub struct StateMachine {
 }
 
 impl StateMachine {
-    fn db(&self) -> Result<Arc<Database>, SErr> {
-        self.db.upgrade().ok_or_else(|| StorageIOError::write_state_machine(&io("database closed")).into())
+    fn db(&self) -> Result<Arc<Database>, std::io::Error> {
+        self.db.upgrade().ok_or_else(|| io("database closed"))
     }
 
     fn apply_one(db: &Database, group: Group, index: u64, cmd: Option<&Cmd>) -> std::io::Result<CmdReply> {
@@ -1277,9 +1349,9 @@ impl StateMachine {
 }
 
 impl StateMachine {
-    fn stored_membership(&self) -> Result<StoredMembership<NodeId, BasicNode>, SErr> {
+    fn stored_membership(&self) -> Result<StoredMembership, std::io::Error> {
         match std::fs::read(self.log.membership_path()) {
-            Ok(b) => ciborium::from_reader(&b[..]).map_err(|e| StorageIOError::read_state_machine(&io(e)).into()),
+            Ok(b) => ciborium::from_reader(&b[..]).map_err(io),
             Err(_) => Ok(StoredMembership::default()),
         }
     }
@@ -1289,15 +1361,11 @@ impl StateMachine {
 /// the group's current snapshot: renamed after the snapshot, recorded with
 /// its metadata; older images and their parts are removed (those still
 /// being sent are removed later).
-fn save_snapshot(
-    dir: &Path,
-    meta: &SnapshotMeta<NodeId, BasicNode>,
-    data: &Path,
-    parts: &Path,
-) -> std::io::Result<PathBuf> {
-    let id: String =
-        meta.snapshot_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let name = format!("{SNAPSHOT_PREFIX}{id}.data");
+fn save_snapshot(dir: &Path, meta: &SnapshotMeta, data: &Path, parts: &Path) -> std::io::Result<PathBuf> {
+    // (Named after the entry it is of: two snapshots of one entry hold the
+    // same state.)
+    let (term, index) = meta.last_log_id.map_or((0, 0), |l| (l.leader_id.term, l.index));
+    let name = format!("{SNAPSHOT_PREFIX}{term}-{index}.data");
     let path = dir.join(&name);
     if data != path {
         let _ = std::fs::remove_file(&path);
@@ -1332,10 +1400,10 @@ fn save_snapshot(
 /// (a replica that had fallen behind, catching up).
 fn save_built_snapshot(
     dir: &Path,
-    meta: SnapshotMeta<NodeId, BasicNode>,
+    meta: SnapshotMeta,
     built: &Path,
     parts: &Path,
-) -> std::io::Result<(SnapshotMeta<NodeId, BasicNode>, PathBuf, PathBuf)> {
+) -> std::io::Result<(SnapshotMeta, PathBuf, PathBuf)> {
     if let Some((current, path, current_parts)) = current_snapshot(dir) {
         if current.last_log_id > meta.last_log_id {
             tracing::info!(
@@ -1374,28 +1442,28 @@ impl LogStore {
 /// The log id of entry `index` where the log has it no more and the
 /// database is there: a snapshot installed (the one being installed, or
 /// the current one) whose purge was not recorded when the node stopped.
-fn installed_at(dir: &Path, index: u64) -> Option<LogId<NodeId>> {
+fn installed_at(dir: &Path, index: u64) -> Option<LogId> {
     let installing = std::fs::read(dir.join(SNAPSHOT_INSTALLING))
         .ok()
-        .and_then(|b| ciborium::from_reader::<Option<LogId<NodeId>>, _>(&b[..]).ok())
+        .and_then(|b| ciborium::from_reader::<Option<LogId>, _>(&b[..]).ok())
         .flatten();
     let current = current_snapshot(dir).and_then(|(meta, _, _)| meta.last_log_id);
     [installing, current].into_iter().flatten().find(|l| l.index == index)
 }
 
 /// The current snapshot's metadata, image file and directory of parts.
-fn current_snapshot(dir: &Path) -> Option<(SnapshotMeta<NodeId, BasicNode>, PathBuf, PathBuf)> {
+fn current_snapshot(dir: &Path) -> Option<(SnapshotMeta, PathBuf, PathBuf)> {
     let bytes = std::fs::read(dir.join(SNAPSHOT_META)).ok()?;
-    let (meta, name, parts): (SnapshotMeta<NodeId, BasicNode>, String, String) =
-        ciborium::from_reader(&bytes[..]).ok()?;
+    let (meta, name, parts): (SnapshotMeta, String, String) = ciborium::from_reader(&bytes[..]).ok()?;
     let path = dir.join(name);
     path.exists().then_some((meta, path, dir.join(parts)))
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = SnapshotBuilder;
 
-    async fn applied_state(&mut self) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), SErr> {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         let db = self.db()?;
         let applied = db.applied_lsn(self.group);
         let log_id = if applied == 0 {
@@ -1403,26 +1471,28 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         } else {
             self.log.log_id_at(applied).or_else(|| installed_at(&self.log.dir(), applied))
         };
-        self.log.applied(applied).map_err(|e| StorageIOError::write_logs(&e))?;
+        self.log.applied(applied)?;
         Ok((log_id, self.stored_membership()?))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<CmdReply>, SErr>
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
-        I::IntoIter: Send,
+        Strm: Stream<Item = Result<EntryResponder<TypeConfig>, std::io::Error>> + Unpin + Send,
     {
         let db = self.db()?;
         let group = self.group;
-        let entries: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
+        // (The entries of one call, read from this node's log: taken
+        // together, so that the database's work is one task off the
+        // runtime's workers.)
+        let entries: Vec<EntryResponder<TypeConfig>> = entries.try_collect().await?;
         let membership_path = self.log.membership_path();
         let staged = self.log.staged.clone();
         let log = self.log.clone();
         // The database may block (fsync, waiting for the catalog): keep it
         // off the runtime's worker threads.
-        tokio::task::spawn_blocking(move || -> Result<Vec<CmdReply>, SErr> {
-            let mut out = Vec::with_capacity(entries.len());
-            for e in &entries {
+        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+            for (e, responder) in entries {
+                let e = &e;
                 let index = e.log_id.index;
                 let r = match &e.payload {
                     EntryPayload::Normal(cmd) => match &cmd.part {
@@ -1436,42 +1506,31 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     EntryPayload::Membership(m) => {
                         let stored = StoredMembership::new(Some(e.log_id), m.clone());
                         let mut buf = Vec::new();
-                        ciborium::into_writer(&stored, &mut buf)
-                            .map_err(|x| StorageIOError::apply(e.log_id, &io(x)))?;
+                        ciborium::into_writer(&stored, &mut buf).map_err(io)?;
                         let dir = membership_path.parent().expect("group dir").to_path_buf();
-                        write_atomic(&dir, MEMBERSHIP_FILE, &buf, true)
-                            .map_err(|x| StorageIOError::apply(e.log_id, &x))?;
+                        write_atomic(&dir, MEMBERSHIP_FILE, &buf, true)?;
                         StateMachine::apply_one(&db, group, index, None)
                     }
+                }?;
+                // The entry is in the database, as durably as the database
+                // keeps anything, with its position: its writer is answered
+                // now, not when the entries after it are applied too.
+                if let Some(responder) = responder {
+                    responder.send(r);
                 }
-                .map_err(|x| StorageIOError::apply(e.log_id, &x))?;
-                out.push(r);
             }
-            log.applied(db.applied_lsn(group)).map_err(|e| StorageIOError::write_logs(&e))?;
-            Ok(out)
+            log.applied(db.applied_lsn(group))?;
+            Ok(())
         })
         .await
-        .map_err(|e| StorageIOError::write_state_machine(&io(e)))?
+        .map_err(io)?
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         SnapshotBuilder { db: self.db.clone(), group: self.group, log: self.log.clone() }
     }
 
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotData>, SErr> {
-        // Received into files (a snapshot can be as large as the shard):
-        // the manifest or image into one, each part into its own.
-        let dir = self.log.dir();
-        let data = SnapshotData::receive(&dir.join(SNAPSHOT_RECEIVING), &new_parts(&dir))
-            .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
-        Ok(Box::new(data))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotData>,
-    ) -> Result<(), SErr> {
+    async fn install_snapshot(&mut self, meta: &SnapshotMeta, snapshot: SnapshotData) -> Result<(), std::io::Error> {
         // Until the install is done, the log purges nothing for good (and
         // entries appended after the purge are not acknowledged).
         self.log.purging.lock().installing = true;
@@ -1495,8 +1554,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let mut installing = Installing(self.log.clone(), false);
         let db = self.db()?;
         let group = self.group;
-        snapshot.sync_all().await.map_err(|e| StorageIOError::write_snapshot(None, &e))?;
+        snapshot.sync_all().await?;
         let parts = snapshot.parts_dir().map(Path::to_path_buf);
+        let received = snapshot
+            .data_path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| io("a snapshot to install is one that was received"))?;
         drop(snapshot);
         let index = meta.last_log_id.map_or(0, |l| l.index);
         let dir = self.log.dir();
@@ -1511,7 +1574,6 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let mut buf = Vec::new();
             ciborium::into_writer(&meta.last_log_id, &mut buf).map_err(io)?;
             write_atomic(&dir, SNAPSHOT_INSTALLING, &buf, true)?;
-            let received = dir.join(SNAPSHOT_RECEIVING);
             let parts = parts.unwrap_or_else(|| new_parts(&dir));
             match group {
                 None => {
@@ -1536,16 +1598,15 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             Ok(())
         })
         .await
-        .map_err(|e| StorageIOError::write_snapshot(None, &io(e)))?
-        .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
+        .map_err(io)??;
         tracing::info!(group = ?self.group, index, "installed consensus snapshot");
         Ok(())
     }
 
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, SErr> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
         let Some((meta, path, parts)) = current_snapshot(&self.log.dir()) else { return Ok(None) };
-        let data = SnapshotData::open(&path, &parts).map_err(|e| StorageIOError::read_snapshot(None, &e))?;
-        Ok(Some(Snapshot { meta, snapshot: Box::new(data) }))
+        let data = SnapshotData::open(&path, &parts)?;
+        Ok(Some(Snapshot { meta, snapshot: data }))
     }
 }
 
@@ -1556,12 +1617,14 @@ pub struct SnapshotBuilder {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, SErr> {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot, std::io::Error> {
         let group = self.group;
         let building = self.log.dir().join(SNAPSHOT_BUILDING);
         let parts = new_parts(&self.log.dir());
         let index = loop {
-            let db = self.db.upgrade().ok_or_else(|| StorageIOError::write_snapshot(None, &io("database closed")))?;
+            let db = self.db.upgrade().ok_or_else(|| io("database closed"))?;
             let (target, target_parts, staged) = (building.clone(), parts.clone(), self.log.staged.clone());
             let built = tokio::task::spawn_blocking(move || {
                 // Not while a large command's pieces are still coming (see `Staged`).
@@ -1578,28 +1641,48 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                 })
             })
             .await
-            .map_err(|e| StorageIOError::write_snapshot(None, &io(e)))?;
+            .map_err(io)?;
             match built {
-                Some(index) => break index.map_err(|e| StorageIOError::write_snapshot(None, &io(e)))?,
+                Some(index) => break index.map_err(io)?,
                 None => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         };
         let last_log_id = if index == 0 { None } else { self.log.log_id_at(index) };
         let sm = StateMachine { db: self.db.clone(), group: self.group, log: self.log.clone() };
         let membership = sm.stored_membership()?;
-        let meta = SnapshotMeta {
-            last_log_id,
-            last_membership: membership,
-            snapshot_id: format!("{}-{}", last_log_id.map_or(0, |l| l.leader_id.term), index),
-        };
+        let meta = SnapshotMeta { last_log_id, last_membership: membership };
         // (Not over a later one installed meanwhile.)
         let (meta, path, parts) = {
             let _saving = self.log.saving.lock();
-            save_built_snapshot(&self.log.dir(), meta, &building, &parts)
-                .map_err(|e| StorageIOError::write_snapshot(None, &e))?
+            save_built_snapshot(&self.log.dir(), meta, &building, &parts)?
         };
-        let data = SnapshotData::open(&path, &parts).map_err(|e| StorageIOError::read_snapshot(None, &e))?;
-        Ok(Snapshot { meta, snapshot: Box::new(data) })
+        let data = SnapshotData::open(&path, &parts)?;
+        Ok(Snapshot { meta, snapshot: data })
+    }
+}
+
+impl LogStore {
+    /// What a snapshot sent by the leader is received into: files (a
+    /// snapshot can be as large as the shard), the manifest or image into
+    /// one, each part into its own, all new for this transfer.
+    pub fn receive_snapshot(&self) -> std::io::Result<SnapshotData> {
+        let dir = self.dir();
+        let name = new_name();
+        SnapshotData::receive(
+            &dir.join(format!("{SNAPSHOT_RECEIVING}{name}")),
+            &dir.join(format!("{PARTS_PREFIX}{name}")),
+        )
+    }
+
+    /// Removes what a transfer was received into, unless it became the
+    /// group's current snapshot (a transfer given up, or a snapshot the
+    /// consensus did not install: this node had its entries already).
+    pub fn discard_received(&self, data: &Path, parts: &Path) {
+        let _saving = self.saving.lock();
+        let _ = std::fs::remove_file(data);
+        if current_snapshot(&self.dir()).is_none_or(|(_, _, current)| current != parts) {
+            let _ = std::fs::remove_dir_all(parts);
+        }
     }
 }
 
@@ -1653,9 +1736,53 @@ mod tests {
         });
     }
 
-    fn entry(term: u64, index: u64) -> Entry<TypeConfig> {
+    /// A group's folder is marked with the version of what it keeps when it
+    /// is first opened, and opens again with that mark; one with consensus
+    /// state of the version before the mark (none), or another mark, is
+    /// refused with the folder and both versions named, and left as it is.
+    /// Transfers of a snapshot a stop cut short are removed as it opens.
+    #[test]
+    fn a_group_folder_of_another_format_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        assert_eq!(*append_told(&log, vec![entry(1, 1)]).lock(), vec![true]);
+        drop(log);
+        assert_eq!(std::fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap().trim(), FORMAT.to_string());
+        std::fs::write(dir.path().join(format!("{SNAPSHOT_RECEIVING}cut")), b"half").unwrap();
+        let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
+        assert_eq!(indexes(&log.read_range(0, 10).unwrap()), vec![(1, 1)]);
+        assert!(!dir.path().join(format!("{SNAPSHOT_RECEIVING}cut")).exists(), "a cut transfer is removed");
+        drop(log);
+        let refused = |dir: &Path, was: &str| {
+            let before = std::fs::read(dir.join(LOG_FILE)).unwrap();
+            let e = LogStore::open(dir, SyncMode::Never).err().expect("a folder of another format is refused");
+            let text = e.to_string();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                text.contains(&dir.display().to_string())
+                    && text.contains(&format!("of format {was} "))
+                    && text.contains(&format!("reads format {FORMAT}")),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(dir.join(LOG_FILE)).unwrap(), before, "the folder is left as it is");
+        };
+        // The version before the mark: state and no mark.
+        std::fs::remove_file(dir.path().join(FORMAT_FILE)).unwrap();
+        refused(dir.path(), "1");
+        assert!(!dir.path().join(FORMAT_FILE).exists(), "a refused folder is not marked");
+        // Another mark.
+        std::fs::write(dir.path().join(FORMAT_FILE), format!("{}\n", FORMAT + 1)).unwrap();
+        refused(dir.path(), &(FORMAT + 1).to_string());
+        // A new folder with an empty log file (no state) is taken and marked.
+        let fresh = tempfile::tempdir().unwrap();
+        std::fs::write(fresh.path().join(LOG_FILE), b"").unwrap();
+        drop(LogStore::open(fresh.path(), SyncMode::Never).unwrap());
+        assert!(fresh.path().join(FORMAT_FILE).exists());
+    }
+
+    fn entry(term: u64, index: u64) -> Entry {
         Entry {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(term, 1), index),
+            log_id: LogId::new(leader(term, 1), index),
             payload: EntryPayload::Normal(Cmd {
                 timestamp_us: index,
                 ops: Vec::new(),
@@ -1667,13 +1794,13 @@ mod tests {
         }
     }
 
-    fn indexes(v: &[Entry<TypeConfig>]) -> Vec<(u64, u64)> {
+    fn indexes(v: &[Entry]) -> Vec<(u64, u64)> {
         v.iter().map(|e| (e.log_id.leader_id.term, e.log_id.index)).collect()
     }
 
     /// Entries appended to a log, acknowledged through `tell_when_kept`:
     /// what each acknowledgement was told, in order, as it is told.
-    fn append_told(log: &LogStore, entries: Vec<Entry<TypeConfig>>) -> Arc<Mutex<Vec<bool>>> {
+    fn append_told(log: &LogStore, entries: Vec<Entry>) -> Arc<Mutex<Vec<bool>>> {
         let told = Arc::new(Mutex::new(Vec::new()));
         log.append_entries(entries).unwrap();
         let t = told.clone();
@@ -1691,8 +1818,8 @@ mod tests {
     /// starts purged up to it.
     #[test]
     fn a_purge_waits_for_the_snapshot_being_installed() {
-        let id = |index: u64| LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
-        let recorded = |dir: &Path| read_kept::<LogId<NodeId>>(&dir.join(PURGED_FILE)).unwrap().map(|l| l.index);
+        let id = |index: u64| LogId::new(leader(1, 1), index);
+        let recorded = |dir: &Path| read_kept::<LogId>(&dir.join(PURGED_FILE)).unwrap().map(|l| l.index);
         // A log of entries 1 to 5, applied up to 3 and purged there; a
         // snapshot of entry 19 being installed, the log purged up to it and
         // entries 20 and 21 appended.
@@ -1734,11 +1861,7 @@ mod tests {
         // position (entry 19) has its log id.
         let dir = tempfile::tempdir().unwrap();
         drop(stopped(dir.path()));
-        let meta = SnapshotMeta {
-            last_log_id: Some(id(19)),
-            last_membership: StoredMembership::default(),
-            snapshot_id: "1-19".into(),
-        };
+        let meta = SnapshotMeta { last_log_id: Some(id(19)), last_membership: StoredMembership::default() };
         let (data, parts) = (dir.path().join("received"), dir.path().join(format!("{PARTS_PREFIX}a")));
         std::fs::write(&data, "image").unwrap();
         std::fs::create_dir_all(&parts).unwrap();
@@ -1763,7 +1886,7 @@ mod tests {
     /// held that they are not kept.
     #[test]
     fn entries_acknowledged_after_a_snapshot_install_survive_a_restart() {
-        let id = |index: u64| LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
+        let id = |index: u64| LogId::new(leader(1, 1), index);
         let dir = tempfile::tempdir().unwrap();
         let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
         append_told(&log, (1..=5).map(|i| entry(1, i)).collect());
@@ -1788,7 +1911,7 @@ mod tests {
         let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
         log.close_a_gap().unwrap();
         assert_eq!(indexes(&log.read_range(0, 100).unwrap()), vec![(2, 20), (2, 21), (2, 22), (2, 23)]);
-        assert_eq!(log.inner.lock().last_log_id, Some(LogId::new(openraft::CommittedLeaderId::new(2, 1), 23)));
+        assert_eq!(log.inner.lock().last_log_id, Some(LogId::new(leader(2, 1), 23)));
         // A purge past what is applied (no install) holds them too, until
         // the state machine has applied as far.
         let dir = tempfile::tempdir().unwrap();
@@ -1827,7 +1950,7 @@ mod tests {
                     .map(|i| CellWrite { coords: vec![i, 7], value: CellValue::Number(f64::from(i) + index as f64) })
                     .collect();
                 log.append_entries([Entry {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                    log_id: LogId::new(leader(1, 1), index),
                     payload: EntryPayload::Normal(Cmd {
                         timestamp_us: index,
                         ops: vec![Op::WriteCells { cube: "C".into(), cells }],
@@ -1839,12 +1962,12 @@ mod tests {
                 }])
                 .unwrap();
             }
-            let vote = openraft::Vote::<NodeId>::new(3, 1);
+            let vote = Vote::new(3, 1);
             let mut buf = Vec::new();
             ciborium::into_writer(&vote, &mut buf).unwrap();
             write_atomic(dir.path(), VOTE_FILE, &buf, false).unwrap();
             let mut buf = Vec::new();
-            ciborium::into_writer(&LogId::<NodeId>::new(openraft::CommittedLeaderId::new(1, 1), 4), &mut buf).unwrap();
+            ciborium::into_writer(&LogId::new(leader(1, 1), 4), &mut buf).unwrap();
             write_atomic(dir.path(), PURGED_FILE, &buf, false).unwrap();
         }
         let files: Vec<std::path::PathBuf> = {
@@ -1876,10 +1999,7 @@ mod tests {
     /// decoded refuses it naming the file and the place.
     #[test]
     fn frames_that_are_no_entries_are_cut_away_or_refused() {
-        let blank = |index: u64| Entry::<TypeConfig> {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
-            payload: EntryPayload::Blank,
-        };
+        let blank = |index: u64| Entry { log_id: LogId::new(leader(1, 1), index), payload: EntryPayload::Blank };
         let written = |dir: &Path| -> Vec<u8> {
             let log = LogStore::open(dir, SyncMode::Never).unwrap();
             log.append_entries((1..=3).map(blank)).unwrap();
@@ -1930,9 +2050,8 @@ mod tests {
     fn a_snapshot_built_behind_the_current_one_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let at = |index: u64| SnapshotMeta {
-            last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(2, 1), index)),
+            last_log_id: Some(LogId::new(leader(2, 1), index)),
             last_membership: StoredMembership::default(),
-            snapshot_id: format!("2-{index}"),
         };
         let image = |name: &str, text: &str| {
             let path = dir.path().join(name);
@@ -1997,7 +2116,7 @@ mod tests {
                 .map(|i| CellWrite { coords: vec![i, i / 3, 7], value: CellValue::Number(f64::from(i) + index as f64) })
                 .collect();
             Entry {
-                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                log_id: LogId::new(leader(1, 1), index),
                 payload: EntryPayload::Normal(Cmd {
                     timestamp_us: index,
                     ops: vec![Op::WriteCells { cube: "C".into(), cells }],
@@ -2027,7 +2146,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = LogStore::open(dir.path(), SyncMode::Never).unwrap();
         let huge = Entry {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+            log_id: LogId::new(leader(1, 1), 1),
             payload: EntryPayload::Normal(Cmd {
                 timestamp_us: 1,
                 ops: vec![Op::WriteCells {
@@ -2328,7 +2447,8 @@ mod tests {
         assert_eq!(indexes(&log.read_range(n - 5, n + 10).unwrap()), (n - 5..=n).map(|i| (1, i)).collect::<Vec<_>>());
         // Truncate the last 10 and append them again with a new term.
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        rt.block_on(log.truncate(LogId::new(openraft::CommittedLeaderId::new(1, 1), n - 9))).unwrap();
+        // (The entries after entry n - 10 go.)
+        rt.block_on(log.truncate_after(Some(LogId::new(leader(1, 1), n - 10)))).unwrap();
         assert_eq!(log.read_range(n - 12, n + 1).unwrap().len(), 3);
         log.append_entries((n - 9..=n).map(|i| entry(2, i))).unwrap();
         let after = log.read_range(n - 12, n + 1).unwrap();
@@ -2339,7 +2459,7 @@ mod tests {
         assert_eq!(indexes(&reopened.read_range(1, 4).unwrap()), indexes(&log.read_range(1, 4).unwrap()));
         drop(reopened);
         // Purging drops entries from both.
-        log.purge_upto(LogId::new(openraft::CommittedLeaderId::new(2, 1), n - 5)).unwrap();
+        log.purge_upto(LogId::new(leader(2, 1), n - 5)).unwrap();
         assert_eq!(indexes(&log.read_range(1, n + 1).unwrap()), (n - 4..=n).map(|i| (2, i)).collect::<Vec<_>>());
     }
 }
