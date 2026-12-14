@@ -703,6 +703,16 @@ impl CellStore {
         self.key(coords).and_then(|k| self.lookup(k)).unwrap_or(0.0)
     }
 
+    /// Asks for the block of the store's key filter a read of `coords`
+    /// looks at first to be brought into the cache: a loop of many lookups
+    /// asks a few cells ahead, as writes do (batching 6).
+    #[inline]
+    pub fn prefetch_number(&self, coords: &[ElementId]) {
+        if let Some(key @ Key::Narrow(_)) = self.key(coords) {
+            self.filter.prefetch(key_hash(key));
+        }
+    }
+
     /// A number read by a caller that visits cells in roughly ascending key
     /// order (a rule evaluated over a sorted set of leaves): in each run the
     /// key is looked for from where the last one was found, by galloping,

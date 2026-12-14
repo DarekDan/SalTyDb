@@ -36,6 +36,8 @@ pub(super) fn read_many_inner(
     dims: &[Arc<Dimension>],
     coords: &[&[ElementId]],
 ) -> Result<Vec<CellValue>> {
+    // (What the cube's caches cost: see `Cube::kept_cost`.)
+    let _charging = cube.charging();
     // One evaluation: cells read along the way are shared by all of them.
     let _evaluation = DepthGuard::enter()?;
     let mut out = vec![CellValue::Number(0.0); coords.len()];

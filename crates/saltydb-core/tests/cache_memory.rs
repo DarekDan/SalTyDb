@@ -189,3 +189,32 @@ fn what_caches_say_they_hold_is_what_they_hold() {
     assert!(rows.iter().any(|(_, f, _)| *f > 64 * 1024), "no case filled its caches");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// What a cube's caches took to work out is charged to it, by the reads of
+/// another cube's rules too, and not to the cube whose rules read it; it
+/// starts again when the caches are let go (`Server.CacheMemoryMb` gives
+/// up the caches that cost least a byte first).
+#[test]
+fn reads_are_charged_to_the_cube_they_work_out() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, db) = cube(3, None);
+    let dims: Vec<String> = (0..3).map(|i| format!("D{i}")).collect();
+    db.execute(vec![Op::CreateCube { name: "R".into(), dimensions: dims }]).unwrap();
+    db.execute(vec![Op::SetRules { cube: "R".into(), rules: Some("[] = N: DB('C', 'T', !D1, !D2) * 2;".into()) }])
+        .unwrap();
+    let model = db.model();
+    let (c, r) = (model.cube("C").unwrap().clone(), model.cube("R").unwrap().clone());
+    assert_eq!((c.kept_cost(), r.kept_cost()), (std::time::Duration::ZERO, std::time::Duration::ZERO));
+    let q = "SELECT {[D0].[D0].[T].Children} ON 0, {TM1FILTERBYLEVEL({DESCENDANTS([D1].[D1].[T])}, 0)} ON 1 FROM [R] WHERE ([D2].[D2].[T])";
+    let began = std::time::Instant::now();
+    mdx::execute(&model, &mdx::parse_query(q).unwrap(), MdxOptions::default(), &AllowAll).unwrap();
+    let took = began.elapsed();
+    let (cost_c, cost_r) = (c.kept_cost(), r.kept_cost());
+    println!("C {cost_c:?}, R {cost_r:?}, the query {took:?}");
+    // C was read by R's rules alone; neither holds the other's time.
+    assert!(cost_c > std::time::Duration::ZERO && cost_r > std::time::Duration::ZERO, "{cost_c:?} {cost_r:?}");
+    assert!(cost_c + cost_r <= took, "{cost_c:?} + {cost_r:?} over {took:?}");
+    c.drop_kept();
+    assert_eq!(c.kept_cost(), std::time::Duration::ZERO);
+    assert_eq!(r.kept_cost(), cost_r);
+}

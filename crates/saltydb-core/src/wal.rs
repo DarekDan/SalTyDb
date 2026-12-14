@@ -181,6 +181,12 @@ pub struct Wal {
     written_lsn: AtomicU64,
     /// Who the next sync waits for (see `Gathering`).
     gathering: Mutex<Gathering>,
+    /// The `written_lsn` the writer about to sync waits for (0: none); the
+    /// write that reaches it wakes the writer on `gathered` (see
+    /// `Wal::gather`).
+    gather_until: AtomicU64,
+    gather_lock: Mutex<()>,
+    gathered: parking_lot::Condvar,
     /// Why the log takes no more records: a write that could not be undone,
     /// or a sync that failed (after which what the file holds on disk is
     /// unknown: a sync retried may report success for pages the system
@@ -379,6 +385,9 @@ impl Wal {
             syncs: AtomicU64::new(0),
             written_lsn: AtomicU64::new(next_lsn.saturating_sub(1)),
             gathering: Mutex::default(),
+            gather_until: AtomicU64::new(0),
+            gather_lock: Mutex::new(()),
+            gathered: parking_lot::Condvar::new(),
             failed: Mutex::new(None),
             #[cfg(test)]
             fail_write: std::sync::atomic::AtomicBool::new(false),
@@ -592,14 +601,29 @@ impl Wal {
     /// `Gathering`); records up to `durable` are on disk.
     fn gather(&self, durable: u64) {
         let Some((target, most)) = self.gathering.lock().wait() else { return };
-        let pending = || self.written_lsn.load(Ordering::Relaxed).saturating_sub(durable);
-        let from = pending();
-        let began = std::time::Instant::now();
-        // (A timer of the system is coarser than the whole wait.)
-        while pending() < target && began.elapsed() < most {
-            std::thread::yield_now();
-        }
-        self.gathering.lock().waited(target, from, pending());
+        let from = self.written_lsn.load(Ordering::SeqCst).saturating_sub(durable);
+        let to = self.wait_written(durable, target, most);
+        self.gathering.lock().waited(target, from, to);
+    }
+
+    /// Waits until `target` records past `durable` are in the file, for
+    /// `most` at most; gives how many are.
+    fn wait_written(&self, durable: u64, target: u64, most: std::time::Duration) -> u64 {
+        let pending = || self.written_lsn.load(Ordering::SeqCst).saturating_sub(durable);
+        let deadline = std::time::Instant::now() + most;
+        // Asleep until the write that brings the records waited for wakes
+        // it (see `flush_pending`), or until the wait is over. (It spun on
+        // `yield_now`, a core busy for the whole wait, because a timer of
+        // the system is coarser than the wait: the timer only ends a wait
+        // that gathered nobody, after which the next syncs do not wait.)
+        // (Stored before `written_lsn` is read, which the writer stores
+        // before it reads this: one of the two sees the other.)
+        self.gather_until.store(durable + target, Ordering::SeqCst);
+        let mut held = self.gather_lock.lock();
+        while pending() < target && !self.gathered.wait_until(&mut held, deadline).timed_out() {}
+        drop(held);
+        self.gather_until.store(0, Ordering::SeqCst);
+        pending()
     }
 
     /// Syncs of the file made for records so far (measurements).
@@ -831,7 +855,14 @@ impl Wal {
                 segment.len += len;
                 self.bytes_since_checkpoint.fetch_add(len, Ordering::Relaxed);
                 self.flushed_lsn.store(last, Ordering::Release);
-                self.written_lsn.store(last, Ordering::Relaxed);
+                self.written_lsn.store(last, Ordering::SeqCst);
+                // (The writer about to sync waits for this one: see
+                // `gather`.)
+                let until = self.gather_until.load(Ordering::SeqCst);
+                if until != 0 && last >= until {
+                    let _held = self.gather_lock.lock();
+                    self.gathered.notify_one();
+                }
                 Ok(())
             }
             Err(e) => {
@@ -1424,6 +1455,35 @@ mod tests {
             })
             .collect();
         assert_eq!(names, [(1, "a".to_string()), (2, "b".to_string())]);
+    }
+
+    /// The writer about to sync sleeps while it waits for the others, and
+    /// the write that brings the last of the records it waits for wakes it
+    /// (it spun on `yield_now` for the whole wait); with nobody coming, it
+    /// gives up when the wait is over.
+    #[test]
+    fn a_sync_waiting_for_writers_is_woken_by_their_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Always, 16 * 1024).unwrap();
+        let long = std::time::Duration::from_secs(20);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                let began = std::time::Instant::now();
+                (wal.wait_written(0, 3, long), began.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            for name in ["a", "b", "c"] {
+                wal.append_deferred(&[op(name)], 0).unwrap();
+            }
+            let (written, took) = waiting.join().unwrap();
+            assert_eq!(written, 3);
+            assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        });
+        // Nobody: back when the wait is over, with what there is.
+        let began = std::time::Instant::now();
+        assert_eq!(wal.wait_written(3, 2, std::time::Duration::from_millis(30)), 0);
+        assert!(began.elapsed() >= std::time::Duration::from_millis(30));
+        assert_eq!(wal.gather_until.load(Ordering::SeqCst), 0);
     }
 
     /// Writers share the writes to the file. Where one fails, every record
