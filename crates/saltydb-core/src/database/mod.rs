@@ -168,8 +168,8 @@ pub struct DatabaseSource<'a> {
 
 impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn value(&self, cube: &Cube, coords: &[ElementId]) -> Result<f64> {
-        let v = self.db.read_cells(self.model, cube, Places::one(coords))?.pop();
-        Ok(v.and_then(|v| v.as_number()).unwrap_or(0.0))
+        let v = self.db.read_one(self.model, cube, coords)?;
+        Ok(v.as_number().unwrap_or(0.0))
     }
 
     fn leaves(&self, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
@@ -256,9 +256,7 @@ impl Database {
 
 impl crate::mdx::CellSource for Database {
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.routed(|| self.read_cells(model, cube, Places::one(coords)))?
-            .pop()
-            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
+        self.routed(|| self.read_one(model, cube, coords))
     }
 
     fn read_cells(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
@@ -297,9 +295,7 @@ impl crate::mdx::CellSource for Database {
 
 impl crate::rules::CellRouter for Database {
     fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.read_cells(model, cube, Places::one(coords))?
-            .pop()
-            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
+        self.read_one(model, cube, coords)
     }
 
     fn read_many(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
@@ -2491,6 +2487,22 @@ impl Database {
         remote.expect("checked").read_cells(self.name(), cube.shard(), cube.name(), coords)
     }
 
+    /// [`Self::read_cells`] of one cell. (Read here, as the one cell it is:
+    /// a block of places, a list of them borrowed and a list of values were
+    /// made for it, three allocations a cell an MDX query or a spreading
+    /// reads alone.)
+    pub fn read_one(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        if self.remote.read().is_none() || self.serves_reads(cube) {
+            return model
+                .read_many(cube, std::slice::from_ref(&coords))?
+                .pop()
+                .ok_or_else(|| Error::Remote("remote read returned no value".into()));
+        }
+        self.read_cells(model, cube, Places::one(coords))?
+            .pop()
+            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
+    }
+
     /// Reads cells of a cube this node does not serve as a sandbox shows
     /// them: from the node that leads the cube's shard, which has the
     /// cube's cells for the sandbox to lie over.
@@ -3868,10 +3880,16 @@ mod broken_tests {
         let before = restaged();
         let mut t = db.begin();
         t.execute(vec![write(1, 7.0)]).unwrap();
+        t.execute(vec![Op::IncrementCells {
+            cube: "Stock".into(),
+            cells: vec![CellWrite { coords: vec![1, 0], value: CellValue::Number(0.5) }],
+        }])
+        .unwrap();
         db.execute(vec![element("Item", "Bolts")]).unwrap();
         t.commit().unwrap();
         assert!(restaged() > before);
-        assert_eq!((units("Nails"), units("Screws"), units("Bolts")), (12.0, 7.0, 0.0));
+        // (The write, then the increment.)
+        assert_eq!((units("Nails"), units("Screws"), units("Bolts")), (12.0, 7.5, 0.0));
 
         // The cube is locked meanwhile: the write is refused, as it is
         // when it is staged again.
@@ -3891,7 +3909,9 @@ mod broken_tests {
     /// the box: a record is encoded whole, copied among the records to
     /// write and read back whole (two million cells in one were replayed
     /// holding 381 MB at most, 62 MB from a file). Read back from the file
-    /// after a restart.
+    /// after a restart. The file is written and synced before the commit
+    /// takes the database's gate (alone, for a view made beside the cells)
+    /// and the cube's commit lock.
     #[test]
     fn a_million_cells_are_logged_in_a_file_of_their_own() {
         use crate::ops::CellWrite;
@@ -3919,7 +3939,37 @@ mod broken_tests {
             let cells = (0..512u32).map(|c| CellWrite { coords: vec![r, c], value: CellValue::Number(1.0) }).collect();
             t.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
         }
+        t.execute(vec![Op::CreateView {
+            cube: "Grid".into(),
+            view: crate::view::View {
+                name: "Beside".into(),
+                kind: crate::view::ViewKind::Native(crate::view::NativeView {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    titles: Vec::new(),
+                    suppress_empty_columns: false,
+                    suppress_empty_rows: false,
+                    format_string: String::new(),
+                    extract: crate::view::ViewExtract::default(),
+                }),
+            },
+        }])
+        .unwrap();
+        let free = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = free.clone();
+        transaction::SPILLED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |db: &Database| {
+                let gate = db.gate.try_write().is_some();
+                let commit = db.model().cube("Grid").unwrap().commit.try_lock().is_some();
+                seen.set(Some((gate, commit)));
+            }))
+        });
         t.commit().unwrap();
+        assert_eq!(
+            free.get(),
+            Some((true, true)),
+            "the gate and the cube's commit lock free while the file is written"
+        );
         let spills = || {
             fs::read_dir(dir.path())
                 .unwrap()
@@ -3934,6 +3984,131 @@ mod broken_tests {
         drop(db);
         let db = Database::open(c).unwrap();
         assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 1 << 20);
+        let model = db.model();
+        assert!(model.view(model.cube("Grid").unwrap(), "Beside").is_ok());
+    }
+
+    /// A cell read alone through the database where it is held (an MDX
+    /// query's, a spreading's, a routed rule's) makes no block of places
+    /// for it, and reads what a read of many reads.
+    #[test]
+    fn single_cells_read_here_make_no_places() {
+        use crate::mdx::CellSource;
+        use crate::spread::SpreadSource;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(DatabaseConfig::in_dir("B", dir.path())).unwrap();
+        let element = |name: &str, kind| Op::AddElement {
+            dimension: "Item".into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: kind,
+        };
+        db.execute(vec![
+            Op::CreateDimension { name: "Item".into() },
+            element("All", crate::dimension::ElementType::Consolidated),
+            element("Nails", crate::dimension::ElementType::Numeric),
+            element("Screws", crate::dimension::ElementType::Numeric),
+            Op::AddEdge {
+                dimension: "Item".into(),
+                hierarchy: String::new(),
+                parent: "All".into(),
+                child: "Nails".into(),
+                weight: 1.0,
+            },
+            Op::AddEdge {
+                dimension: "Item".into(),
+                hierarchy: String::new(),
+                parent: "All".into(),
+                child: "Screws".into(),
+                weight: 1.0,
+            },
+            Op::CreateDimension { name: "Figure".into() },
+            Op::AddElement {
+                dimension: "Figure".into(),
+                hierarchy: String::new(),
+                name: "Units".into(),
+                element_type: crate::dimension::ElementType::Numeric,
+            },
+            Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] },
+        ])
+        .unwrap();
+        db.write_cell("Stock", &["Nails".into(), "Units".into()], 3.0).unwrap();
+        db.write_cell("Stock", &["Screws".into(), "Units".into()], 4.5).unwrap();
+        let model = db.model();
+        let cube = model.cube("Stock").unwrap();
+        let made = || crate::places::ONES_MADE.with(|n| n.get());
+        let before = made();
+        let source = DatabaseSource { db: &db, model: &model };
+        for (id, want) in [(0, 7.5), (1, 3.0), (2, 4.5)] {
+            assert_eq!(CellSource::read_cell(&*db, &model, cube, &[id, 0]).unwrap(), CellValue::Number(want));
+            assert_eq!(crate::rules::CellRouter::read(&*db, &model, cube, &[id, 0]).unwrap(), CellValue::Number(want));
+            assert_eq!(source.value(cube, &[id, 0]).unwrap(), want);
+            assert_eq!(model.read_many(cube, &[&[id, 0]]).unwrap(), vec![CellValue::Number(want)]);
+        }
+        assert_eq!(made(), before, "no places made");
+        assert!(CellSource::read_cell(&*db, &model, cube, &[9, 0]).is_err(), "an element it does not have");
+    }
+
+    /// With `Engine.LogOldValues`, what the cells a transaction holds in
+    /// its overlays held is read once a cell as the record is encoded (it
+    /// was read at each of the three or four passes the encoding makes over
+    /// the cells, a lookup under the cube's lock each), numbers and texts.
+    #[test]
+    fn old_values_of_overlays_are_read_once_a_cell() {
+        use crate::ops::CellWrite;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        c.engine.log_old_values = true;
+        let db = Database::open(c).unwrap();
+        let mut ops = Vec::new();
+        for (name, count, kind) in [
+            ("R", 30, crate::dimension::ElementType::Numeric),
+            ("C", 10, crate::dimension::ElementType::Numeric),
+            ("C", 1, crate::dimension::ElementType::String),
+        ] {
+            if count > 1 {
+                ops.push(Op::CreateDimension { name: name.into() });
+            }
+            for i in 0..count {
+                ops.push(Op::AddElement {
+                    dimension: name.into(),
+                    hierarchy: String::new(),
+                    name: format!("{name}{i}{}", if count == 1 { "s" } else { "" }),
+                    element_type: kind,
+                });
+            }
+        }
+        ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+        db.execute(ops).unwrap();
+        db.write_cell("Grid", &["R2".into(), "C3".into()], 7.0).unwrap();
+        db.write_cell("Grid", &["R4".into(), "C0s".into()], CellValue::String("before".into())).unwrap();
+        assert_eq!(db.read_cell("Grid", &["R4".into(), "C0s".into()]).unwrap(), CellValue::String("before".into()));
+        let mut t = db.begin();
+        for r in 0..30u32 {
+            let mut cells: Vec<CellWrite> =
+                (0..10u32).map(|c| CellWrite { coords: vec![r, c], value: CellValue::Number(1.0) }).collect();
+            cells.push(CellWrite { coords: vec![r, 10], value: CellValue::String(format!("row {r}")) });
+            t.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+        }
+        let before = crate::cube::STORED_NOW_READS.with(|n| n.get());
+        let lsn = t.commit().unwrap();
+        let reads = crate::cube::STORED_NOW_READS.with(|n| n.get()) - before;
+        assert_eq!(reads, 330, "a read a cell");
+        let mut olds = std::collections::HashMap::new();
+        db.logged_changes(|c| {
+            // (The transaction's record alone, in the catalog's log.)
+            if c.shard.is_none() && c.lsn == lsn {
+                olds.insert(c.tuple.join("|"), c.old_value);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(olds.len(), 330);
+        assert_eq!(olds["R2|C3"], Some(CellValue::Number(7.0)));
+        assert_eq!(olds["R5|C3"], Some(CellValue::Number(0.0)));
+        assert_eq!(olds["R4|C0s"], Some(CellValue::String("before".into())));
+        assert_eq!(olds["R5|C0s"], Some(CellValue::String(String::new())));
     }
 
     /// A view and a subset made in a transaction of cell writes (as a

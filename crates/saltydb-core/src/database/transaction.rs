@@ -684,6 +684,34 @@ impl Transaction<'_> {
         });
         if cells_only {
             let views = self.ops.iter().any(Op::leaves_cells);
+            // The writes held in private overlays, taken out of them.
+            let streamed: Vec<(Arc<Cube>, crate::store::Overlay)> = self
+                .streamed
+                .drain()
+                .filter_map(|key| {
+                    self.private.get(&key).map(|(original, copy)| (original.clone(), copy.take_overlay()))
+                })
+                .collect();
+            // The sums of increments, with the cubes they are for.
+            let added: Vec<(Arc<Cube>, crate::store::Overlay)> = std::mem::take(&mut self.adding)
+                .into_iter()
+                .filter_map(|(key, sums)| self.private.get(&key).map(|(original, _)| (original.clone(), sums)))
+                .collect();
+            let cells: usize = streamed.iter().chain(&added).map(|(_, cells)| cells.len()).sum();
+            let log_old = db.config.engine.log_old_values;
+            let spill = cells >= SPILL_CELLS.load(Ordering::Relaxed).max(1);
+            // Too many for one record (a record holds 1 GB): into a file of
+            // their own first, which the record then names. Written and
+            // synced before the gate and the cubes' commit locks are taken
+            // (under them, a million cells beside a view held off every
+            // writer of the database while they went to disk, and without a
+            // view the writers and paused readers of the cubes), unless what
+            // the cells held goes beside them (`Engine.LogOldValues`): that
+            // is read under the locks.
+            let mut spilled = match spill && !log_old {
+                true => Some(spill_cells(db, self.id, &streamed, &added, false)?),
+                false => None,
+            };
             let (shared, alone) = match views {
                 false => (Some(crate::cancel::read(&db.gate, || "the database's model changes to end".into())), None),
                 true => (None, Some(crate::cancel::write(&db.gate, || "the database's writers to end".into()))),
@@ -707,14 +735,6 @@ impl Transaction<'_> {
                     }
                 };
                 let effects = std::mem::take(&mut self.effects);
-                // The writes held in private overlays, taken out of them.
-                let streamed: Vec<(Arc<Cube>, crate::store::Overlay)> = self
-                    .streamed
-                    .drain()
-                    .filter_map(|key| {
-                        self.private.get(&key).map(|(original, copy)| (original.clone(), copy.take_overlay()))
-                    })
-                    .collect();
                 let mut written: Vec<Arc<Cube>> = if self.keep_effects {
                     effects.iter().map(|e| e.cube().clone()).collect()
                 } else {
@@ -723,11 +743,6 @@ impl Transaction<'_> {
                         .filter_map(|o| o.cell_writes().and_then(|(cube, _)| self.model.cube(cube).ok().cloned()))
                         .collect()
                 };
-                // The sums of increments, with the cubes they are for.
-                let added: Vec<(Arc<Cube>, crate::store::Overlay)> = std::mem::take(&mut self.adding)
-                    .into_iter()
-                    .filter_map(|(key, sums)| self.private.get(&key).map(|(original, _)| (original.clone(), sums)))
-                    .collect();
                 written.extend(streamed.iter().map(|(cube, _)| cube.clone()));
                 written.extend(added.iter().map(|(cube, _)| cube.clone()));
                 // Cleared cubes: emptied ahead of the cells, in the log and here.
@@ -742,75 +757,25 @@ impl Transaction<'_> {
                     .iter()
                     .map(|c| crate::cancel::lock(&c.commit, || format!("the writers of cube '{}'", c.name())))
                     .collect();
-                let cells: usize = streamed.iter().chain(&added).map(|(_, cells)| cells.len()).sum();
                 // What the cells held, read under the locks
                 // (`Engine.LogOldValues`): of the operations, and of the
                 // overlays (in the record, or in each frame of a file of
                 // spilled cells beside the cells it is of).
-                let log_old = db.config.engine.log_old_values;
                 let old = db.old_values(&db.model(), &self.ops);
                 self.ops.extend(old);
-                let overlay_old = |cube: &Cube, cells: &mut dyn Iterator<Item = CellWrite>| -> Op {
-                    let cells = cells
-                        .map(|w| {
-                            let value = cube.stored_now(&w.coords, matches!(w.value, CellValue::String(_)));
-                            CellWrite { coords: w.coords, value }
-                        })
-                        .collect();
-                    Op::OldValues { cube: cube.name().to_string(), cells }
-                };
-                let lsn = if cells >= SPILL_CELLS.load(Ordering::Relaxed).max(1) {
-                    // Too many for one record (a record holds 1 GB): into a
-                    // file of their own first, which the record then names.
-                    let name = format!("cells-{:016x}.{SPILL_EXTENSION}", self.id);
-                    let path = db.config.storage.data_directory.join(&name);
-                    let spilled = (|| -> Result<()> {
-                        let mut out = crate::wal::FrameWriter::create(&path)?;
-                        let both = streamed.iter().map(|s| (s, false)).chain(added.iter().map(|s| (s, true)));
-                        for ((cube, written), adds) in both {
-                            let numbers = written
-                                .numbers()
-                                .map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
-                            let texts = written.texts().map(|(k, s)| CellWrite {
-                                coords: k.to_vec(),
-                                value: CellValue::String(s.to_string()),
-                            });
-                            let mut all = numbers.chain(texts);
-                            loop {
-                                let part: Vec<CellWrite> = all.by_ref().take(SPILL_FRAME_CELLS).collect();
-                                if part.is_empty() {
-                                    break;
-                                }
-                                let old = log_old.then(|| overlay_old(cube, &mut part.iter().cloned()));
-                                let cube = cube.name().to_string();
-                                let write = if adds {
-                                    Op::IncrementCells { cube, cells: part }
-                                } else {
-                                    Op::WriteCells { cube, cells: part }
-                                };
-                                match old {
-                                    Some(old) => out.push(&[write, old])?,
-                                    None => out.push(&[write])?,
-                                }
-                            }
-                        }
-                        debug_assert_eq!(out.path(), path);
-                        out.finish(db.config.storage.sync_mode != SyncMode::Never)
-                    })();
+                let lsn = if spill {
+                    let file = match spilled.take() {
+                        Some(file) => file,
+                        None => spill_cells(db, self.id, &streamed, &added, log_old)?,
+                    };
+                    let name = file.name().to_string();
                     self.ops.insert(0, Op::SpilledCells { file: name, cells: cells as u64 });
                     for op in clears.iter().rev() {
                         self.ops.insert(0, op.clone());
                     }
-                    match spilled.and_then(|()| db.wal.append_deferred(&self.ops, 0)) {
-                        Ok(lsn) => {
-                            db.spills.lock().push((lsn, path));
-                            lsn
-                        }
-                        Err(e) => {
-                            let _ = fs::remove_file(&path);
-                            return Err(e);
-                        }
-                    }
+                    let lsn = db.wal.append_deferred(&self.ops, 0)?;
+                    db.spills.lock().push((lsn, file.keep()));
+                    lsn
                 } else {
                     let overlays: Vec<(&str, &crate::store::Overlay)> =
                         streamed.iter().map(|(cube, cells)| (cube.name(), cells)).collect();
@@ -900,6 +865,16 @@ impl Transaction<'_> {
                     Some(e) => Err(e),
                     None => Ok(lsn),
                 };
+            }
+            // Staged again from the operations below: the cells taken out
+            // of the overlays go back among them, as `materialize` puts
+            // them (a file they were spilled to is removed).
+            drop(spilled);
+            for (cube, cells) in streamed {
+                self.ops.insert(0, Op::WriteCells { cube: cube.name().to_string(), cells: overlay_writes(&cells) });
+            }
+            for (cube, cells) in added {
+                self.ops.push(Op::IncrementCells { cube: cube.name().to_string(), cells: overlay_writes(&cells) });
             }
         }
         // (From here the writes are staged again from the operations.)
@@ -1089,6 +1064,10 @@ thread_local! {
     /// Run once by a commit of this thread just before it takes the gate
     /// alone (the tests: a model change committed in that moment).
     pub(super) static BEFORE_GATE: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Run once by a commit of this thread once it has written and synced
+    /// a file of spilled cells (the tests: which locks it holds then).
+    pub(super) static SPILLED: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
         const { std::cell::RefCell::new(None) };
     /// Times this thread worked out what a transaction's addresses meant
     /// while it held the gate alone.
@@ -1775,6 +1754,94 @@ pub struct LoggedChange {
 
 /// Cells per frame of a file of spilled cells.
 pub(super) const SPILL_FRAME_CELLS: usize = 1 << 18;
+
+/// The cells of an overlay as writes.
+fn overlay_writes(cells: &crate::store::Overlay) -> Vec<CellWrite> {
+    let numbers = cells.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
+    let texts = cells.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
+    numbers.chain(texts).collect()
+}
+
+/// A file of spilled cells (see `spill_cells`): removed when dropped,
+/// unless a record names it (`SpillFile::keep`).
+pub(super) struct SpillFile {
+    name: String,
+    path: Option<std::path::PathBuf>,
+}
+
+impl SpillFile {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The file is named by a record: kept, until a checkpoint covers it.
+    fn keep(mut self) -> std::path::PathBuf {
+        self.path.take().expect("kept once")
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes the cells of a transaction's overlays (`streamed`, then the sums
+/// of increments, `added`) to a file of their own, in frames, synced as the
+/// log is, with what their cubes store at each cell beside them in each
+/// frame when `old` (`Engine.LogOldValues`: read as they are written, so
+/// under the cubes' commit locks).
+fn spill_cells(
+    db: &Database,
+    id: u64,
+    streamed: &[(Arc<Cube>, crate::store::Overlay)],
+    added: &[(Arc<Cube>, crate::store::Overlay)],
+    old: bool,
+) -> Result<SpillFile> {
+    let name = format!("cells-{id:016x}.{SPILL_EXTENSION}");
+    let path = db.config.storage.data_directory.join(&name);
+    let file = SpillFile { name, path: Some(path.clone()) };
+    let mut out = crate::wal::FrameWriter::create(&path)?;
+    let both = streamed.iter().map(|s| (s, false)).chain(added.iter().map(|s| (s, true)));
+    for ((cube, written), adds) in both {
+        let numbers = written.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
+        let texts =
+            written.texts().map(|(k, s)| CellWrite { coords: k.to_vec(), value: CellValue::String(s.to_string()) });
+        let mut all = numbers.chain(texts);
+        loop {
+            let part: Vec<CellWrite> = all.by_ref().take(SPILL_FRAME_CELLS).collect();
+            if part.is_empty() {
+                break;
+            }
+            let old = old.then(|| {
+                let cells = part
+                    .iter()
+                    .map(|w| CellWrite {
+                        coords: w.coords.clone(),
+                        value: cube.stored_now(&w.coords, matches!(w.value, CellValue::String(_))),
+                    })
+                    .collect();
+                Op::OldValues { cube: cube.name().to_string(), cells }
+            });
+            let cube = cube.name().to_string();
+            let write =
+                if adds { Op::IncrementCells { cube, cells: part } } else { Op::WriteCells { cube, cells: part } };
+            match old {
+                Some(old) => out.push(&[write, old])?,
+                None => out.push(&[write])?,
+            }
+        }
+    }
+    debug_assert_eq!(out.path(), path);
+    out.finish(db.config.storage.sync_mode != SyncMode::Never)?;
+    #[cfg(test)]
+    if let Some(then) = SPILLED.with(|h| h.borrow_mut().take()) {
+        then(db);
+    }
+    Ok(file)
+}
 
 /// Cells per part in which a transaction of cell writes applies them when
 /// it commits.

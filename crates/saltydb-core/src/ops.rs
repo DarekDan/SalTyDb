@@ -452,27 +452,33 @@ impl Serialize for TxOps<'_> {
         }
         /// An overlay's cells: written, or (with the cube) what they held.
         struct Cells<'a>(&'a crate::store::Overlay, Option<&'a crate::cube::Cube>);
-        impl<'a> Cells<'a> {
-            fn each(&self) -> impl Iterator<Item = (&'a [ElementId], Val<'a>)> + 'a {
-                let (overlay, cube) = (self.0, self.1);
-                let value = move |k: &[ElementId], text: bool, written: Val<'a>| match cube {
-                    None => written,
-                    Some(cube) => match cube.stored_now(k, text) {
-                        CellValue::Number(n) => Val::Number(n),
-                        CellValue::String(s) => Val::Text(Cow::Owned(s)),
-                    },
-                };
-                let numbers = overlay.numbers().map(move |(k, n)| (k, value(k, false, Val::Number(n))));
-                numbers.chain(overlay.texts().map(move |(k, s)| (k, value(k, true, Val::Text(Cow::Borrowed(s))))))
-            }
+        /// What the cube stores at an overlay's cells: its numbers, its texts.
+        type Held = (Vec<f64>, Vec<String>);
+        fn each<'b>(
+            overlay: &'b crate::store::Overlay,
+            held: Option<&'b Held>,
+        ) -> impl Iterator<Item = (&'b [ElementId], Val<'b>)> + 'b {
+            let numbers =
+                overlay.numbers().enumerate().map(move |(i, (k, n))| (k, Val::Number(held.map_or(n, |h| h.0[i]))));
+            numbers.chain(
+                overlay
+                    .texts()
+                    .enumerate()
+                    .map(move |(i, (k, s))| (k, Val::Text(Cow::Borrowed(held.map_or(s, |h| h.1[i].as_str()))))),
+            )
         }
         impl Serialize for Cells<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                // What the cells held, read once: the frame is worked out in
+                // passes over its cells, three or four (each cell was looked
+                // up in the cube, under its lock, at each pass).
+                let held = self.1.map(|cube| cube.stored_now_of(self.0));
+                let overlay = self.0;
                 if !serializer.is_human_readable() {
                     // As `cell_frame::serialize` writes a list of cells.
-                    return serializer.serialize_bytes(&cell_frame::write(|| self.each()));
+                    return serializer.serialize_bytes(&cell_frame::write(|| each(overlay, held.as_ref())));
                 }
-                serializer.collect_seq(self.each().map(|(k, v)| Cell(k, v)))
+                serializer.collect_seq(each(overlay, held.as_ref()).map(|(k, v)| Cell(k, v)))
             }
         }
         /// An operation of an overlay's cells: `WriteCells`,

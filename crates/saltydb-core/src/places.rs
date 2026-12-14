@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 use crate::dimension::ElementId;
 use crate::error::{Error, Result};
 
+#[cfg(test)]
+thread_local! {
+    /// Places of one cell made on this thread (the tests: reads that make
+    /// none).
+    pub(crate) static ONES_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The places of cells of one cube, `width` ids each.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Raw")]
@@ -41,6 +48,8 @@ impl Places {
 
     /// The place of one cell.
     pub fn one(place: &[ElementId]) -> Places {
+        #[cfg(test)]
+        ONES_MADE.with(|n| n.set(n.get() + 1));
         Places { width: place.len() as u32, ids: place.to_vec() }
     }
 
