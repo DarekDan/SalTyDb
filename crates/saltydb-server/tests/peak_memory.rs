@@ -781,3 +781,27 @@ fn cell_updates_are_read_as_they_come() {
     );
     assert!(peak < tree / 2, "{peak} bytes held to write cells whose body is a tree of {tree}");
 }
+
+/// A request's body that comes in several pieces is put together in a block
+/// of the length the request states: grown as the pieces came, the block
+/// was up to twice the body, and was held so while the request was answered.
+#[test]
+fn a_request_body_is_held_in_a_block_of_its_length() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (Not valid JSON: refused as soon as it is read, so what is held at
+    // most is the body as it was received.)
+    let body = vec![b'x'; 9 << 20];
+    let headers = [("Content-Type", "application/json")];
+    let url = format!("{api}/Cubes('C')/tm1.UpdateCells");
+    let started = std::time::Instant::now();
+    let (status, peak) = least_peak(|| http::send("POST", &url, &headers, Some(&body)).unwrap().status().as_u16());
+    assert_eq!(status, 400);
+    println!(
+        "a body of {:.2} MB: peak {:.2} MB, three requests in {:?}",
+        body.len() as f64 / MB,
+        peak as f64 / MB,
+        started.elapsed()
+    );
+    assert!(peak < body.len() + body.len() / 8, "{peak} bytes held to receive a body of {}", body.len());
+}

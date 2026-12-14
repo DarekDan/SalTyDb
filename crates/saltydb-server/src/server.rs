@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use axum::body::{to_bytes, Body as AxumBody};
+use axum::body::Body as AxumBody;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::Router;
@@ -713,6 +713,8 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     // A page of another site may not change anything here in its visitor's
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
+    // (What the request says its body is long: see `receive`.)
+    let body_length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     let body = req.into_body();
     if cross_site(&method, &headers, &registry.allowed_origins) {
         let refused = Reply::error(403, "278", "A request from a page of another site (its Origin) is refused.");
@@ -757,7 +759,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         }
                         (axum::body::Bytes::new(), Some(upload))
                     }
-                    None => match receive(body, registry.max_request_bytes, registry.body_idle).await {
+                    None => match receive(body, body_length, registry.max_request_bytes, registry.body_idle).await {
                         Ok(b) => (b, None),
                         Err(Receive::Stalled) => {
                             return log_response(closing(response_of(stalled())), &method, &raw_path, &access)
@@ -892,16 +894,22 @@ enum Receive {
     Stalled,
 }
 
-/// A request's body, whole, of `limit` bytes at most.
-async fn receive(body: AxumBody, limit: usize, idle: Option<Duration>) -> Result<axum::body::Bytes, Receive> {
-    let Some(idle) = idle else {
-        return to_bytes(body, limit).await.map_err(|_| Receive::TooLarge);
-    };
+/// A request's body, whole, of `limit` bytes at most. `length` is how
+/// long the request says it is: a body that comes in several pieces is
+/// put together in a block of that size, made once (grown as the pieces
+/// came, the block was up to twice the body, and was held so until the
+/// request was answered).
+async fn receive(
+    body: AxumBody,
+    length: Option<usize>,
+    limit: usize,
+    idle: Option<Duration>,
+) -> Result<axum::body::Bytes, Receive> {
     let mut body = body;
     let mut first: Option<axum::body::Bytes> = None;
     let mut all: Vec<u8> = Vec::new();
     loop {
-        let frame = match next_frame(&mut body, Some(idle)).await {
+        let frame = match next_frame(&mut body, idle).await {
             Err(_) => return Err(Receive::Stalled),
             Ok(None) => break,
             // (A connection that broke: as before, the body is not one.)
@@ -917,6 +925,10 @@ async fn receive(body: AxumBody, limit: usize, idle: Option<Duration>) -> Result
             None if all.is_empty() => first = Some(data),
             held => {
                 if let Some(f) = held {
+                    // (No more than the limit on the request's word: a
+                    // body longer than it says is cut off by the
+                    // connection, one shorter never fills the block.)
+                    all.reserve_exact(length.map_or(0, |l| l.min(limit)).max(f.len() + data.len()));
                     all.extend_from_slice(&f);
                 }
                 all.extend_from_slice(&data);

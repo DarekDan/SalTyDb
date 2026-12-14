@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- Requests: a body that comes in several pieces is put together in a block of the length the request states (`Content-Length`, no more than `MaxRequestBytes`), made once: grown as the pieces came, the block was up to twice the body and was held so until the request was answered (a body of 9 MB: 16.5 MB held at most, now 9.8 MB).
+
 ## 0.9.0-beta.24
 
 ### Changed

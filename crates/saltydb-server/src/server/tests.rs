@@ -126,13 +126,23 @@ fn finished_async_results_past_their_memory_are_let_go_oldest_first() {
 #[tokio::test]
 async fn a_body_that_stops_arriving_ends_its_request() {
     let idle = Some(Duration::from_millis(50));
-    let whole = receive(body(&["{\"a\":", "1", "}"], true), 64, idle).await;
+    let whole = receive(body(&["{\"a\":", "1", "}"], true), None, 64, idle).await;
     assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"));
-    let one = receive(body(&["{}"], true), 64, idle).await;
+    let one = receive(body(&["{}"], true), None, 64, idle).await;
     assert!(matches!(&one, Ok(b) if &b[..] == b"{}"));
-    assert!(matches!(receive(body(&[], true), 64, idle).await, Ok(b) if b.is_empty()));
-    assert!(matches!(receive(body(&["{\"a\":"], false), 64, idle).await, Err(Receive::Stalled)));
-    assert!(matches!(receive(body(&["0123456789", "0123456789"], true), 16, idle).await, Err(Receive::TooLarge)));
+    assert!(matches!(receive(body(&[], true), None, 64, idle).await, Ok(b) if b.is_empty()));
+    assert!(matches!(receive(body(&["{\"a\":"], false), None, 64, idle).await, Err(Receive::Stalled)));
+    assert!(matches!(receive(body(&["0123456789", "0123456789"], true), None, 16, idle).await, Err(Receive::TooLarge)));
+    // The length a request states is room made, not a bound: the body is
+    // what came, with or without idle time to wait, whatever was stated.
+    for idle in [idle, None] {
+        for stated in [None, Some(7), Some(2), Some(1 << 40)] {
+            let whole = receive(body(&["{\"a\":", "1", "}"], true), stated, 64, idle).await;
+            assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"), "{stated:?}");
+        }
+        let long = receive(body(&["0123456789", "0123456789"], true), Some(20), 16, idle).await;
+        assert!(matches!(long, Err(Receive::TooLarge)));
+    }
     // An upload, likewise.
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("upload");
