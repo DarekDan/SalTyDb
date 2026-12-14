@@ -6,6 +6,7 @@
   ],
   "Cluster": {
     "NodeId": "a", "CatalogNode": "a", "Secret": "docker-test-cluster",
+    "AllowUnencrypted": true,
     "Listen": "0.0.0.0:7101",
     "Nodes": [ { "Id": "a", "Address": "node-a:7101" },
                { "Id": "b", "Address": "node-b:7101" },

@@ -131,7 +131,10 @@ when they are not there. `--build` rebuilds the image first, which a change to t
 needs, and starts the cluster from empty data (the data another build left may be something
 the new one cannot go on from: a build that stalled its groups left every later run failing,
 whatever its own build, until the data was removed); `--down` removes the containers and
-their data at the end. Without the flags the cluster is left running for the next run.
+their data at the end. Without the flags the cluster is left running for the next run. The
+nodes speak plain TCP to each other on a network of their own (`Cluster.AllowUnencrypted` in
+`tools/docker/node-*.json`, which a cluster between machines needs to start without
+`Cluster.Tls`).
 
 The nodes answer on `localhost:18081` to `18083` and run with the default sync mode. The
 script builds a small model, then, writing and reading through the nodes that are left and

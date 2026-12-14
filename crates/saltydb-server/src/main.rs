@@ -24,7 +24,8 @@ start (see docs/installation.md for registering it).\n\
 --test-report writes a fault report and sends it as the config says (see\n\
 docs/fault-reports.md), then exits: it tells whether reports reach you.\n\
 --hash-password reads a password (one line, from the terminal or a pipe) and\n\
-prints its hash for Security.AdminPasswordHash, then exits.\n\
+prints its hash for Security.AdminPasswordHash, then exits. (A Security.AdminPassword\n\
+in clear text in the config file is replaced there by that hash when the server starts.)\n\
 --verify-audit-log checks the hash chain of a database's audit log (every file of\n\
 it), then exits: 0 when it is whole, 1 with the first entry where it breaks.\n\
 --verify-backup checks a backup folder (every file against its manifest, the image\n\
@@ -437,12 +438,26 @@ fn main() {
 /// Runs the server until it is asked to stop: Ctrl-C, a termination signal,
 /// or the service manager. `listening` is called once requests are accepted.
 fn run(config: Option<PathBuf>, as_service: bool, listening: impl FnOnce()) -> Result<(), String> {
+    // A first password in clear in the file is hashed there before anything
+    // else is done with the file: read next, it holds the hash.
+    let hashed = match &config {
+        Some(file) => saltydb_server::first_password::hash_in_file(file).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let file = config.clone();
     let mut cfg = load_config(config)?;
     if as_service {
         // A service has no console.
         cfg.logging.console = false;
     }
     let _log_guard = init_logging(&cfg)?;
+    for database in &hashed {
+        tracing::info!(
+            database,
+            file = %file.as_deref().unwrap_or(std::path::Path::new("")).display(),
+            "Security.AdminPassword was in clear text in the configuration file: the file now holds its hash instead (Security.AdminPasswordHash)"
+        );
+    }
     saltydb_server::clock::watch();
     // (Dropped before the log's guard: what it logs is still written.)
     let _reports = saltydb_server::reports::install(&cfg);

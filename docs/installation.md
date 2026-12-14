@@ -60,13 +60,18 @@ of this repository or its releases.
 
 Keep the install folder to the machine's administrators and the account the server runs as: the
 configuration holds the hash of the administrator's first password and, on a cluster, its
-secret.
+secret. (A first password written as `AdminPassword` in clear text is replaced in the file by
+its hash when the server starts, so the server's account writes the file and its folder for
+that start: see [configuration](configuration.md#a-password-in-clear-text-in-the-file).) The
+server does not encrypt the data folder: keep it on an encrypted volume
+([data at rest](security.md#data-at-rest)).
 
 ## A cluster
 
 Every machine gets the same install folder and a configuration with a `Cluster` section naming
 every node ([configuration](configuration.md#cluster), [sharding](design/sharding.md)). The nodes
-speak TLS to each other, each with a certificate that names it (`Cluster.Tls`):
+speak TLS to each other, each with a certificate that names it (`Cluster.Tls`; nodes on
+different machines do not start without it, unless `Cluster.AllowUnencrypted` is set):
 `saltydb --issue-node-certificate <id> --ca cluster-ca --out <folder>` makes the cluster's own
 certificate authority once (`cluster-ca\ca.key` signs the certificate of a machine added later:
 keep it to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Copy each node's files to

@@ -30,8 +30,12 @@ user it was made for (see [Application tokens](#application-tokens)).
 * The configured administrator (`AdminUser`, `AdminPassword` or `AdminPasswordHash`) is created at its first login
   while the database has no administrator, and not again afterwards: once it is renamed,
   replaced or deleted, the configured password signs nobody in. Give it as `AdminPasswordHash`
-  (`saltydb --hash-password`), sealed, or in the environment: a clear `AdminPassword` in the
-  configuration file is refused at start, and one left after the first login is warned about.
+  (`saltydb --hash-password`), sealed, or in the environment. A clear `AdminPassword` in the
+  configuration file is taken too: the server hashes it when it starts and writes the file
+  again with `AdminPasswordHash` in its place, and does not start where it cannot write the
+  file ([configuration](configuration.md#a-password-in-clear-text-in-the-file)); the file held
+  the password until then, so change it after the first login. A sealed one left after the
+  first login is warned about.
 * A login with a name that is no user's takes the time of one with a wrong password (nothing
   tells a name that exists from one that does not), and the configured administrator's first
   password is compared in constant time.
@@ -236,7 +240,8 @@ it. `ADMIN` has every feature. The cube appears with the security objects.
 
 ### Password policy
 
-`Security.PasswordMinimumLength` refuses shorter passwords (REST `Users`, `AssignClientPassword`);
+`Security.PasswordMinimumLength` refuses shorter passwords (REST `Users`, `AssignClientPassword`,
+and an `AdminPassword` in clear text in the configuration file, which stops the start);
 it is 12 unless configured. `Security.PasswordDenyCommon` refuses the passwords tried first by
 anyone guessing, whatever their length; it is off unless configured. For a deployment under a
 password standard turn the deny list on, or better, sign users in through an
@@ -560,6 +565,43 @@ reads a portable key from a file, or with `-` from its input (a vault's command 
 Without a key the server works as before, and says at start which processes hold data-source
 passwords in clear. A key, once used, is kept: a new one leaves what was sealed with the old one
 unopenable (`--new-secret-key` does not overwrite a file).
+
+## Data at rest
+
+The server does not encrypt what it stores. A database's data folder (the transaction log, the
+checkpoints, the run files of large cubes, sandboxes, the audit log), a cluster node's consensus
+logs and snapshots, backups and the server event log are plain files: whoever reads the disk, or
+a copy of it, reads the data. This is by design, to keep the server simple: encryption of data
+at rest is the volume's.
+
+Keep the data folders, the backup folder and the log folder on an encrypted volume: BitLocker
+on Windows, LUKS (dm-crypt) on Linux, or the disk encryption of a cloud provider or of the
+storage itself (encrypted managed disks, self-encrypting drives). The server needs nothing set
+for it and does not check for it. Encrypt a backup as well when it is moved off the machine.
+A volume's encryption protects a disk that is taken, lost or thrown away, and a snapshot of it
+read elsewhere; it does not protect against an account of the running machine that may read
+the files, which the file permissions of the folders are for (the server's account and the
+machine's administrators only).
+
+What the server does protect in those files, whatever the volume:
+
+* users' passwords are stored as Argon2 hashes, never the passwords;
+* the passwords of processes' data sources are sealed with the server's key where it has one,
+  and the configuration's secrets and TLS private keys can be written sealed with it
+  ([secrets at rest](#secrets-at-rest)); that key is kept apart from the data;
+* the audit log is hash-chained, so a change to it shows (`saltydb --verify-audit-log`); it is
+  not encrypted.
+
+## Between the nodes of a cluster
+
+The nodes of a cluster send each other the cells, the model and forwarded requests. A cluster
+with a node on another machine does not start without TLS between its nodes (`Cluster.Tls`:
+both sides show a certificate that names their node, see
+[configuration](configuration.md#cluster)); `Cluster.AllowUnencrypted` lets one start without,
+for a network only the nodes reach, and the server then logs a warning at every start. A
+cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`) starts
+without either. Every connection between nodes proves the cluster's `Secret` first, with or
+without TLS.
 
 ## Not yet supported
 
