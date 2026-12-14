@@ -2770,7 +2770,12 @@ pub(crate) fn parse_body(body: &[u8]) -> R<Value> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Value::Object(Map::new()));
     }
-    serde_json::from_slice(body).map_err(|e| Reply::error(400, "248", format!("Invalid JSON: {e}")))
+    serde_json::from_slice(body).map_err(invalid_json)
+}
+
+/// A body that is not JSON, or not JSON throughout.
+pub(crate) fn invalid_json(e: serde_json::Error) -> Reply {
+    Reply::error(400, "248", format!("Invalid JSON: {e}"))
 }
 
 /// A JSON body read for a list in it that may be long (the cells of a
@@ -2946,10 +2951,9 @@ pub(crate) fn read_list(
         }
     }
     let mut state = State { each: &mut each, failed: None };
-    let invalid = |e: serde_json::Error| Reply::error(400, "248", format!("Invalid JSON: {e}"));
     let mut de = serde_json::Deserializer::from_slice(body);
-    let listed = de.deserialize_any(Top(&mut state, key, whole)).map_err(invalid)?;
-    de.end().map_err(invalid)?;
+    let listed = de.deserialize_any(Top(&mut state, key, whole)).map_err(invalid_json)?;
+    de.end().map_err(invalid_json)?;
     match state.failed {
         Some(e) => Err(e),
         None => Ok(listed),
