@@ -460,9 +460,11 @@ each node keeps its own logs) replaces the name by a stand-in made for the occas
 (`erased-` and ten random hex digits; nothing keeps the two together):
 
 * in the audit log, every file of it: the user of an entry, and the name where it stands alone in
-  its object name and description (any case of letters; not inside a longer name). The chain is
-  made again over the entries and checks whole with `--verify-audit-log`; a log whose chain is
-  already broken is not rewritten (that would make what was changed in it look whole). A copy
+  its description and, in the entries of users and refused requests, its object name (any case
+  of letters; not inside a longer name; a cube, dimension or process of the same name keeps its
+  own). The chain is made again over the entries and checks whole with `--verify-audit-log`; a
+  log whose chain is already broken is not rewritten (that would make what was changed in it
+  look whole), and one whose files cannot all be written again is left as it was. A copy
   of the log taken before (a backup, a log shipper's) still has the name and the old hashes; the
   last line written says how many entries were changed and from which entry the chain was made
   again, without the name.

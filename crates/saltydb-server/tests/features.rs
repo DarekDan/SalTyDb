@@ -4383,6 +4383,8 @@ fn a_deleted_users_name_can_be_forgotten() {
         json!({ "Name": "Props", "Dimensions@odata.bind": ["Dimensions('Area')", "Dimensions('Figure')"] }),
     );
     assert_eq!(a.status, 201, "{}", a.text);
+    // A dimension of the user's name keeps its own in the audit log.
+    assert_eq!(as_admin("POST", "Dimensions", json!({ "Name": "WREN" })).status, 201);
     let a = as_admin(
         "POST",
         "Users",
@@ -4414,7 +4416,8 @@ fn a_deleted_users_name_can_be_forgotten() {
     assert!(v["AuditLogEntries"].as_u64().unwrap() >= 4, "{v}");
     assert_eq!(v["Annotations"], 1, "{v}");
     let after = std::fs::read_to_string(&log).unwrap();
-    assert!(!after.to_lowercase().contains("wren"), "{after}");
+    assert_eq!(after.to_lowercase().matches("wren").count(), 1, "{after}");
+    assert!(after.contains("\"object_type\":\"Dimension\",\"object_name\":\"WREN\""), "{after}");
     assert!(after.contains(&format!("\"{stand_in}\"")), "{after}");
     assert!(after.contains("A deleted user's name replaced by"), "{after}");
     assert_eq!(after.lines().count(), before.lines().count() + 1);

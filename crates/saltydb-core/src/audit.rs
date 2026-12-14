@@ -311,18 +311,49 @@ impl<T: Numbered> Log<T> {
     /// were changed and the id of the first. A log whose chain is broken
     /// is not rewritten (that would make what was changed in it look
     /// whole). No entry is written meanwhile. A file without a change, and
-    /// none before it, is left as it was.
-    pub fn rewrite(&self, mut change: impl FnMut(&mut T) -> bool) -> std::io::Result<(usize, Option<u64>)> {
+    /// none before it, is left as it was. Every file is written aside
+    /// before any takes the place of its old one: a write that fails leaves
+    /// the log as it was (rather than its chain broken between a file
+    /// rewritten and the next).
+    pub fn rewrite(&self, change: impl FnMut(&mut T) -> bool) -> std::io::Result<(usize, Option<u64>)> {
         let mut w = self.out.lock();
         if let Some(mut out) = w.out.take() {
             out.flush()?;
         }
         verify(&self.path).map_err(|e| std::io::Error::other(format!("not rewritten: {e}")))?;
+        let mut made = Vec::new();
+        let written = self.write_rewritten(change, &mut made);
+        let (previous, changed, first) = match written {
+            Ok(done) => done,
+            Err(e) => {
+                for (aside, _) in &made {
+                    let _ = fs::remove_file(aside);
+                }
+                return Err(e);
+            }
+        };
+        for (aside, file) in made {
+            fs::rename(&aside, &file)?;
+        }
+        w.last = previous;
+        w.len = fs::metadata(&self.path).map_or(0, |m| m.len());
+        Ok((changed, first))
+    }
+
+    /// `rewrite`'s files, written aside (`made`: each beside the file it is
+    /// to replace): the chain's last hash, how many entries were changed and
+    /// the id of the first.
+    fn write_rewritten(
+        &self,
+        mut change: impl FnMut(&mut T) -> bool,
+        made: &mut Vec<(PathBuf, PathBuf)>,
+    ) -> std::io::Result<(String, usize, Option<u64>)> {
         let (mut previous, mut changed, mut first) = (String::new(), 0usize, None);
         for file in files_of(&self.path) {
             let Ok(f) = File::open(&file) else { continue };
-            let made = file.with_extension("ndjson.rewritten");
-            let mut out = BufWriter::with_capacity(1 << 16, File::create(&made)?);
+            let aside = file.with_extension("ndjson.rewritten");
+            let mut out = BufWriter::with_capacity(1 << 16, File::create(&aside)?);
+            made.push((aside.clone(), file.clone()));
             for line in BufReader::new(f).lines() {
                 let line = line?;
                 match serde_json::from_str::<T>(&line) {
@@ -346,16 +377,13 @@ impl<T: Numbered> Log<T> {
             let out = out.into_inner().map_err(|e| e.into_error())?;
             if first.is_none() {
                 drop(out);
-                fs::remove_file(&made)?;
+                made.pop();
+                fs::remove_file(&aside)?;
                 continue;
             }
             out.sync_all()?;
-            drop(out);
-            fs::rename(&made, &file)?;
         }
-        w.last = previous;
-        w.len = fs::metadata(&self.path).map_or(0, |m| m.len());
-        Ok((changed, first))
+        Ok((previous, changed, first))
     }
 
     /// The entries `keep` accepts, oldest first, from every file.
@@ -605,6 +633,46 @@ mod chain_tests {
         assert!(log.rewrite(|_| true).is_err());
         assert!(fs::read_to_string(&aside).unwrap().contains("Cube created 8"));
         assert_eq!(log.read(|e| e.user == "rowan").len(), 12);
+    }
+
+    /// A rewrite that cannot write its last file leaves every file as it
+    /// was: the chain still checks whole, the entries keep their user, and
+    /// nothing written aside is left behind.
+    #[test]
+    fn a_rewrite_that_fails_leaves_the_log_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let keeping = Keeping { max_bytes: 600, keep_days: 0 };
+        let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+        for n in 0..12 {
+            log.append(vec![entry(n)]);
+        }
+        let files = files_of(&path);
+        assert!(files.len() > 2, "{files:?}");
+        let before: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+        // (The current file's copy cannot be made: a folder is in its way.)
+        let blocked = path.with_extension("ndjson.rewritten");
+        fs::create_dir(&blocked).unwrap();
+        assert!(log
+            .rewrite(|e| {
+                e.user = "erased".into();
+                true
+            })
+            .is_err());
+        assert_eq!(verify(&path), Ok(12));
+        let after: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+        assert!(before == after, "a file was changed");
+        let aside: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".rewritten") && p.is_file())
+            .collect();
+        assert!(aside.is_empty(), "{aside:?}");
+        // Written on whole.
+        fs::remove_dir(&blocked).unwrap();
+        log.append(vec![entry(12)]);
+        assert_eq!(verify(&path), Ok(13));
     }
 
     /// Entries chain by hash across the files the log is put aside into and

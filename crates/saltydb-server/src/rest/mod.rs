@@ -2398,7 +2398,12 @@ fn forget_user(db: &mut dyn Backend, svc: &Services, body: &Value) -> R<Reply> {
             e.user.clone_from(&stand_in);
             hit = true;
         }
-        for text in [&mut e.object_name, &mut e.description] {
+        // The object name only where it names a user (a user's entries, a
+        // refused request's path): a cube, dimension or process of the same
+        // name keeps its own.
+        let names_user = matches!(e.object_type.as_str(), "User" | "Request");
+        let texts = if names_user { vec![&mut e.object_name, &mut e.description] } else { vec![&mut e.description] };
+        for text in texts {
             if let Some(new) = saltydb_core::audit::replace_name(text, name, &stand_in) {
                 *text = new;
                 hit = true;
