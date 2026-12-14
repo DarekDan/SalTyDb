@@ -170,6 +170,14 @@ impl Net {
                     match src.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            // (Read while the link was stalled, in a read begun
+                            // before: held until it is let go, as what comes after.)
+                            while net.stall[from][to].load(Ordering::SeqCst)
+                                && !net.stop.load(Ordering::Relaxed)
+                                && !net.cut[from][to].load(Ordering::SeqCst)
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
                             // (Read before the link was cut, written after: dropped.)
                             if net.cut[from][to].load(Ordering::SeqCst) || dst.write_all(&buf[..n]).is_err() {
                                 break;
