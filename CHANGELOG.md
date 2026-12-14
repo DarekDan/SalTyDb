@@ -12,6 +12,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Clusters: the count of pieces a large command's last piece gives no longer sizes a list before the pieces are looked for (a count of four billion asked for 32 GB at once, and the node stopped where that is not to be had): a last piece whose count is not its command's finds a piece missing.
 - `saltydb.ForgetUser`: an event log file the log's writer removed (`Logging.KeepDays`, as a day begins) while the files were rewritten no longer fails the request with its audit log and annotations already rewritten and a `.rewritten` copy left in the folder, and a file removed while it was read is not put back by its rewritten copy: both are passed over.
 - Clusters: `--issue-node-certificate` syncs the folder after each file it puts in place, and writes the node's copy of the authority's certificate whole and synced as the others (it was copied, not synced): a machine that lost power after the run could come back without a file the run had written.
+- Clusters: a node that asked another for the leaves beneath a cell refuses leaves that are not as wide as the cube (they were taken as they came), and a snapshot stream whose listed parts add up past any stream's length is refused when its list arrives (the positions wrapped round).
 
 ## 0.9.0-beta.24
 

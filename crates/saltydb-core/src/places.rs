@@ -161,6 +161,20 @@ impl LeafCells {
     pub fn into_pairs(self) -> Vec<(Vec<ElementId>, f64)> {
         self.iter().map(|(k, v)| (k.to_vec(), v)).collect()
     }
+
+    /// [`Self::into_pairs`] of leaves another node answered with, for a
+    /// cube of `width` dimensions: places of another width are refused by
+    /// the node that asked (they were taken as they came, and spread over
+    /// as cells of the cube).
+    pub fn into_pairs_of(self, width: usize) -> Result<Vec<(Vec<ElementId>, f64)>> {
+        if !self.is_empty() && self.places.width() != width {
+            return Err(Error::Remote(format!(
+                "leaves of {} coordinates answered for a cube of {width} dimensions",
+                self.places.width()
+            )));
+        }
+        Ok(self.into_pairs())
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +205,19 @@ mod tests {
         assert_eq!(back.into_pairs(), leaves);
         assert!(LeafCells::of(&leaves, 3).is_err());
         assert!(serde_json::from_str::<LeafCells>(r#"{"places":{"width":2,"ids":[1,2]},"values":[1.0,2.0]}"#).is_err());
+    }
+
+    /// Regression (security L13): leaves another node answered with were
+    /// taken at whatever width they came. The node that asked refuses
+    /// those that are not as wide as its cube; none at all are none of any
+    /// width.
+    #[test]
+    fn leaves_of_another_width_than_the_cube_are_refused() {
+        let wide = r#"{"places":{"width":1,"ids":[1,2]},"values":[1.0,2.0]}"#;
+        let leaves = || serde_json::from_str::<LeafCells>(wide).unwrap();
+        assert_eq!(leaves().into_pairs_of(1).unwrap(), vec![(vec![1], 1.0), (vec![2], 2.0)]);
+        let refused = leaves().into_pairs_of(2).unwrap_err().to_string();
+        assert!(refused.contains("leaves of 1 coordinates answered for a cube of 2 dimensions"), "{refused}");
+        assert!(LeafCells::default().into_pairs_of(2).unwrap().is_empty());
     }
 }

@@ -163,8 +163,14 @@ impl Receiving {
             for (path, len) in
                 saltydb_core::snapshot_stream_parts(&self.list, &self.dir).map_err(std::io::Error::other)?
             {
+                // (Lengths that do not add up to a stream's are no list of
+                // parts: the positions after them wrapped round.)
+                let Some(end) = start.checked_add(len) else {
+                    let long = "a snapshot whose parts are longer than any stream";
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, long));
+                };
                 self.files.push((File::from_std(std::fs::File::create(path)?), start, len));
-                start += len;
+                start = end;
             }
         }
         Ok(())
@@ -488,6 +494,50 @@ mod tests {
         send(&other, &to, &to_parts, 9_000);
         assert!(std::fs::read(&to).unwrap() == other);
         assert!(!to_parts.exists());
+    }
+
+    /// Regression (security L13): a snapshot stream whose list gives its
+    /// parts lengths that add up past any stream's (the sums wrapped
+    /// round, or stopped a debug build) is refused when its list has
+    /// arrived.
+    #[test]
+    fn a_stream_whose_parts_are_longer_than_any_stream_is_refused() {
+        use tokio::io::AsyncWriteExt;
+        let checked = |mut bytes: Vec<u8>| {
+            let crc = crc32fast::hash(&bytes);
+            bytes.extend_from_slice(&crc.to_le_bytes());
+            bytes
+        };
+        let stream = |lengths: &[u64]| {
+            let mut list = (lengths.len() as u32).to_le_bytes().to_vec();
+            for len in lengths {
+                list.push(0);
+                list.extend_from_slice(&0u64.to_le_bytes());
+                list.extend_from_slice(&len.to_le_bytes());
+            }
+            let list = checked(list);
+            let mut head = b"SDSNAP1\0".to_vec();
+            head.extend_from_slice(&0u64.to_le_bytes());
+            head.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            let mut stream = checked(head);
+            stream.extend_from_slice(&list);
+            stream
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let receive = |name: &str, stream: &[u8]| {
+            let (to, parts) = (dir.path().join(name), dir.path().join(format!("{name}.parts")));
+            rt.block_on(async {
+                let mut data = SnapshotData::receive(&to, &parts).unwrap();
+                data.write_all(stream).await?;
+                data.shutdown().await
+            })
+            .map(|()| std::fs::read_dir(&parts).unwrap().count())
+        };
+        assert_eq!(receive("fits", &stream(&[3, 0, u64::MAX / 2])).unwrap(), 3);
+        let refused = receive("wraps", &stream(&[u64::MAX / 2, 5, u64::MAX / 2 + 100])).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("longer than any stream"), "{refused}");
     }
 
     /// Files read as one give the bytes of each in turn, from any position
