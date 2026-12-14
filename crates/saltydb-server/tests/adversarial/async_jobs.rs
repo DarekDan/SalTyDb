@@ -1086,6 +1086,48 @@ fn a_user_at_their_share_of_requests_can_cancel_their_own_jobs() {
     }
 }
 
+/// The bodies of one user's requests are held to their share together
+/// (`UserRequestBodiesMemoryMb`, security M7): requests answered later
+/// wait for the user's turn with their bodies and without a connection, as
+/// many as there may be jobs, and each body may be as large as a body may
+/// be. One that would pass the share is refused as it arrives, answered
+/// later or not; a small one, and another user's, are taken as before; and
+/// the share is free again when the requests have ended.
+#[test]
+fn a_users_waiting_requests_hold_their_bodies_within_the_users_share() {
+    let (s, gate, admin) = secured_with_gate(|c| {
+        c.server.max_requests_per_user = 1;
+        c.server.max_request_bytes = 1 << 20;
+        c.server.user_request_bodies_memory_mb = 1;
+    });
+    let bo = add_user(&s, "bo", true);
+    let bo = [("Authorization", bo.as_str())];
+    // (A query with 400 KiB of spaces after it: two fit in the megabyte.)
+    let large =
+        json!({ "MDX": format!("SELECT {{[A].[A].[a]}} ON 0 FROM [C] WHERE ([M].[M].[v]){}", " ".repeat(400 << 10)) });
+    // The user's one turn is taken; two more requests wait behind it with their bodies.
+    let first = later(&s, "POST", RUN_GATE, &bo, &json!({}));
+    gate.entered();
+    let waiting: Vec<String> = (0..2).map(|_| later(&s, "POST", "ExecuteMDX", &bo, &large)).collect();
+    for headers in [vec![LATER, bo[0]], vec![bo[0]]] {
+        let refused = call(&s, "POST", "ExecuteMDX", &headers, &large);
+        assert_eq!((refused.status, refused.code()), (503, "278"), "{}", refused.text);
+        assert!(refused.text.contains("UserRequestBodiesMemoryMb"), "{}", refused.text);
+        assert_eq!(refused.header("Location"), None);
+    }
+    let small = later(&s, "POST", "ExecuteMDX", &bo, &json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C]" }));
+    let other = call(&s, "POST", "ExecuteMDX", &[("Authorization", &admin)], &large);
+    assert_eq!(other.status, 201, "another user's request was held back: {}", other.text);
+    gate.open();
+    assert_eq!(json_result(&s, &first, &bo).status, 200);
+    for job in waiting.iter().chain([&small]) {
+        let a = json_result(&s, job, &bo);
+        assert!(a.status < 300, "{} {}", a.status, a.text);
+    }
+    let again = call(&s, "POST", "ExecuteMDX", &bo, &large);
+    assert_eq!(again.status, 201, "{}", again.text);
+}
+
 // ---------------------------------------------------------------------------
 // The table of jobs: its limits and what it lets go
 // ---------------------------------------------------------------------------

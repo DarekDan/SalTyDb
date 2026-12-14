@@ -406,6 +406,11 @@ pub struct ServerConfig {
     /// Most requests one user runs at once in a database with security;
     /// the user's others wait for one of them to end. 0: no limit.
     pub max_requests_per_user: usize,
+    /// Most memory, in MB, the bodies of one user's requests hold together
+    /// in a database with security, those still arriving, waiting for
+    /// their turn and running; a body that would pass it is refused. One
+    /// body of `max_request_bytes` always fits. 0: no limit.
+    pub user_request_bodies_memory_mb: usize,
     /// Origins (`https://tools.example.com`) whose pages may send requests
     /// that change something, beside the server's own. A browser names the
     /// page a request comes from (`Origin`); one from another site is
@@ -501,6 +506,7 @@ impl Default for ServerConfig {
             queries_memory_mb: 16384,
             user_queries_memory_mb: 8192,
             max_requests_per_user: 64,
+            user_request_bodies_memory_mb: 4096,
             cache_memory_mb: 4096,
             rule_set_cache_mb: None,
             statement_set_cache_mb: None,

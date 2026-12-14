@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use axum::body::{to_bytes, Body as AxumBody};
+use axum::body::Body as AxumBody;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::Router;
@@ -199,6 +199,9 @@ pub struct Registry {
     pub(crate) write_threads: Arc<tokio::sync::Semaphore>,
     /// Requests each user runs at once (`Server.MaxRequestsPerUser`).
     users: Arc<UserLines>,
+    /// What each user's request bodies hold together
+    /// (`Server.UserRequestBodiesMemoryMb`).
+    bodies: Arc<bodies::BodyBudget>,
 }
 
 impl Registry {
@@ -294,6 +297,10 @@ impl Registry {
             admission: Arc::new(crate::admission::Admission::new(config.server.read_priority)),
             write_threads: Arc::new(tokio::sync::Semaphore::new(write_threads(config.server.request_threads))),
             users: Arc::new(UserLines::new(config.server.max_requests_per_user)),
+            bodies: Arc::new(bodies::BodyBudget::new(
+                config.server.user_request_bodies_memory_mb,
+                config.server.max_request_bytes,
+            )),
         })
         .inspect(|registry| {
             follow_databases(registry, config.server.rule_set_cache_mb, config.server.statement_set_cache_mb);
@@ -536,6 +543,9 @@ struct Work {
     body: axum::body::Bytes,
     /// A document's content, received into a file (see `contents::upload_file`).
     upload: Option<Upload>,
+    /// The body's share of what its user's bodies may hold together, kept
+    /// for as long as the request is (see `bodies`).
+    _held: bodies::BodyHold,
     max_batch: usize,
     batch_parallel: Option<bool>,
     identity: crate::auth::Identity,
@@ -737,6 +747,10 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 };
                 // A document's content goes to a file as it arrives (not
                 // held in memory, not bound by `MaxRequestBytes`).
+                // (The body counts against what its user's bodies may hold
+                // together as it arrives, and until its request has ended.)
+                let secured = hosted.db.config().security.mode != saltydb_core::SecurityMode::None;
+                let mut held = registry.bodies.hold(hosted.db.name(), &identity.user, secured);
                 let (body, upload) = match crate::contents::upload_file(&hosted.db, &method, resource) {
                     Some(file) => {
                         let upload = Upload(file);
@@ -757,8 +771,21 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         }
                         (axum::body::Bytes::new(), Some(upload))
                     }
-                    None => match receive(body, registry.max_request_bytes, registry.body_idle).await {
+                    None => match receive(body, registry.max_request_bytes, registry.body_idle, &mut held).await {
                         Ok(b) => (b, None),
+                        Err(Receive::OverBudget) => {
+                            // (The rest of the body is not read: see `closing`.)
+                            return log_response(
+                                closing(response_of(Reply::error(
+                                    503,
+                                    "278",
+                                    "The bodies of this user's requests that wait or run hold as much memory as they may together (Server.UserRequestBodiesMemoryMb): send it again when some have ended.",
+                                ))),
+                                &method,
+                                &raw_path,
+                                &access,
+                            );
+                        }
                         Err(Receive::Stalled) => {
                             return log_response(closing(response_of(stalled())), &method, &raw_path, &access)
                         }
@@ -793,6 +820,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         content_type: headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(String::from),
                         body,
                         upload,
+                        _held: held,
                         max_batch: registry.max_batch_requests,
                         batch_parallel: prefers_batch(&headers),
                         identity,
@@ -890,18 +918,23 @@ async fn next_frame(body: &mut AxumBody, idle: Option<Duration>) -> std::io::Res
 enum Receive {
     TooLarge,
     Stalled,
+    /// Its user's bodies would hold more than they may together.
+    OverBudget,
 }
 
-/// A request's body, whole, of `limit` bytes at most.
-async fn receive(body: AxumBody, limit: usize, idle: Option<Duration>) -> Result<axum::body::Bytes, Receive> {
-    let Some(idle) = idle else {
-        return to_bytes(body, limit).await.map_err(|_| Receive::TooLarge);
-    };
+/// A request's body, whole, of `limit` bytes at most, counted against
+/// what its user's bodies may hold together as it arrives (`held`).
+async fn receive(
+    body: AxumBody,
+    limit: usize,
+    idle: Option<Duration>,
+    held: &mut bodies::BodyHold,
+) -> Result<axum::body::Bytes, Receive> {
     let mut body = body;
     let mut first: Option<axum::body::Bytes> = None;
     let mut all: Vec<u8> = Vec::new();
     loop {
-        let frame = match next_frame(&mut body, Some(idle)).await {
+        let frame = match next_frame(&mut body, idle).await {
             Err(_) => return Err(Receive::Stalled),
             Ok(None) => break,
             // (A connection that broke: as before, the body is not one.)
@@ -909,8 +942,12 @@ async fn receive(body: AxumBody, limit: usize, idle: Option<Duration>) -> Result
             Ok(Some(Ok(f))) => f,
         };
         let Ok(data) = frame.into_data() else { continue };
-        if all.len() + first.as_ref().map_or(0, |f| f.len()) + data.len() > limit {
+        let total = all.len() + first.as_ref().map_or(0, |f| f.len()) + data.len();
+        if total > limit {
             return Err(Receive::TooLarge);
+        }
+        if !held.grow_to(total) {
+            return Err(Receive::OverBudget);
         }
         // (Most bodies arrive in one piece, which is kept as it came.)
         match first.take() {
@@ -2044,6 +2081,8 @@ impl AsyncJobs {
         }
     }
 }
+
+mod bodies;
 
 #[cfg(test)]
 mod budget_tests;

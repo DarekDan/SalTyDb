@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Fixed
+
+- Security (M7): the bodies of one user's requests are held to `Server.UserRequestBodiesMemoryMb` together (4096) in a database with security. A body was taken in whole, up to `MaxRequestBytes` (64 MiB), before its request waited for its user's turn (`MaxRequestsPerUser`), so one user's waiting requests held as many bodies as there were connections (10,000) or requests answered later (`Prefer: respond-async`: 10,000 a database, over a single connection) and the server ended when memory ran out. A body that would pass the limit now gets `503` (code 278) as it arrives; bodies of 64 KiB or less are not counted.
+
 ## 0.9.0-beta.24
 
 ### Changed
