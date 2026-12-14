@@ -33,7 +33,6 @@ pub struct NativeView {
     pub suppress_empty_rows: bool,
     pub format_string: String,
     /// What the view gives as a process's data source.
-    #[serde(default)]
     pub extract: ViewExtract,
 }
 
@@ -51,7 +50,6 @@ pub struct ViewExtract {
     pub skip_rule_values: bool,
     /// Leaves out strings stored at consolidated coordinates (given
     /// otherwise, also when consolidated cells are left out).
-    #[serde(default)]
     pub skip_consolidated_strings: bool,
 }
 

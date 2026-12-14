@@ -346,13 +346,8 @@ fn cells_of_a_transaction_are_kept_by_a_node_that_has_the_rules_first() {
     for lock in [false, true] {
         let mut lead = Lead::new();
         let named = |at: [&str; 2], v: f64| (at.iter().map(|s| s.to_string()).collect(), CellValue::Number(v));
-        let writes = vec![saltydb_core::ops::NamedCells {
-            cube: "C".into(),
-            cells: vec![named(["a", "v"], 5.0), named(["b", "v"], 7.0), named(["c", "w"], 2.5)],
-            add: false,
-            meant: Vec::new(),
-            coords: Vec::new(),
-        }];
+        let cells = vec![named(["a", "v"], 5.0), named(["b", "v"], 7.0), named(["c", "w"], 2.5)];
+        let writes = vec![named_cells(&lead.db, "C", cells)];
         for ops in [
             vec![Op::PrepareTx { txid: "t1".into(), shard: 0, writes }],
             vec![Op::CommitTx { txid: "t1".into(), shard: 0 }],
@@ -421,4 +416,53 @@ fn cells_at_an_element_made_a_total_since_are_left_out_alone() {
         assert_eq!(cell(&node, "C", &at), cell(&lead.db, "C", &at), "{at:?}");
     }
     assert_eq!(num(&node, "C", &["Tot", "v"]), num(&lead.db, "C", &["Tot", "v"]));
+}
+
+/// Cell writes of `cube` by names, with what each name meant in `db`
+/// (leaves of the dimensions' own hierarchy), as a node that prepares a
+/// transaction over shards sends them.
+fn named_cells(db: &Db, cube: &str, cells: Vec<(Vec<String>, CellValue)>) -> saltydb_core::ops::NamedCells {
+    let at = |names: &[String]| ids(db, cube, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    let coords: Vec<Vec<saltydb_core::ElementId>> = cells.iter().map(|(names, _)| at(names)).collect();
+    let mut meant: Vec<Vec<saltydb_core::ops::AddressedElement>> = vec![Vec::new(); coords[0].len()];
+    for ((names, _), ids) in cells.iter().zip(&coords) {
+        for (k, (name, &id)) in names.iter().zip(ids).enumerate() {
+            if !meant[k].iter().any(|e| e.id == id) {
+                meant[k].push(saltydb_core::ops::AddressedElement {
+                    id,
+                    name: name.clone(),
+                    element_type: saltydb_core::ElementType::Numeric,
+                    hierarchy: None,
+                });
+            }
+        }
+    }
+    saltydb_core::ops::NamedCells { cube: cube.into(), cells, add: false, meant, coords }
+}
+
+/// The writes of a transaction over shards that do not say what their names
+/// meant (no list of elements, no places of cells) are left out on commit,
+/// as on every replica: names alone are not looked up. (They were looked
+/// up in any hierarchy, a way kept for writes logged before the lists.)
+#[test]
+fn writes_that_do_not_say_what_their_names_meant_are_left_out() {
+    for bare in [false, true] {
+        let mut lead = Lead::new();
+        let named = |at: [&str; 2], v: f64| (at.iter().map(|s| s.to_string()).collect(), CellValue::Number(v));
+        let mut writes = named_cells(&lead.db, "C", vec![named(["a", "v"], 5.0), named(["b", "w"], 7.0)]);
+        if bare {
+            writes.meant.clear();
+            writes.coords.clear();
+        }
+        for ops in [
+            vec![Op::PrepareTx { txid: "t1".into(), shard: 0, writes: vec![writes.clone()] }],
+            vec![Op::CommitTx { txid: "t1".into(), shard: 0 }],
+        ] {
+            let write = ShardWrite { catalog_lsn: lead.db.last_lsn(), incarnations: Vec::new() };
+            let (lsn, at) = (lead.db.applied_lsn(Some(0)) + 1, lead.tick());
+            lead.db.apply_shard_entry(0, lsn, at, &write, &ops).unwrap().unwrap();
+        }
+        let held = lead.db.model().cube("C").unwrap().stored_cells_page(0, 100).unwrap().len();
+        assert_eq!(held, if bare { 0 } else { 2 }, "bare {bare}");
+    }
 }

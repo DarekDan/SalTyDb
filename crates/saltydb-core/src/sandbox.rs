@@ -121,7 +121,6 @@ pub struct SandboxSnapshot {
     pub shared_with: Vec<String>,
     /// The changed cells per cube (each cell once, with its latest value).
     pub cubes: Vec<(String, Vec<CellWrite>)>,
-    #[serde(default)]
     pub revision: u64,
 }
 
