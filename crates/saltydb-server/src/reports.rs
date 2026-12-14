@@ -975,6 +975,21 @@ mod tests {
         assert!(Reporter::new(&quiet).unwrap().fault("t", "five", "").is_none());
     }
 
+    /// Regression: a report's recent events were read from the event log
+    /// file changed last, which a day's file ForgetUser wrote again (or the
+    /// copy it writes beside one) could be, not the newest day's.
+    #[test]
+    fn recent_events_are_read_from_the_newest_days_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("saltydb-events.ndjson.2026-12-01");
+        std::fs::write(dir.path().join("saltydb-events.ndjson.2026-12-02"), "today\n").unwrap();
+        std::fs::write(&older, "yesterday\n").unwrap();
+        std::fs::write(dir.path().join("saltydb-events.ndjson.2026-12-02.rewritten"), "copy\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&older).unwrap().set_modified(later).unwrap();
+        assert_eq!(log_tail(dir.path(), 10, |_| true), ["today"]);
+    }
+
     #[test]
     fn a_run_that_was_not_stopped_is_reported_by_the_next() {
         let dir = tempfile::tempdir().unwrap();
