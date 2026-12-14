@@ -79,6 +79,13 @@ const MAX: usize = IDS.len();
 struct Net {
     cut: [[AtomicBool; MAX]; MAX],
     stall: [[AtomicBool; MAX]; MAX],
+    /// The nodes running: a connection to one that is not is refused at
+    /// once, as by the port of a stopped process. (Passed on to the closed
+    /// port it took the relay's whole wait for the connection on Windows,
+    /// where a refused connection on loopback takes two seconds: each
+    /// request to a node just stopped hung for a second, a node's restarts
+    /// a second apart kept its group's requests failing in step with them.)
+    up: [AtomicBool; MAX],
     /// Connections open through the relay that begin or end at a node.
     live: [AtomicUsize; MAX],
     stop: AtomicBool,
@@ -147,6 +154,9 @@ impl Net {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        if !self.up[to].load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(mut server) = TcpStream::connect_timeout(&([127, 0, 0, 1], target).into(), Duration::from_secs(1))
         else {
             return;
@@ -200,6 +210,7 @@ impl Net {
 
 struct Node {
     me: usize,
+    net: Arc<Net>,
     registry: Arc<Registry>,
     http: String,
     server: tokio::task::JoinHandle<()>,
@@ -232,6 +243,9 @@ impl Node {
     fn halt(&self) {
         self.server.abort();
         self.registry.shutdown();
+        // (Once stopped: a node stopping still takes its peers' connections
+        // while it waits for its work to end.)
+        self.net.up[self.me].store(false, Ordering::SeqCst);
     }
 
     /// A request: (0, error) when the connection broke.
@@ -456,6 +470,7 @@ impl Fleet {
                 Err(e) => panic!("cannot start cluster node: {e}"),
             }
         }
+        self.net.up[me].store(true, Ordering::SeqCst);
         let port = self.http_ports[me];
         let deadline = Instant::now() + Duration::from_secs(10);
         let listener = loop {
@@ -473,6 +488,7 @@ impl Fleet {
         });
         let node = Arc::new(Node {
             me,
+            net: self.net.clone(),
             registry,
             http: format!("http://127.0.0.1:{port}/api/v1"),
             server,
