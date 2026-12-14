@@ -454,31 +454,39 @@ impl Staged {
             return StateMachine::apply_one(db, group, index, None);
         }
         // The last piece: the command, as its entry would have held it.
-        let dir = if open_dir.exists() { &open_dir } else { &done_dir };
-        // (Read from the files one after another: the command is not
-        // held as its bytes beside itself.)
-        let mut files = Vec::with_capacity(part.of as usize - 1);
+        let mut dir = if open_dir.exists() { &open_dir } else { &done_dir };
         // (A command still coming has had every piece before its last
         // applied: its last is proposed only once they all were. One of them
         // missing here is this node's storage, not the command: refused
         // here, the command would be applied on the other replicas only.)
         let still_coming = dir == &open_dir && self.open(&mut held).contains(&key);
-        for seq in 0..part.of - 1 {
-            match File::open(piece(dir, seq)) {
-                Ok(f) => files.push(f),
-                Err(e) if still_coming => {
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!("piece {seq} of a large command is missing from {}: {e}", dir.display()),
-                    ))
-                }
-                Err(_) => {
-                    return refuse(
-                        "the transaction was given up: the pieces before its last did not all arrive in time",
-                    )
-                }
+        // (Looked for one by one, no room made by the count the entry
+        // gives: a count that is not the command's own finds a piece
+        // missing.)
+        if let Some(seq) = (0..part.of - 1).find(|seq| !piece(dir, *seq).is_file()) {
+            if still_coming {
+                let lost = format!("piece {seq} of a large command is missing from {}", dir.display());
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, lost));
+            }
+            return refuse("the transaction was given up: the pieces before its last did not all arrive in time");
+        }
+        // Marked as done before the command is applied, not after: a node
+        // that stopped between the two had the command in its database and
+        // its pieces still as a command coming, and built no snapshot until
+        // an entry an hour later dropped them (an idle group: never). Stopped
+        // after this, it is given the last piece again and finds the others
+        // here. (The pieces' files not open yet: a folder with open files is
+        // not renamed on Windows.)
+        if dir == &open_dir {
+            let _ = std::fs::remove_dir_all(&done_dir);
+            if std::fs::rename(&open_dir, &done_dir).is_ok() {
+                sync_dir(&self.dir)?;
+                dir = &done_dir;
             }
         }
+        // (Read from the files one after another: the command is not
+        // held as its bytes beside itself.)
+        let files = (0..part.of - 1).map(|seq| File::open(piece(dir, seq))).collect::<std::io::Result<Vec<_>>>()?;
         struct InTurn<'a>(std::vec::IntoIter<File>, Option<File>, &'a [u8]);
         impl Read for InTurn<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -495,10 +503,16 @@ impl Staged {
             }
         }
         let pieces = BufReader::with_capacity(1 << 16, InTurn(files.into_iter(), None, &part.bytes.0));
-        let Ok(cmd) = ciborium::from_reader::<Cmd, _>(pieces) else {
-            return refuse("the pieces of a command do not make it up");
+        let cmd = ciborium::from_reader::<Cmd, _>(pieces);
+        let reply = match &cmd {
+            Ok(cmd) => StateMachine::apply_one(db, group, index, Some(cmd))?,
+            Err(_) => refuse("the pieces of a command do not make it up")?,
         };
-        let reply = StateMachine::apply_one(db, group, index, Some(&cmd))?;
+        #[cfg(test)]
+        if staged_tests::STOPS_AFTER_APPLYING.with(|s| s.get()) {
+            return Err(io("stopped"));
+        }
+        // (Not renamed above, held by another program a moment: once more.)
         if open_dir.exists() {
             let _ = std::fs::remove_dir_all(&done_dir);
             let _ = std::fs::rename(&open_dir, &done_dir);
@@ -1691,6 +1705,9 @@ impl LogStore {
 pub fn members(ids: &[NodeId]) -> BTreeMap<NodeId, BasicNode> {
     ids.iter().map(|id| (*id, BasicNode::default())).collect()
 }
+
+#[cfg(test)]
+mod staged_tests;
 
 #[cfg(test)]
 mod tests {
