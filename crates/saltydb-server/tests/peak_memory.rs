@@ -743,3 +743,41 @@ fn a_large_commands_pieces_are_held_a_few_at_a_time() {
         .collect();
     measure("a write of cells", &|| command(vec![Op::WriteCells { cube: "C".into(), cells: cells.clone() }]));
 }
+
+/// A write of cells is read update by update as its body comes: the whole
+/// body was a tree of values first (15 to 20 times its text), held until
+/// every cell was resolved.
+#[test]
+fn cell_updates_are_read_as_they_come() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (A cube of its own: the others' log entries are counted elsewhere.)
+    let cube = json!({ "Name": "U", "Dimensions@odata.bind": ["Dimensions('D')", "Dimensions('M')"] });
+    assert_eq!(send("POST", api, "Cubes", Some(cube)).0, 201);
+    let updates: Vec<Value> = (0..ELEMENTS)
+        .flat_map(|i| {
+            ["m1", "m2"].map(|m| json!({ "Tuple": [format!("Element number {i}"), m], "Value": (i % 97) as f64 + 0.5 }))
+        })
+        .collect();
+    let body = json!({ "Updates": updates }).to_string();
+    let (_, tree) = least_peak(|| serde_json::from_slice::<Value>(body.as_bytes()).unwrap());
+    let headers = [("Content-Type", "application/json")];
+    let url = format!("{api}/Cubes('U')/tm1.UpdateCells");
+    let (status, peak) =
+        least_peak(|| http::send("POST", &url, &headers, Some(body.as_bytes())).unwrap().status().as_u16());
+    assert_eq!(status, 204);
+    let (_, v) = json_of(
+        "POST",
+        api,
+        "ExecuteMDX?$expand=Cells($select=Value)",
+        Some(json!({ "MDX": "SELECT {[M].[M].[m2]} ON 0, {[D].[D].[Element number 98]} ON 1 FROM [U]" })),
+    );
+    assert_eq!(v["Cells"][0]["Value"], json!(1.5), "{v}");
+    println!(
+        "10,000 cell updates ({:.2} MB): peak {:.2} MB (the body as a tree: {:.2} MB)",
+        body.len() as f64 / MB,
+        peak as f64 / MB,
+        tree as f64 / MB
+    );
+    assert!(peak < tree / 2, "{peak} bytes held to write cells whose body is a tree of {tree}");
+}

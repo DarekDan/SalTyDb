@@ -1786,6 +1786,15 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         }),
         ("GET", Target2::Entity(node)) if !count_only => get_entity(&model, node, &call),
         ("POST", Target2::Collection { parent, name }) => post_create(db, parent, &name, &call),
+        // Cell updates: read as they come, not as a tree of the whole body.
+        ("POST", Target2::Action { parent: Node::Cellset(cs), name })
+            if crate::compat::unqualify(&name).as_deref() == Some("updatecells") =>
+        {
+            crate::mdx::update_cellset(db, svc, &cs, req.body)
+        }
+        ("POST", Target2::Action { parent: Node::Cube(cube, _), name }) if updates_cells(&name) => {
+            update_cells(db, &model, &cube, &name, req.body)
+        }
         // A bulk load of cells: a binary body, not JSON.
         ("POST", Target2::Action { parent: Node::Cube(cube, _), name })
             if name.eq_ignore_ascii_case("saltydb.LoadCells") =>
@@ -1865,8 +1874,7 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
         }
         // `[{"Ordinal": n, "Value": v}, ...]`
         ("PATCH", Target2::Collection { parent: Some(Node::Cellset(cs)), name }) if name == "Cells" => {
-            let body = parse_body(req.body)?;
-            crate::mdx::patch_cellset(db, svc, &cs, &json!({ "Updates": body }))
+            crate::mdx::patch_cellset(db, svc, &cs, crate::mdx::CellsetUpdates::Patch(req.body))
         }
         // One cell by its ordinal: `{"Value": v}`.
         ("PATCH", Target2::Entity(Node::Cell(cs, i))) => {
@@ -1883,7 +1891,12 @@ fn dispatch_resource(db: &mut dyn Backend, svc: &Services, req: &Request) -> R<R
             }
             // (No value, or null, empties the cell.)
             let v = fields.get("Value").cloned().unwrap_or(Value::Null);
-            crate::mdx::patch_cellset(db, svc, &cs, &json!({ "Updates": [{ "Ordinal": i, "Value": v }] }))
+            crate::mdx::patch_cellset(
+                db,
+                svc,
+                &cs,
+                crate::mdx::CellsetUpdates::One(json!({ "Ordinal": i, "Value": v })),
+            )
         }
         ("PATCH", Target2::Entity(node @ Node::Hierarchy(..))) => patch_hierarchy(db, &model, node, &call),
         ("PATCH", Target2::Entity(node)) => patch_entity(db, &model, node, &call),
@@ -2588,6 +2601,189 @@ pub(crate) fn parse_body(body: &[u8]) -> R<Value> {
     serde_json::from_slice(body).map_err(|e| Reply::error(400, "248", format!("Invalid JSON: {e}")))
 }
 
+/// A JSON body read for a list in it that may be long (the cells of a
+/// write), without a tree of the whole body: each element of the list is
+/// handed over as a tree of its own as it is read (see [`read_list`]).
+pub(crate) enum Listed {
+    /// The body is an object: the list under the key was there (an array).
+    Under,
+    /// The body is an array: it was the list.
+    Whole,
+    /// Anything else, as a tree (an object whose key holds no array has
+    /// the key's value in it; one without the key, the whole object).
+    Other(Value),
+}
+
+/// What [`read_list`] hands over: a list begins (`None`: from here on the
+/// elements are of this list, any before it no longer count; a key given
+/// twice counts the last time, as a tree of the body did), or its next
+/// element.
+pub(crate) type ListEvent = Option<Value>;
+
+/// Reads a JSON body for the list under `key` of its top object (or the
+/// body itself when it is an array and `whole` allows that; no key: the
+/// body as an array only), handing each
+/// element to `each` as it is read: a body of a million cells is not held
+/// as a tree of 15 to 20 times its bytes. Strict JSON, as [`parse_body`]:
+/// a body that is not JSON is refused as such whatever `each` said; the
+/// first error `each` gives is returned otherwise, and `each` is not called
+/// after it (the rest is still read). Other values are read as trees and
+/// let go of.
+pub(crate) fn read_list(
+    body: &[u8],
+    key: Option<&str>,
+    whole: bool,
+    mut each: impl FnMut(ListEvent) -> R<()>,
+) -> R<Listed> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde::Deserialize;
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Listed::Other(Value::Object(Map::new())));
+    }
+    struct State<'f> {
+        each: &'f mut dyn FnMut(ListEvent) -> R<()>,
+        failed: Option<Reply>,
+    }
+    impl State<'_> {
+        fn begin(&mut self) {
+            self.failed = None;
+            self.hand(None);
+        }
+        fn hand(&mut self, event: ListEvent) {
+            if self.failed.is_none() {
+                if let Err(e) = (self.each)(event) {
+                    self.failed = Some(e);
+                }
+            }
+        }
+    }
+    /// A list's elements, each read as a tree and handed over.
+    struct Elements<'s, 'f>(&'s mut State<'f>);
+    impl<'de> Visitor<'de> for Elements<'_, '_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            self.0.begin();
+            while let Some(v) = seq.next_element::<Value>()? {
+                self.0.hand(Some(v));
+            }
+            Ok(())
+        }
+    }
+    /// A value under the key: a list, or anything else as a tree.
+    struct Under<'s, 'f>(&'s mut State<'f>);
+    impl<'de> DeserializeSeed<'de> for Under<'_, '_> {
+        type Value = Option<Value>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<Value>, D::Error> {
+            d.deserialize_any(Either(self.0))
+        }
+    }
+    struct Either<'s, 'f>(&'s mut State<'f>);
+    impl<'de> Visitor<'de> for Either<'_, '_> {
+        type Value = Option<Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a value")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<Value>, A::Error> {
+            Elements(self.0).visit_seq(seq).map(|()| None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<Value>, A::Error> {
+            Value::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Option<Value>, E> {
+            Ok(Some(Value::Bool(v)))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Option<Value>, E> {
+            Ok(Some(Value::from(v)))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Option<Value>, E> {
+            Ok(Some(Value::from(v)))
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Option<Value>, E> {
+            Ok(Some(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Option<Value>, E> {
+            Ok(Some(Value::String(v.to_string())))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Option<Value>, E> {
+            Ok(Some(Value::String(v)))
+        }
+        fn visit_unit<E>(self) -> Result<Option<Value>, E> {
+            Ok(Some(Value::Null))
+        }
+    }
+    /// The top of the body.
+    struct Top<'s, 'f, 'k>(&'s mut State<'f>, Option<&'k str>, bool);
+    impl<'de> Visitor<'de> for Top<'_, '_, '_> {
+        type Value = Listed;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Listed, A::Error> {
+            let Top(state, key, _) = self;
+            let mut rest = Map::new();
+            let mut listed = false;
+            while let Some(k) = map.next_key::<String>()? {
+                if Some(k.as_str()) == key {
+                    match map.next_value_seed(Under(state))? {
+                        None => {
+                            listed = true;
+                            rest.shift_remove(&k);
+                        }
+                        Some(v) => {
+                            listed = false;
+                            state.failed = None;
+                            rest.insert(k, v);
+                        }
+                    }
+                } else {
+                    rest.insert(k, map.next_value::<Value>()?);
+                }
+            }
+            Ok(if listed { Listed::Under } else { Listed::Other(Value::Object(rest)) })
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Listed, A::Error> {
+            if self.2 {
+                return Elements(self.0).visit_seq(seq).map(|()| Listed::Whole);
+            }
+            let mut all = Vec::new();
+            while let Some(v) = seq.next_element::<Value>()? {
+                all.push(v);
+            }
+            Ok(Listed::Other(Value::Array(all)))
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Listed, E> {
+            Ok(Listed::Other(Value::Bool(v)))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Listed, E> {
+            Ok(Listed::Other(Value::from(v)))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Listed, E> {
+            Ok(Listed::Other(Value::from(v)))
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Listed, E> {
+            Ok(Listed::Other(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Listed, E> {
+            Ok(Listed::Other(Value::String(v.to_string())))
+        }
+        fn visit_unit<E>(self) -> Result<Listed, E> {
+            Ok(Listed::Other(Value::Null))
+        }
+    }
+    let mut state = State { each: &mut each, failed: None };
+    let invalid = |e: serde_json::Error| Reply::error(400, "248", format!("Invalid JSON: {e}"));
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let listed = de.deserialize_any(Top(&mut state, key, whole)).map_err(invalid)?;
+    de.end().map_err(invalid)?;
+    match state.failed {
+        Some(e) => Err(e),
+        None => Ok(listed),
+    }
+}
+
 pub(crate) fn str_field<'a>(v: &'a Value, name: &str) -> R<&'a str> {
     v.get(name).and_then(Value::as_str).ok_or_else(|| bad_request(format!("'{name}' is required")))
 }
@@ -2686,6 +2882,60 @@ mod tests {
         let mut list = json!([1]);
         prepend_context(&mut list, "c".into());
         assert_eq!(list, json!([1]));
+    }
+
+    /// A list read from a body as it comes: each element handed over in
+    /// order; a body that is not JSON is refused as such even after an
+    /// element was refused; the first refusal stops the hand-over; a key
+    /// given twice counts the last time; strict as `parse_body` is.
+    #[test]
+    fn lists_are_read_from_bodies_as_they_come() {
+        let read = |body: &str, key: Option<&str>, whole: bool, refuse: Option<i64>| {
+            let mut seen: Vec<Option<Value>> = Vec::new();
+            let r = read_list(body.as_bytes(), key, whole, |e| {
+                let refused = refuse.is_some() && e.as_ref().and_then(|v| v.get("n")).and_then(Value::as_i64) == refuse;
+                seen.push(e);
+                match refused {
+                    true => Err(bad_request("refused")),
+                    false => Ok(()),
+                }
+            });
+            (r, seen)
+        };
+        let (r, seen) = read(r#"{"a": 1, "Updates": [{"n": 1}, {"n": 2}], "b": [3]}"#, Some("Updates"), false, None);
+        assert!(matches!(r, Ok(Listed::Under)));
+        assert_eq!(seen, vec![None, Some(json!({"n": 1})), Some(json!({"n": 2}))]);
+        // The first refusal is the answer, and nothing is handed over after it.
+        let (r, seen) = read(r#"{"Updates": [{"n": 1}, {"n": 2}, {"n": 3}]}"#, Some("Updates"), false, Some(2));
+        assert_eq!(r.err().map(|e| e.status), Some(400));
+        assert_eq!(seen.len(), 3);
+        // A body that is not JSON further on: refused as such.
+        for bad in [
+            r#"{"Updates": [{"n": 2}, {"n": 3},]}"#,
+            r#"{"Updates": [{"n": 2}], "x": 1e999}"#,
+            "{\"Updates\": [{\"n\": 2}], \"s\": \"a\nb\"}",
+            r#"{"Updates": [{"n": 2}]} x"#,
+        ] {
+            let (r, _) = read(bad, Some("Updates"), false, Some(2));
+            let e = r.err().expect(bad);
+            assert!(String::from_utf8_lossy(&e.body_bytes()).contains("Invalid JSON"), "{bad}");
+        }
+        // A key given twice: the last counts (a list, or not one).
+        let (r, seen) = read(r#"{"Updates": [{"n": 2}], "Updates": [{"n": 5}]}"#, Some("Updates"), false, Some(2));
+        assert!(matches!(r, Ok(Listed::Under)));
+        assert_eq!(seen.last(), Some(&Some(json!({"n": 5}))));
+        let (r, _) = read(r#"{"Updates": [{"n": 2}], "Updates": 7}"#, Some("Updates"), false, Some(2));
+        assert!(matches!(r, Ok(Listed::Other(v)) if v == json!({"Updates": 7})));
+        // No such key, or no object: as a tree; an array is the list when allowed.
+        assert!(
+            matches!(read(r#"{"a": [1]}"#, Some("Updates"), false, None).0, Ok(Listed::Other(v)) if v == json!({"a": [1]}))
+        );
+        assert!(matches!(read(" \n", Some("Updates"), false, None).0, Ok(Listed::Other(v)) if v == json!({})));
+        assert!(matches!(read("[1, 2]", Some("Updates"), false, None).0, Ok(Listed::Other(v)) if v == json!([1, 2])));
+        let (r, seen) = read(r#"[{"n": 1}, 2]"#, None, true, None);
+        assert!(matches!(r, Ok(Listed::Whole)));
+        assert_eq!(seen, vec![None, Some(json!({"n": 1})), Some(json!(2))]);
+        assert!(matches!(read(r#"{"": [1]}"#, None, true, None).0, Ok(Listed::Other(v)) if v == json!({"": [1]})));
     }
 
     #[test]

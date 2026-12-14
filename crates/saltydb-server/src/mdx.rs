@@ -322,48 +322,79 @@ fn execute_query(
     Ok(Reply::json(201, v))
 }
 
+/// The updates of a cellset's cells: `{"Updates":[{"Ordinal":0,"Value":5}]}`
+/// (`Updates`), the list alone (`Patch`), both read as they come (see
+/// `read_list`), or one update.
+pub enum CellsetUpdates<'b> {
+    Updates(&'b [u8]),
+    Patch(&'b [u8]),
+    One(Value),
+}
+
 /// `Cellsets('id')/tm1.UpdateCells`: `{"Updates":[{"Ordinal":0,"Value":5}]}`.
 /// All updates are applied to the cube in one transaction. Like the reference server, the
 /// cellset itself stays a snapshot: values it already holds are not refreshed.
-pub fn update_cellset(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, body: &Value) -> R<Reply> {
-    update_cellset_as(db, svc, cs, body, false)
+pub fn update_cellset(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, body: &[u8]) -> R<Reply> {
+    update_cellset_as(db, svc, cs, CellsetUpdates::Updates(body), false)
 }
 
 /// `PATCH` of a cellset's cells: as `update_cellset`, with the error codes
 /// the reference server gives that request (90, 143, 148; the action's are
 /// all 278).
-pub fn patch_cellset(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, body: &Value) -> R<Reply> {
-    update_cellset_as(db, svc, cs, body, true)
+pub fn patch_cellset(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, updates: CellsetUpdates) -> R<Reply> {
+    update_cellset_as(db, svc, cs, updates, true)
 }
 
-fn update_cellset_as(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, body: &Value, coded: bool) -> R<Reply> {
+fn update_cellset_as(
+    db: &mut dyn Backend,
+    svc: &Services,
+    cs: &Arc<Cellset>,
+    updates: CellsetUpdates,
+    coded: bool,
+) -> R<Reply> {
     let code = |code: &'static str, message: &str| Reply::error(400, if coded { code } else { "278" }, message);
     let spread_error = |e: Error| match e {
         Error::TypeMismatch(m) if coded => Reply::error(400, "143", m.clone()),
         e => spread_error(e),
     };
-    let updates = body.get("Updates").and_then(Value::as_array).ok_or_else(|| {
-        bad_request("No parameters specified. Please specify at least Slice and/or Cell as well as Value parameters.")
-    })?;
-    let other = match &cs.database {
-        None => None,
-        Some(d) => Some((svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?),
-    };
-    let target_model = match &other {
-        None => db.model(),
-        Some(o) => o.model(),
-    };
-    let target_cube = target_model.cube(&cs.cube)?.clone();
+    // (Refused once the body is known to hold a list of updates: a body
+    // without one is told so first.)
+    let target = (|| -> R<_> {
+        let other = match &cs.database {
+            None => None,
+            Some(d) => Some((svc.resolve)(d).ok_or_else(|| Reply::from(Error::not_found("Database", d.clone())))?),
+        };
+        let target_model = match &other {
+            None => db.model(),
+            Some(o) => o.model(),
+        };
+        let target_cube = target_model.cube(&cs.cube)?.clone();
+        Ok((other, target_model, target_cube))
+    })();
     let user = svc.identity.user.clone();
-    let holds = target_model.holds(&user, target_cube.name()).cloned();
-    let mut writes = Vec::with_capacity(updates.len());
+    let mut writes = Vec::new();
     let mut hold_ops = Vec::new();
-    let picklists = saltydb_core::picklist::has_sources(&target_model, &target_cube);
-    // (A cell a rule gives takes no value: known for every cell first.)
-    cs.complete_flags(&target_model);
-    {
+    let listed = {
+        let set = target.as_ref().ok();
+        let holds = set.and_then(|(_, m, c)| m.holds(&user, c.name()).cloned());
+        let picklists = set.is_some_and(|(_, m, c)| saltydb_core::picklist::has_sources(m, c));
+        // (A cell a rule gives takes no value: known for every cell first.)
+        if let Some((_, m, _)) = set {
+            cs.complete_flags(m);
+        }
         let cells = cs.cells.read();
-        for u in updates {
+        let db = &*db;
+        let mut each = |event: crate::rest::ListEvent| -> R<()> {
+            let (other, target_model, target_cube) = match &target {
+                Ok(set) => set,
+                Err(e) => return Err(e.clone()),
+            };
+            // (A list begins: a key given twice counts the last time.)
+            let Some(u) = event else {
+                writes.clear();
+                hold_ops.clear();
+                return Ok(());
+            };
             let Some(ordinal) = u.get("Ordinal").and_then(Value::as_u64).map(|o| o as usize) else {
                 return Err(bad_request("CellsetCell \"Ordinal\" property must be specified. Failed to update cell."));
             };
@@ -389,14 +420,14 @@ fn update_cellset_as(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, bo
                 ));
             }
             let (grid, origin) = grid_page(cs, &cells, ordinal);
-            let src: Box<dyn saltydb_core::spread::SpreadSource> = match &other {
-                None => crate::rest::spread_source(&*db, &target_model),
-                Some(o) => Box::new(saltydb_core::DatabaseSource { db: o, model: &target_model }),
+            let src: Box<dyn saltydb_core::spread::SpreadSource> = match other {
+                None => crate::rest::spread_source(db, target_model),
+                Some(o) => Box::new(saltydb_core::DatabaseSource { db: o, model: target_model }),
             };
             let e = saltydb_core::spread::expand_grid(
-                &target_model,
+                target_model,
                 &*src,
-                &target_cube,
+                target_cube,
                 &grid,
                 origin,
                 value,
@@ -406,10 +437,10 @@ fn update_cellset_as(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, bo
             if let [w] = e.writes.as_slice() {
                 let own = cell.coords.as_ref().is_some_and(|c| **c == *w.coords);
                 let principal = crate::rest::principal();
-                let filter = saltydb_core::security::ElementFilter::new(&target_model, &principal);
+                let filter = saltydb_core::security::ElementFilter::new(target_model, &principal);
                 if picklists
                     && own
-                    && saltydb_core::picklist::refuses(&target_model, &target_cube, &w.coords, &w.value, &filter)
+                    && saltydb_core::picklist::refuses(target_model, target_cube, &w.coords, &w.value, &filter)
                 {
                     return Err(bad_request("ValueNotInPickList"));
                 }
@@ -418,8 +449,24 @@ fn update_cellset_as(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, bo
             if let Some(change) = e.holds {
                 hold_ops.push(Op::SetHolds { user: user.clone(), cube: target_cube.name().into(), change });
             }
+            Ok(())
+        };
+        match updates {
+            CellsetUpdates::Updates(body) => crate::rest::read_list(body, Some("Updates"), false, &mut each)?,
+            CellsetUpdates::Patch(body) => crate::rest::read_list(body, None, true, &mut each)?,
+            CellsetUpdates::One(u) => {
+                each(None)?;
+                each(Some(u))?;
+                crate::rest::Listed::Whole
+            }
         }
+    };
+    if matches!(listed, crate::rest::Listed::Other(_)) {
+        return Err(bad_request(
+            "No parameters specified. Please specify at least Slice and/or Cell as well as Value parameters.",
+        ));
     }
+    let (other, _, _) = target?;
     let mut batches = Vec::new();
     if !hold_ops.is_empty() {
         batches.push(hold_ops);
