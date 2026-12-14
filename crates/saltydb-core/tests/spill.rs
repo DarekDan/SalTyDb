@@ -193,3 +193,75 @@ fn spilled_cells_carry_their_old_values() {
     assert_eq!(olds["r3|c3"], Some(CellValue::Number(7.0)));
     assert_eq!(olds["r4|c4"], Some(CellValue::Number(0.0)));
 }
+
+/// With `Engine.LogOldValues`, a transaction small enough for its record
+/// has the old values of the cells it held in its overlays read as the
+/// record is encoded (no list of them made first): numbers, a string
+/// cell, and the cells of a cube it only incremented; as they read back
+/// after a restart too.
+#[test]
+fn old_values_in_a_record_are_read_as_it_is_encoded() {
+    saltydb_core::database::set_spill_cells(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path());
+    c.engine.log_old_values = true;
+    let db = Database::open(c.clone()).unwrap();
+    build(&db);
+    db.write_cell("Grid", &["r3".into(), "c3".into()], 7.0).unwrap();
+    db.write_cell("Side", &["r1".into(), "c1".into()], 2.5).unwrap();
+    db.execute(vec![Op::WriteCells {
+        cube: "Grid".into(),
+        cells: vec![CellWrite {
+            coords: db.model().resolve(db.model().cube("Grid").unwrap(), &["r0".into(), "note".into()]).unwrap(),
+            value: CellValue::String("before".into()),
+        }],
+    }])
+    .unwrap();
+    let model = db.model();
+    let at = |cube: &str, r: &str, c: &str| model.resolve(model.cube(cube).unwrap(), &[r.into(), c.into()]).unwrap();
+    let mut txn = db.begin();
+    for r in 0..10 {
+        let cells = (0..10)
+            .map(|c| CellWrite {
+                coords: at("Grid", &format!("r{r}"), &format!("c{c}")),
+                value: CellValue::Number(1.0),
+            })
+            .collect();
+        txn.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+    }
+    txn.execute(vec![Op::WriteCells {
+        cube: "Grid".into(),
+        cells: vec![CellWrite { coords: at("Grid", "r0", "note"), value: CellValue::String("after".into()) }],
+    }])
+    .unwrap();
+    txn.execute(vec![Op::IncrementCells {
+        cube: "Side".into(),
+        cells: vec![CellWrite { coords: at("Side", "r1", "c1"), value: CellValue::Number(1.0) }],
+    }])
+    .unwrap();
+    let lsn = txn.commit().unwrap();
+    assert!(spill_files(dir.path()).is_empty());
+    let olds = |db: &Database| {
+        let mut olds = std::collections::HashMap::new();
+        db.logged_changes(|c| {
+            // (The transaction's record alone, in the catalog's log.)
+            if c.shard.is_none() && c.lsn == lsn {
+                olds.insert(format!("{}|{}", c.cube, c.tuple.join("|")), c.old_value);
+            }
+            true
+        })
+        .unwrap();
+        olds
+    };
+    let check = |db: &Database| {
+        let olds = olds(db);
+        assert_eq!(olds.len(), 102, "{olds:?}");
+        assert_eq!(olds["Grid|r3|c3"], Some(CellValue::Number(7.0)));
+        assert_eq!(olds["Grid|r4|c4"], Some(CellValue::Number(0.0)));
+        assert_eq!(olds["Grid|r0|note"], Some(CellValue::String("before".into())));
+        assert_eq!(olds["Side|r1|c1"], Some(CellValue::Number(2.5)));
+    };
+    check(&db);
+    drop((model, db));
+    check(&Database::open(c).unwrap());
+}

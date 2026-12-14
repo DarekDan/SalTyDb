@@ -590,8 +590,15 @@ const SPILL_EXTENSION: &str = "spill";
 
 /// Cells from which a transaction's cell writes go to a file of their own
 /// instead of into its log record (which may hold 1 GB): the record then
-/// only names the file. (A variable: tests lower it.)
-static SPILL_CELLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8 << 20);
+/// only names the file, which holds them in frames of `SPILL_FRAME_CELLS`.
+/// A record is encoded whole and copied among the records to write, and
+/// read back whole (replay, `TransactionLogEntries`): two million cells in
+/// one record were replayed holding 381 MB at most, 62 MB from a file.
+/// (A variable: tests lower it.)
+static SPILL_CELLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_SPILL_CELLS);
+
+/// See `SPILL_CELLS`.
+pub(super) const DEFAULT_SPILL_CELLS: usize = 1 << 20;
 
 /// Sets the number of cells from which a transaction's writes are logged
 /// in a file of their own (tests).
@@ -3870,6 +3877,150 @@ mod broken_tests {
         .unwrap();
         assert!(t.commit().is_err());
         assert_eq!(units("Nails"), 12.0);
+    }
+
+    /// A transaction of a million cells (1,048,576) puts them in a file of
+    /// their own, not in its log record, with the threshold as it is out of
+    /// the box: a record is encoded whole, copied among the records to
+    /// write and read back whole (two million cells in one were replayed
+    /// holding 381 MB at most, 62 MB from a file). Read back from the file
+    /// after a restart.
+    #[test]
+    fn a_million_cells_are_logged_in_a_file_of_their_own() {
+        use crate::ops::CellWrite;
+        assert_eq!(SPILL_CELLS.load(Ordering::Relaxed), DEFAULT_SPILL_CELLS, "no test of this binary lowers it");
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Always;
+        let db = Database::open(c.clone()).unwrap();
+        let mut ops = Vec::new();
+        for (name, count) in [("R", 2048), ("C", 512)] {
+            ops.push(Op::CreateDimension { name: name.into() });
+            for i in 0..count {
+                ops.push(Op::AddElement {
+                    dimension: name.into(),
+                    hierarchy: String::new(),
+                    name: format!("{name}{i}"),
+                    element_type: crate::dimension::ElementType::Numeric,
+                });
+            }
+        }
+        ops.push(Op::CreateCube { name: "Grid".into(), dimensions: vec!["R".into(), "C".into()] });
+        db.execute(ops).unwrap();
+        let mut t = db.begin();
+        for r in 0..2048u32 {
+            let cells = (0..512u32).map(|c| CellWrite { coords: vec![r, c], value: CellValue::Number(1.0) }).collect();
+            t.execute(vec![Op::WriteCells { cube: "Grid".into(), cells }]).unwrap();
+        }
+        t.commit().unwrap();
+        let spills = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == SPILL_EXTENSION))
+                .count()
+        };
+        assert_eq!(spills(), 1);
+        let logged: u64 =
+            crate::wal::list_segments(dir.path()).unwrap().iter().map(|(_, p)| fs::metadata(p).unwrap().len()).sum();
+        assert!(logged < 1 << 20, "{logged} bytes in the log");
+        drop(db);
+        let db = Database::open(c).unwrap();
+        assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0, 1 << 20);
+    }
+
+    /// A view and a subset made in a transaction of cell writes (as a
+    /// process makes the view it then zeroes out) leave the cells held as
+    /// the cells written: no operation and no effect kept per cell, the
+    /// commit not staged again; the model with the view and the subset is
+    /// published with the cells, in one record that a restart replays.
+    /// Made while another writer changed a dimension of no cube of the
+    /// transaction, they are staged again on the model as it is.
+    #[test]
+    fn views_made_beside_cell_writes_keep_the_cells_held_once() {
+        use crate::ops::CellWrite;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("B", dir.path());
+        c.storage.sync_mode = SyncMode::Always;
+        let db = Database::open(c.clone()).unwrap();
+        let element = |dimension: &str, name: &str| Op::AddElement {
+            dimension: dimension.into(),
+            hierarchy: String::new(),
+            name: name.into(),
+            element_type: crate::dimension::ElementType::Numeric,
+        };
+        db.execute(vec![
+            Op::CreateDimension { name: "Item".into() },
+            element("Item", "Nails"),
+            element("Item", "Screws"),
+            Op::CreateDimension { name: "Figure".into() },
+            element("Figure", "Units"),
+            Op::CreateCube { name: "Stock".into(), dimensions: vec!["Item".into(), "Figure".into()] },
+            Op::CreateDimension { name: "Elsewhere".into() },
+        ])
+        .unwrap();
+        let view = |name: &str| crate::view::View {
+            name: name.into(),
+            kind: crate::view::ViewKind::Native(crate::view::NativeView {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                titles: Vec::new(),
+                suppress_empty_columns: false,
+                suppress_empty_rows: false,
+                format_string: String::new(),
+                extract: crate::view::ViewExtract::default(),
+            }),
+        };
+        let write = |item: u32, units: f64| Op::WriteCells {
+            cube: "Stock".into(),
+            cells: vec![CellWrite { coords: vec![item, 0], value: CellValue::Number(units) }],
+        };
+        for meanwhile in [false, true] {
+            let name = if meanwhile { "later" } else { "first" };
+            let generation = db.model().generation;
+            let mut t = db.begin();
+            t.execute(vec![write(0, 3.0)]).unwrap();
+            // (A subset changes its dimension: with another change meanwhile,
+            // the cells are staged again. A view alone is staged again.)
+            let mut made = vec![Op::CreateView { cube: "Stock".into(), view: view(name) }];
+            if !meanwhile {
+                made.push(Op::CreateSubset {
+                    dimension: "Item".into(),
+                    hierarchy: String::new(),
+                    name: name.into(),
+                    expression: None,
+                    elements: vec!["Nails".into()],
+                });
+            }
+            t.execute(made).unwrap();
+            t.execute(vec![write(1, 4.0)]).unwrap();
+            // Held as the cells written, once.
+            assert!(!t.keep_effects && t.effects.is_empty());
+            assert!(t.ops.iter().all(|o| o.cell_writes().is_none()), "{:?}", t.ops);
+            assert!(t.model().views.get(&NameKey::new("Stock")).is_some_and(|v| v.contains_key(&NameKey::new(name))));
+            if meanwhile {
+                db.execute(vec![element("Elsewhere", "Far")]).unwrap();
+            }
+            t.commit().unwrap();
+            let model = db.model();
+            assert_eq!(model.generation, generation + 1 + u64::from(meanwhile));
+            assert!(model.view(model.cube("Stock").unwrap(), name).is_ok());
+            assert_eq!(model.dimension("Item").unwrap().hierarchy("Item").unwrap().subset(name).is_some(), !meanwhile);
+            if meanwhile {
+                assert!(model.dimension("Elsewhere").unwrap().lookup("Elsewhere", "Far").is_ok());
+            }
+            let units =
+                |item: &str| db.read_cell("Stock", &[item.into(), "Units".into()]).unwrap().as_number().unwrap();
+            assert_eq!((units("Nails"), units("Screws")), (3.0, 4.0));
+        }
+        drop(db);
+        let db = Database::open(c).unwrap();
+        let model = db.model();
+        for name in ["first", "later"] {
+            assert!(model.view(model.cube("Stock").unwrap(), name).is_ok());
+        }
+        assert!(model.dimension("Item").unwrap().hierarchy("Item").unwrap().subset("first").is_some());
+        assert_eq!(db.read_cell("Stock", &["Screws".into(), "Units".into()]).unwrap().as_number(), Some(4.0));
     }
 
     /// A model change committed by another writer in the moment before a
