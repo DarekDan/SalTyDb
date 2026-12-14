@@ -43,6 +43,17 @@ wsl.exe -d Ubuntu-24.04 -- bash tools/linux/test.sh
 
 Linux builds need `build-essential` and a Rust toolchain (TLS is rustls: no OpenSSL).
 
+## Work counters
+
+`crates/saltydb-core/tests/work_counters.rs` runs a few small rule models (below every size
+at which work is shared out to other threads) and checks the rule engine's work counters
+(cells read, consolidations, sets listed, stored cells scanned) against
+`crates/saltydb-core/tests/data/work_counters.json`: a figure that moves by more than a tenth,
+either way, fails the test in every run, CI included. After a change that moves one on purpose,
+look at what moved and write the new figures with
+`SALTYDB_ACCEPT_COUNTERS=1 cargo test -p saltydb-core --test work_counters`. The baseline
+of `tools/perf` covers the large measurements and the timings on one machine.
+
 ## REST blackbox suite
 
 The scenarios whose expectations come from the reference server (marked `"oracle"`, or
@@ -457,6 +468,7 @@ Read by tests and measurements only (none changes what a server does):
 | Variables | Test | Meaning |
 | --- | --- | --- |
 | `SALTYDB_BLACKBOX`, `SALTYDB_BLESS`, `SALTYDB_REBLESS` | `blackbox` | A scenario prefix to run; record or re-record expectations |
+| `SALTYDB_ACCEPT_COUNTERS` | `work_counters` | `1`: write the work counters measured as the figures kept |
 | `SALTYDB_RANDOM_INPUTS` | `random_inputs` | How many times the usual number of inputs to try (1) |
 | `SALTYDB_LOAD_SECONDS`, `_WRITERS`, `_READERS`, `_PROCESSES`, `_CLUSTER`, `_NODES`, `_SPREAD`, `_PRELOAD`, `_CHURN`, `_URL`, `_AUTH`, `_RESET` | `load` | The load test's shape and target (see Load test above) |
 | `SALTYDB_LOAD_REPLICAS`, `SALTYDB_LOAD_FOLLOWER_READS` | `load` | Replicas per shard of the load test's cluster; `0` turns reads from followers off |
