@@ -241,9 +241,11 @@ fn told(s: u16, body: &Value) -> Told {
 
 impl Node {
     fn halt(&self) {
-        self.net.up[self.me].store(false, Ordering::SeqCst);
         self.server.abort();
         self.registry.shutdown();
+        // (Once stopped: a node stopping still takes its peers' connections
+        // while it waits for its work to end.)
+        self.net.up[self.me].store(false, Ordering::SeqCst);
     }
 
     /// A request: (0, error) when the connection broke.
