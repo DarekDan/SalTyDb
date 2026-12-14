@@ -32,7 +32,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Stored(s) => write!(f, "stored data: {s}"),
+            Error::Stored(s) => write!(f, "Stored data: {s}"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

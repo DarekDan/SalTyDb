@@ -420,7 +420,7 @@ fn run_reads(
     });
     slots
         .into_iter()
-        .map(|s| s.into_inner().unwrap_or_else(|| Reply::error(500, "500", "the request did not run")))
+        .map(|s| s.into_inner().unwrap_or_else(|| Reply::error(500, "500", "The request did not run.")))
         .collect()
 }
 
@@ -605,7 +605,16 @@ fn run(
             // A body that could not be produced (the request was
             // cancelled, a node is gone, memory ran out) is that failure,
             // not an answer of nothing with the status of a success.
-            Err(e) => return Reply::error(500, "278", format!("the response could not be produced: {e}")),
+            Err(e) => {
+                return Reply::error(
+                    500,
+                    "278",
+                    format!(
+                        "The response could not be produced: {}",
+                        saltydb_core::error::sentence_end(&e.to_string())
+                    ),
+                )
+            }
         };
     }
     reply

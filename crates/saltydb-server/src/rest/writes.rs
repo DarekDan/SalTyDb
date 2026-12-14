@@ -153,10 +153,10 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
             // (The reference server's codes: 14 for fewer than two dimensions, 11 for one
             // named twice.)
             if dims.len() < 2 {
-                return Err(Reply::error(400, "14", "a cube needs at least two dimensions"));
+                return Err(Reply::error(400, "14", "A cube needs at least two dimensions."));
             }
             if dims.iter().enumerate().any(|(i, d)| dims[..i].iter().any(|e| NameKey::new(e) == NameKey::new(d))) {
-                return Err(Reply::error(400, "11", format!("a dimension is named twice in cube '{name}'")));
+                return Err(Reply::error(400, "11", format!("A dimension is named twice in cube '{name}'.")));
             }
             ops.push(Op::CreateCube { name: name.clone(), dimensions: dims });
             name

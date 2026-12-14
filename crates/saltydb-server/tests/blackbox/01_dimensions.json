@@ -1429,7 +1429,7 @@
         "body": {
           "error": {
             "code": "278",
-            "message": "the default hierarchy cannot be deleted"
+            "message": "The default hierarchy cannot be deleted."
           }
         }
       }

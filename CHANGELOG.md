@@ -16,6 +16,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 - Security: `OAuth.UsernameClaim` is `sub` by default (it was `preferred_username`): the subject is the one claim a provider never lets change, where a readable name some providers let their users change would sign one user in as another. Name `preferred_username` or `email` only where the provider does not let it change.
 - Clusters: the messages between nodes changed (a query's result goes as its columns, the places of cells read and of leaves as one block of ids, fields kept for nodes of earlier versions are gone): nodes of this version do not talk to nodes of earlier ones, so a cluster's nodes are upgraded together.
 - Security: `PasswordMinimumLength` is 12 by default (it was 0, any length): passwords set over REST and by processes shorter than that are refused.
+- Errors: every error text is a sentence, a capital first and a full stop last, as the texts beside them were: the engine's own kinds (`Invalid operation: ...`, `Type mismatch: ...`, `Timed out waiting for the lock on cube ...`, `Deadlock: ...`, `Configuration error: ...`, `Stored data: ...`, `Cluster: ...`, `Another node: ...`, `I/O error: ...`) and the details the REST layer sends alone (a request refused as malformed, an invalid operation, a type mismatch, a cluster that cannot serve the request now). The write-ahead log's failures read `Write-ahead log: ...` (they read `transaction log error: ...`, the name of another feature: this server keeps no transaction log of its own).
 
 ### Fixed
 

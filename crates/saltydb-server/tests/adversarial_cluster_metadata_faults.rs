@@ -222,7 +222,7 @@ enum Told {
 fn told(s: u16, body: &Value) -> Told {
     match s {
         200..=299 => Told::Made,
-        503 if body["error"]["message"].as_str().is_some_and(|m| m.starts_with("not sent")) => Told::NotSent,
+        503 if body["error"]["message"].as_str().is_some_and(|m| m.starts_with("Not sent:")) => Told::NotSent,
         503 => Told::Unknown,
         _ => Told::Odd,
     }
