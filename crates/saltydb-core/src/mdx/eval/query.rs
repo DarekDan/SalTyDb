@@ -1394,7 +1394,7 @@ impl<'a> Evaluator<'a> {
         // to `prefetched`, by their coordinates alone.
         for chunk in own.chunks(PREFETCH_BATCH) {
             let values = match self.source {
-                Some(source) => source.read_cells(self.model, cube, chunk.to_vec())?,
+                Some(source) => source.read_cells(self.model, cube, crate::places::Places::of(chunk)?)?,
                 None => {
                     let refs: Vec<&[ElementId]> = chunk.iter().map(Vec::as_slice).collect();
                     self.model.read_many(cube, &refs)?
@@ -1410,21 +1410,18 @@ impl<'a> Evaluator<'a> {
             let end = at + wanted[at..].iter().take_while(|(c, _)| *c == name).count();
             let target = self.model.cube(&name)?.clone();
             for chunk in wanted[at..end].chunks(PREFETCH_BATCH) {
-                let coords: Vec<Vec<ElementId>> = chunk.iter().map(|(_, ids)| ids.clone()).collect();
+                let refs: Vec<&[ElementId]> = chunk.iter().map(|(_, ids)| ids.as_slice()).collect();
                 let values = match self.source {
-                    Some(source) => source.read_cells(self.model, &target, coords.clone())?,
-                    None => {
-                        let refs: Vec<&[ElementId]> = coords.iter().map(Vec::as_slice).collect();
-                        self.model.read_many(&target, &refs)?
-                    }
+                    Some(source) => source.read_cells(self.model, &target, crate::places::Places::of(&refs)?)?,
+                    None => self.model.read_many(&target, &refs)?,
                 };
-                for (ids, v) in coords.into_iter().zip(values) {
+                for ((_, ids), v) in chunk.iter().zip(values) {
                     let as_v = match v {
                         CellValue::Number(0.0) => V::Empty,
                         CellValue::Number(n) => V::Num(n),
                         CellValue::String(s) => V::Str(s),
                     };
-                    self.foreign.insert((name.clone(), ids), as_v);
+                    self.foreign.insert((name.clone(), ids.clone()), as_v);
                 }
             }
             at = end;

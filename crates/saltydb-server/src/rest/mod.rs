@@ -1489,7 +1489,7 @@ impl Backend for Sandboxed<'_> {
             let sandbox =
                 base.sandbox(&self.owner, &self.name).ok_or_else(|| Error::not_found("Sandbox", self.name.clone()))?;
             return Ok(db
-                .read_remote_in_sandbox(cube, vec![coords.to_vec()], sandbox)?
+                .read_remote_in_sandbox(cube, saltydb_core::places::Places::one(coords), sandbox)?
                 .pop()
                 .unwrap_or(CellValue::Number(0.0)));
         }

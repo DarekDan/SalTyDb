@@ -9,8 +9,8 @@ use super::*;
 pub trait CellRouter: Sync {
     fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue>;
     /// Many cells of one cube in one round trip.
-    fn read_many(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
-        coords.iter().map(|c| self.read(model, cube, c)).collect()
+    fn read_many(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>> {
+        coords.rows().map(|c| self.read(model, cube, c)).collect()
     }
     /// Whether this node holds the current data of a cube (its changes are
     /// visible to the consolidation cache).
@@ -129,12 +129,16 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
     COLLECTING.with(|c| *c.borrow_mut() = Some(FxHashMap::default()));
     let _ = f();
     let wanted = COLLECTING.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    let mut asks: Vec<(&Arc<Cube>, Vec<Vec<ElementId>>)> = Vec::with_capacity(wanted.len());
+    // (Each cube's places as one block: the noted lists go as they are
+    // taken in, not copied cell by cell for the message.)
+    let mut asks: Vec<(&Arc<Cube>, crate::places::Places)> = Vec::with_capacity(wanted.len());
     for (name, mut coords) in wanted {
         let Ok(cube) = model.cube(&name) else { continue };
         coords.sort_unstable();
         coords.dedup();
-        asks.push((cube, coords));
+        let Ok(places) = crate::places::Places::of(&coords) else { continue };
+        drop(coords);
+        asks.push((cube, places));
     }
     // The cubes are asked for at the same time: each is a round trip to
     // the node that leads it, and none waits for another's. (In turn, a
@@ -158,7 +162,7 @@ pub(super) fn prefetch_remote<R>(r: &dyn CellRouter, model: &Model, f: impl Fn()
         if let Some(m) = m.borrow_mut().as_mut() {
             for ((cube, coords), values) in asks.iter().zip(answers) {
                 let Some(values) = values else { continue };
-                for (k, v) in coords.iter().zip(values) {
+                for (k, v) in coords.rows().zip(values) {
                     m.insert((cube.instance() as usize, k.to_vec()), v);
                 }
             }

@@ -136,7 +136,11 @@ impl Transaction<'_> {
         if self.db.remote.read().is_none() || self.db.serves_reads(cube) {
             return model.read_cell(cube, coords);
         }
-        Ok(self.db.read_cells(&model, cube, vec![coords.to_vec()])?.pop().unwrap_or(CellValue::Number(0.0)))
+        Ok(self
+            .db
+            .read_cells(&model, cube, crate::places::Places::one(coords))?
+            .pop()
+            .unwrap_or(CellValue::Number(0.0)))
     }
 
     /// Takes ownership of a cube before reading it for a later write (a

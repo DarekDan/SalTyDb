@@ -366,7 +366,7 @@ fn cells_read_at_once_are_those_read_alone() {
             coords.push(ids(&db, "C", &[a, m]));
         }
     }
-    let at_once = db.read_cells(&model, c, coords.clone()).unwrap();
+    let at_once = db.read_cells(&model, c, saltydb_core::places::Places::of(&coords).unwrap()).unwrap();
     for (at, v) in coords.iter().zip(at_once) {
         assert_eq!(db.read_cell_ids(&model, c, at).unwrap(), v);
     }

@@ -598,7 +598,7 @@ fn a_grid_of_child_averages_reads_as_each_cell_alone() {
             }
         }
     }
-    let together = db.read_cells(&model, cube, grid.clone()).unwrap();
+    let together = db.read_cells(&model, cube, saltydb_core::places::Places::of(&grid).unwrap()).unwrap();
     for ((coords, got), want) in grid.iter().zip(&together).zip(&expected) {
         let alone = db.read_cell_ids(&model, cube, coords).unwrap();
         assert_eq!(*got, CellValue::Number(*want), "{coords:?}");

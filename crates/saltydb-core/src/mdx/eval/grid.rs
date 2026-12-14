@@ -177,7 +177,7 @@ impl<'a> Evaluator<'a> {
             // Cells another node holds come in one round trip; local ones
             // are computed as one slice.
             let values = match self.source {
-                Some(source) => source.read_cells(self.model, cube, chunk.to_vec())?,
+                Some(source) => source.read_cells(self.model, cube, crate::places::Places::of(chunk)?)?,
                 None => {
                     let refs: Vec<&[ElementId]> = chunk.iter().map(Vec::as_slice).collect();
                     self.model.read_many(cube, &refs)?
