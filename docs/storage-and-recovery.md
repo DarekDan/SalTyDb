@@ -372,8 +372,10 @@ own: the database as of one log position, whole.
 * **Restoring.** Stop the server, put a copy of the backup folder in place of the data folder (or
   point `Storage.DataDirectory` at it) and start. It opens at the backup's position; writes made
   after the backup are not in it. `backup.json` is not read when it opens and may stay.
-* **Not encrypted.** A backup is plain files, as the data folder is: write it to an encrypted
-  volume, or encrypt it when it is moved off the machine.
+* **Not encrypted.** A backup is plain files, as the data folder is (only the processes' data-source
+  passwords are in it sealed with the server's secret key: see
+  [security](security.md#secrets-at-rest)): write it to an encrypted volume, or encrypt it when
+  it is moved off the machine.
 * **Clusters.** A backup is taken on a single server. A cluster node is brought back by letting
   it join again (see above), not from a backup.
 
