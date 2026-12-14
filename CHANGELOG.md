@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- Container image (security L12): no program of the image runs as its owner or group (the set-user-id and set-group-id bits of the system's `su`, `mount`, `passwd` and eight more are taken off), so the server's unprivileged user and what its processes start have no way to other rights inside the container. That the image runs as that user and holds no `iproute2` is now checked on every build (`tools/docker/image.test.mjs` and the pipeline's `image` job).
+
 ### Fixed
 
 - Security (M7): the bodies of one user's requests are held to `Server.UserRequestBodiesMemoryMb` together (4096) in a database with security. A body was taken in whole, up to `MaxRequestBytes` (64 MiB), before its request waited for its user's turn (`MaxRequestsPerUser`), so one user's waiting requests held as many bodies as there were connections (10,000) or requests answered later (`Prefer: respond-async`: 10,000 a database, over a single connection) and the server ended when memory ran out. A body that would pass the limit now gets `503` (code 278) as it arrives; bodies of 64 KiB or less are not counted.

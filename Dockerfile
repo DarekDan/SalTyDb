@@ -59,7 +59,12 @@ FROM debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     # The server runs as a user of its own, which owns its data and nothing else.
     && useradd --system --uid 10001 --home-dir /var/lib/saltydb --shell /usr/sbin/nologin saltydb \
-    && mkdir -p /var/lib/saltydb && chown saltydb:saltydb /var/lib/saltydb
+    && mkdir -p /var/lib/saltydb && chown saltydb:saltydb /var/lib/saltydb \
+    # No program of the image runs as its owner or its group, whoever starts
+    # it (the system's `su`, `mount`, `passwd` and their like): the server's
+    # user, and what its processes start, have that user's rights and no way
+    # to others.
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 COPY --from=build /usr/local/bin/saltydb /usr/local/bin/
 COPY LICENSE.txt COMMERCIAL-LICENSE.md /usr/share/doc/saltydb/
 COPY --from=build /usr/local/share/THIRD-PARTY-NOTICES.txt /usr/share/doc/saltydb/THIRD-PARTY-NOTICES.txt

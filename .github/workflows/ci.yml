@@ -78,8 +78,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      # What the scripts do without an engine (no Docker needed).
-      - run: node --test tools/docker/daemon.test.mjs
+      # What the scripts do without an engine, and what the Dockerfile says
+      # of the image (no Docker needed).
+      - run: node --test tools/docker/daemon.test.mjs tools/docker/image.test.mjs
       - uses: docker/setup-buildx-action@v3
       # (A plain build: the profile-guided one is the release's. The layers
       # are kept between runs: a push that changes nothing the image is
@@ -92,6 +93,12 @@ jobs:
           load: true
           cache-from: type=gha,scope=image
           cache-to: type=gha,scope=image,mode=max
+      # The server's image as built: an unprivileged user's, without the
+      # cluster tests' network tools, and with no program that runs as its
+      # owner (security L12).
+      - run: |
+          test "$(docker image inspect saltydb:ci --format '{{.Config.User}}')" = saltydb
+          docker run --rm --network none --entrypoint sh saltydb:ci -c 'test "$(id -u)" = 10001 && ! command -v tc && ! command -v ip && test -z "$(find / -xdev -perm /6000 -type f 2>/dev/null)"'
       # The same build with `tc` added, under the name compose.yaml runs
       # (the stage `nettest`; the build above is its cache).
       - uses: docker/build-push-action@v6

@@ -169,7 +169,10 @@ between runs, then `cluster-test.mjs` and two minutes of `cluster-chaos.mjs` on 
 fault once) run against three containers of it, with `--require-docker`. A failed run uploads
 the scripts' output and the nodes' logs as the artifact `cluster-logs`.
 `node --test tools/docker/daemon.test.mjs` checks what the scripts do without an engine; it
-needs none.
+needs none. `node --test tools/docker/image.test.mjs` reads the `Dockerfile`, without an engine
+too: the image a plain build gives runs the server as the user `saltydb`, the network tools of
+these tests are in their stage (`nettest`) alone, and no program of the image runs as its owner.
+The job `image` checks the same on the image it has built.
 
 ### Random faults with invariants
 
