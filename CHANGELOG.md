@@ -6,6 +6,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.24
+
 ### Changed
 
 - Storage: log format 4 and checkpoint format 12 (two-phase decisions name the shards that await them, new operations, each element order written once an image, what the account rules keep of each user): a data folder of 0.9.0-beta.23 or earlier does not open; make it again with this version. A log or checkpoint of another version is refused with an error that says so (a checkpoint's said the file could not be read and to restore a backup).
