@@ -334,6 +334,61 @@ impl CellBox {
     }
 }
 
+/// `GetPartition`'s answer: the cells of a box under `context`, written as
+/// they are sent. With expansions a cell is rendered when it is its turn
+/// (every cell of the box was rendered into one tree first, over two
+/// kilobytes a cell with its members); the first is rendered
+/// before the answer starts, to refuse what cannot be expanded.
+pub(super) fn partition(
+    model: &Model,
+    cs: &Arc<Cellset>,
+    opts: &QueryOptions,
+    cells: CellBox,
+    context: String,
+) -> R<Reply> {
+    let expanded = !opts.expand.is_empty();
+    let cell = |model: &Model, cs: &Arc<Cellset>, opts: &QueryOptions, cells: &CellBox, k: usize| {
+        render_entity(model, &Node::Cell(cs.clone(), cells.ordinal(k)), opts)
+    };
+    if expanded && compact_format() {
+        // (Made compact as a whole: the general form.)
+        let value = (0..cells.len()).map(|k| cell(model, cs, opts, &cells, k)).collect::<R<Vec<Value>>>()?;
+        return Ok(Reply::json(200, json!({ "@odata.context": context, "value": value })));
+    }
+    if expanded {
+        cell(model, cs, opts, &cells, 0)?;
+    } else if compact_format() {
+        // Written straight from the cells.
+        COMPACT_WRITTEN.with(|c| c.set(true));
+    }
+    let head = serde_json::to_vec(&json!({ "@odata.context": context }))
+        .map_err(|e| Reply::error(500, "500", e.to_string()))?;
+    let (cs, opts, model) = (cs.clone(), opts.clone(), model.clone());
+    let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
+        w.write_all(&head[..head.len() - 1])?;
+        w.write_all(b",\"value\":[")?;
+        if expanded {
+            let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
+            for k in 0..cells.len() {
+                if k > 0 {
+                    buf.push(b',');
+                }
+                let v = cell(&model, &cs, &opts, &cells, k).map_err(|_| std::io::Error::other("cell"))?;
+                serde_json::to_writer(&mut buf, &v)?;
+                if buf.len() >= 1 << 15 {
+                    w.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            w.write_all(&buf)?;
+        } else {
+            write_cells_picked(w, &model, &cs, &opts, 0, cells.len(), Some(Pick::Within(&cells)))?;
+        }
+        w.write_all(b"]}")
+    };
+    Ok(Reply::new(200, Body::Stream(Arc::new(write))))
+}
+
 /// Which cells are written, where not all of them in order: those a list
 /// names, or those of a box.
 #[derive(Clone, Copy)]

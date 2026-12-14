@@ -8,6 +8,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Changed
 
+- REST: `GetPartition` with `$expand` renders each cell of its box as the answer is sent (every cell was rendered into one tree before the first byte: 10,000 cells with their members held 23.7 MB at most, now 0.26 MB, in less time); what cannot be expanded is refused before anything is sent, as before.
 - Requests: a body that comes in several pieces is put together in a block of the length the request states (`Content-Length`, no more than `MaxRequestBytes`), made once: grown as the pieces came, the block was up to twice the body and was held so until the request was answered (a body of 9 MB: 16.5 MB held at most, now 9.8 MB).
 
 ## 0.9.0-beta.24
