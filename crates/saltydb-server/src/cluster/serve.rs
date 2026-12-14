@@ -341,7 +341,7 @@ impl Cluster {
         transfer.next = offset + len;
         let Some(end) = end else {
             transfer.data = Some(data);
-            self.receiving.lock().insert(key, transfer);
+            self.keep_receiving(key, transfer)?;
             return Ok(Msg::SnapshotPiece);
         };
         let SnapshotEnd { vote, meta, bytes } = *end;
@@ -359,6 +359,23 @@ impl Cluster {
             Ok(r) => Ok(Msg::SnapshotOk(r)),
             Err(e) => Err(io_err(e)),
         }
+    }
+
+    /// Puts a transfer back once a piece of it is written, unless another
+    /// transfer for the group began while the piece was written (the
+    /// leader gave up waiting for it): that one goes on, and this one is
+    /// given up with its files. Put back over it, it gave up the later
+    /// transfer, removing the files its pieces had been written to.
+    pub(super) fn keep_receiving(&self, key: (String, Group), transfer: Transfer) -> Result<()> {
+        let mut receiving = self.receiving.lock();
+        if receiving.contains_key(&key) {
+            drop(receiving);
+            let id = transfer.id;
+            drop(transfer);
+            return Err(io_err(format!("transfer {id:x} of a snapshot was given up for a later one")));
+        }
+        receiving.insert(key, transfer);
+        Ok(())
     }
 }
 

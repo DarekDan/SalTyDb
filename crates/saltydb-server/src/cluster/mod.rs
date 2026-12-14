@@ -2715,6 +2715,49 @@ mod tests {
         drop(registry);
     }
 
+    /// A transfer of a snapshot whose piece was being written when the
+    /// leader gave up waiting and began another is not put back over that
+    /// one: the later transfer goes on with its files, the earlier one is
+    /// given up and its files removed.
+    #[test]
+    fn a_transfer_written_while_another_began_does_not_give_that_one_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
+        let cfg = crate::config::Config::from_json(&format!(
+            r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":2,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+        ))
+        .unwrap();
+        let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+        let cluster = registry.cluster().unwrap().clone();
+        let groups = tempfile::tempdir().unwrap();
+        let log = LogStore::open(groups.path(), saltydb_core::config::SyncMode::Never).unwrap();
+        let transfer = |id: u64| {
+            let data = log.receive_snapshot().unwrap();
+            let files = (data.data_path().unwrap().to_path_buf(), data.parts_dir().unwrap().to_path_buf());
+            Transfer { id, next: 4, data: Some(data), files, log: log.clone() }
+        };
+        let key = ("P".to_string(), Some(0));
+        let (earlier, later) = (transfer(1), transfer(2));
+        let (earlier_files, later_files) = (earlier.files.clone(), later.files.clone());
+        // (The later one began, and wrote its first piece, while a piece of
+        // the earlier one was being written.)
+        cluster.receiving.lock().insert(key.clone(), later);
+        let e = cluster.keep_receiving(key.clone(), earlier).unwrap_err().to_string();
+        assert!(e.contains("given up for a later one"), "{e}");
+        assert_eq!(cluster.receiving.lock().get(&key).map(|t| t.id), Some(2));
+        assert!(later_files.0.exists(), "the later transfer's files are kept");
+        assert!(!earlier_files.0.exists() && !earlier_files.1.exists(), "the earlier transfer's files are removed");
+        // With none under way, a transfer is put back.
+        cluster.receiving.lock().clear();
+        assert!(!later_files.0.exists());
+        cluster.keep_receiving(key.clone(), transfer(3)).unwrap();
+        assert_eq!(cluster.receiving.lock().get(&key).map(|t| t.id), Some(3));
+        cluster.receiving.lock().clear();
+        drop(registry);
+    }
+
     /// A group whose log holds entries until a snapshot's install is done
     /// (its consensus runtime waits with them, minutes for a large shard)
     /// refuses consensus messages at once: handed to it, each waited there
