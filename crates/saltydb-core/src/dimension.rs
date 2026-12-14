@@ -24,7 +24,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::cow::{PartMap, PartVec};
-use crate::name::{validate_name, NameKey};
+use crate::name::{validate_name, NameKey, Owner};
 use crate::{Error, Result};
 
 pub type ElementId = saltydb_store::ElementId;
@@ -81,7 +81,7 @@ pub struct ElementEntry {
     pub name: std::sync::Arc<str>,
     pub etype: ElementType,
     /// Owning hierarchy for consolidated elements; `None` for shared leaves.
-    pub hierarchy: Option<NameKey>,
+    pub hierarchy: Option<Owner>,
     pub alive: bool,
 }
 
@@ -1437,7 +1437,7 @@ impl Dimension {
     /// to different elements.)
     pub fn element_as_in(&self, other: &Dimension, id: ElementId) -> Option<ElementId> {
         let then = other.element(id)?;
-        self.element_like(id, &then.name, then.etype, then.hierarchy.as_ref())
+        self.element_like(id, &then.name, then.etype, then.hierarchy.map(Owner::key))
     }
 
     /// The element named `name`, of type `etype`, a consolidation of
@@ -1452,7 +1452,7 @@ impl Dimension {
     ) -> Option<ElementId> {
         let key = NameKey::new(name);
         let alike =
-            |e: &ElementEntry| e.etype == etype && e.hierarchy.as_ref() == hierarchy && NameKey::new(&e.name) == key;
+            |e: &ElementEntry| e.etype == etype && e.hierarchy.map(Owner::key) == hierarchy && NameKey::new(&e.name) == key;
         if self.element(id).is_some_and(alike) {
             return Some(id);
         }
@@ -1632,7 +1632,7 @@ impl Dimension {
 
     /// Owning hierarchy for an element id (default hierarchy for leaves).
     pub fn owning_hierarchy(&self, id: ElementId) -> Option<&Hierarchy> {
-        match &self.pool[id as usize].hierarchy {
+        match self.pool[id as usize].hierarchy.map(Owner::key) {
             // (The first hierarchy is nearly always the one: its name is
             // compared before a name is hashed, with every total read.)
             Some(k) => match self.hierarchies.get_index(0) {
@@ -1849,6 +1849,7 @@ impl Dimension {
         hierarchy: Option<NameKey>,
     ) -> Result<ElementId> {
         let id = ElementId::try_from(self.pool.len()).map_err(|_| Error::invalid("dimension element limit reached"))?;
+        let hierarchy = hierarchy.as_ref().map(owner).transpose()?;
         self.pool.push(ElementEntry { name: key.text_of(name), etype, hierarchy, alive: true });
         Ok(id)
     }
@@ -2003,7 +2004,7 @@ impl Dimension {
                 if shared {
                     return Err(Error::LeafConsolidation(pname.to_string()));
                 }
-                converted = Some(p);
+                converted = Some((p, owner(&hkey)?));
             }
         }
         {
@@ -2019,10 +2020,10 @@ impl Dimension {
             Arc::make_mut(h.children.or_default(p)).push((c, weight));
             h.parents.add(c, p);
         }
-        if let Some(id) = converted {
+        if let Some((id, owner)) = converted {
             let entry = self.pool.at_mut(id as usize);
             entry.etype = ElementType::Consolidated;
-            entry.hierarchy = Some(hkey);
+            entry.hierarchy = Some(owner);
             // (No longer a leaf of the dimension: each hierarchy that has it
             // finds it by name itself.)
             let key = NameKey::new(&pname);
@@ -2036,7 +2037,7 @@ impl Dimension {
                 lh.remove_member(id, &pname);
             }
         }
-        Ok(converted)
+        Ok(converted.map(|(id, _)| id))
     }
 
     pub fn set_edge_weight(&mut self, hierarchy: &str, parent: &str, child: &str, weight: f64) -> Result<()> {
@@ -2654,6 +2655,11 @@ impl DimensionBuilder {
 
 pub(crate) use crate::scalar::number_text as format_number;
 
+/// The owner of a hierarchy's consolidations (see [`Owner`]).
+fn owner(key: &NameKey) -> Result<Owner> {
+    Owner::of(key).ok_or_else(|| Error::invalid("too many hierarchy names have owned consolidations"))
+}
+
 /// What the element functions of rules and of processes ask of a
 /// hierarchy (`DIMIX`, `ELPAR`, `ELISANC`, ...). Each language finds the
 /// dimension, the hierarchy and the elements its own way (they differ in
@@ -2902,6 +2908,44 @@ mod tests {
         assert_eq!(d.find_in(d.hierarchy("Berth").unwrap(), "EAST"), Some(east));
         assert!(d.lookup("By Quay", "East").is_err() && d.lookup("Leaves", "East").is_err());
         assert!(d.hierarchy("Berth").unwrap().by_name.get(&NameKey::new("pier")).is_none(), "a leaf");
+    }
+
+    /// An element names the hierarchy owning it in four bytes (an element
+    /// takes 24 bytes, it took 40), kept through a leaf made a consolidation,
+    /// an image's pieces and their bytes, and an earlier state of the
+    /// dimension.
+    #[test]
+    fn an_element_names_its_owning_hierarchy_in_four_bytes() {
+        assert_eq!(std::mem::size_of::<ElementEntry>(), 24);
+        let mut d = Dimension::new("Berth").unwrap();
+        d.add_hierarchy("By Quay").unwrap();
+        for l in ["North", "South"] {
+            d.add_element("By Quay", l, ElementType::Numeric).unwrap();
+        }
+        let quay = d.add_element("By Quay", "All Quays", ElementType::Consolidated).unwrap();
+        d.add_edge("By Quay", "All Quays", "North", 1.0).unwrap();
+        // A leaf of one hierarchy alone made a consolidation is that hierarchy's.
+        d.add_element("Berth", "East", ElementType::Numeric).unwrap();
+        d.add_element("Berth", "Pier", ElementType::Numeric).unwrap();
+        d.add_edge("Berth", "East", "Pier", 1.0).unwrap();
+        let east = d.lookup("Berth", "East").unwrap();
+        let north = d.lookup("By Quay", "North").unwrap();
+        let owner = |d: &Dimension, id| d.element(id).unwrap().hierarchy.map(|o| o.as_str().to_string());
+        let owning = |d: &Dimension, id| d.owning_hierarchy(id).unwrap().name().to_string();
+        assert_eq!(owner(&d, quay).as_deref(), Some("byquay"));
+        assert_eq!(owner(&d, east).as_deref(), Some("berth"));
+        assert_eq!(owner(&d, north), None);
+        assert_eq!((owning(&d, quay), owning(&d, east)), ("By Quay".to_string(), "Berth".to_string()));
+        let rebuilt = DimensionBuilder::rebuilt(&d);
+        assert_eq!(owner(&rebuilt, quay).as_deref(), Some("byquay"));
+        assert_eq!(owning(&rebuilt, quay), "By Quay");
+        assert_eq!(rebuilt.element_as_in(&d, quay), Some(quay));
+        assert_eq!(rebuilt.element_like(quay, "All Quays", ElementType::Consolidated, None), None, "a leaf it is not");
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&d.element(quay).unwrap(), &mut bytes).unwrap();
+        let back: ElementEntry = ciborium::from_reader(&bytes[..]).unwrap();
+        assert_eq!(back.hierarchy, d.element(quay).unwrap().hierarchy);
+        assert!(bytes.windows(6).any(|w| w == b"byquay"), "written as the name");
     }
 
     /// The members of a hierarchy are the elements put in and not taken
