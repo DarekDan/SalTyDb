@@ -270,11 +270,35 @@ impl Database {
 fn check_target(dir: &Path, to: &Path) -> Result<()> {
     let full = |p: &Path| -> PathBuf {
         let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
-        // (The folder may not exist yet: its parent's real path.)
-        match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
-            (Some(parent), Some(name)) => parent.join(name),
-            _ => p,
+        // (The folder and the folders above it may not exist yet: the real
+        // path of the nearest that does, and the rest after it, `..` taken
+        // back. On Windows a real path is written `\\?\` first: one not
+        // made real does not compare with it.)
+        let mut base = p.as_path();
+        let mut rest = Vec::new();
+        let real = loop {
+            if let Ok(real) = base.canonicalize() {
+                break real;
+            }
+            match (base.parent(), base.file_name()) {
+                (Some(up), Some(name)) => {
+                    rest.push(name.to_os_string());
+                    base = up;
+                }
+                _ => return p,
+            }
+        };
+        let mut out = real;
+        for name in rest.iter().rev() {
+            match Path::new(name).components().next() {
+                Some(std::path::Component::ParentDir) => {
+                    out.pop();
+                }
+                Some(std::path::Component::CurDir) => {}
+                _ => out.push(name),
+            }
         }
+        out
     };
     let (dir, to) = (dir.canonicalize().unwrap_or_else(|_| full(dir)), full(to));
     if to.starts_with(&dir) || dir.starts_with(&to) {

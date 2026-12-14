@@ -4183,7 +4183,9 @@ fn sensitive_changes_can_need_credentials_given_lately() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     for minutes in [0, 5] {
         let dir = tempfile::tempdir().unwrap();
-        let backups = dir.path().join("backups");
+        // (Outside the data folder, as a backup must be.)
+        let outside = tempfile::tempdir().unwrap();
+        let backups = outside.path().join("backups");
         let (base, registry) = start_with(dir.path(), |c| {
             c.security.mode = saltydb_core::SecurityMode::Basic;
             c.security.reauth_minutes = minutes;

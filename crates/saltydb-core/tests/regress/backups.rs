@@ -297,6 +297,17 @@ fn a_backup_goes_outside_the_data_folder_into_an_empty_one() {
     assert!(!inside.exists() && !inside.with_extension("partial").exists());
     let e = db.backup_into(db.dir.path().parent().unwrap()).unwrap_err().to_string();
     assert!(e.contains("outside the data folder"), "{e}");
+    // Inside it under folders not made yet (as `<backups>/<database>/<time>`
+    // where the backups' folder is in the data folder), or come back into it
+    // through folders not made yet: refused too.
+    let deep = db.dir.path().join("backups").join("C").join("now");
+    let e = db.backup_into(&deep).unwrap_err().to_string();
+    assert!(e.contains("outside the data folder"), "{e}");
+    assert!(!db.dir.path().join("backups").exists());
+    let name = db.dir.path().file_name().unwrap();
+    let back = db.dir.path().parent().unwrap().join("not-there").join("..").join(name).join("b");
+    let e = db.backup_into(&back).unwrap_err().to_string();
+    assert!(e.contains("outside the data folder"), "{e}");
     let backups = tempfile::tempdir().unwrap();
     std::fs::write(backups.path().join("x"), b"x").unwrap();
     let e = db.backup_into(backups.path()).unwrap_err().to_string();
