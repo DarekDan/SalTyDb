@@ -96,6 +96,9 @@ pub mod stats {
         /// Sparsity sets brought up to date from the cells changed since
         /// they were computed.
         pub nonzero_updates: u64,
+        /// Of those, sets that had cells added in place: no reader held
+        /// the set of the version before (it was copied).
+        pub nonzero_updates_in_place: u64,
         /// Slices computed in full, brought up to date, and reused as is.
         pub slices_computed: u64,
         pub slices_updated: u64,

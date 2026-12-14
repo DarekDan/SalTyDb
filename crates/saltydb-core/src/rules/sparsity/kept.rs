@@ -162,9 +162,20 @@ pub(in crate::rules) fn updated_set(
                     keys
                 } else {
                     let more = Arc::try_unwrap(more).unwrap_or_else(|shared| (*shared).clone());
-                    // (Taken over where nothing else holds it any more: the
-                    // older set is then not copied to add a few cells to it.)
-                    let keys = Arc::try_unwrap(keys).unwrap_or_else(|shared| (*shared).clone());
+                    // (Taken over where no reader holds it: the older set is
+                    // then not copied to add a few cells to it. The cache
+                    // kept it for the version before, so it was copied at
+                    // every update and both versions held, memory audit 26:
+                    // a query of that version that asks for it later works
+                    // it out again.)
+                    NZ_CACHE.write().give_up(slot, &keys);
+                    let keys = match Arc::try_unwrap(keys) {
+                        Ok(keys) => {
+                            stats::bump(|s| s.nonzero_updates_in_place += 1);
+                            keys
+                        }
+                        Err(shared) => (*shared).clone(),
+                    };
                     Arc::new(keys.union(more))
                 }
             }
@@ -433,6 +444,27 @@ impl NzCache {
     fn remove(&mut self, key: &NzKey) {
         if let Some((Some(gone), _)) = self.sets.remove(key) {
             self.bytes -= gone.bytes();
+        }
+    }
+
+    /// Lets go of `keys`, kept for versions of the cube, structure, region
+    /// and `dense` of `slot`, where nothing but the cache and the caller
+    /// holds it (the caller is to take it over).
+    pub(in crate::rules) fn give_up(&mut self, slot: (usize, u64, u64, bool), keys: &Arc<KeySet>) {
+        let Some(stamps) = self.stamps.get(&slot) else { return };
+        let held: Vec<NzKey> = stamps
+            .iter()
+            .map(|&stamp| NzKey { cube: slot.0, generation: slot.1, stamp, region: slot.2, dense: slot.3 })
+            .filter(|k| self.sets.get(k).is_some_and(|(set, _)| set.as_ref().is_some_and(|s| Arc::ptr_eq(s, keys))))
+            .collect();
+        if held.is_empty() || Arc::strong_count(keys) != held.len() + 1 {
+            return;
+        }
+        for k in &held {
+            self.remove(k);
+        }
+        if let Some(stamps) = self.stamps.get_mut(&slot) {
+            stamps.retain(|s| !held.iter().any(|k| k.stamp == *s));
         }
     }
 

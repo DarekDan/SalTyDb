@@ -789,6 +789,9 @@ fn sparsity_is_sound_for_random_rules() {
         }
     }
     let s = saltydb_core::rules::stats::take();
+    // (A set the cache kept for the version before was copied at every
+    // update, both kept: memory audit 26.)
+    assert!(s.nonzero_updates_in_place > 0, "sets brought up to date in place: none");
     assert!(s.nonzero_updates > 100, "sets brought up to date: {}", s.nonzero_updates);
     assert!(s.values_updated > 100, "values brought up to date: {}", s.values_updated);
 }

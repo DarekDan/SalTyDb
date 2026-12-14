@@ -603,6 +603,33 @@ pub(super) mod expand_tests {
         assert_eq!((cache.len(), cache.bytes()), (6, each * 6));
     }
 
+    /// A set kept for the versions before is given up to be brought up to
+    /// date in place where nothing but the cache holds it (it was copied at
+    /// every update, both versions kept: memory audit 26), and kept where a
+    /// reader holds it.
+    #[test]
+    fn a_set_no_reader_holds_is_given_up_to_its_update() {
+        let key = |stamp: u64, region: u64| NzKey { cube: 1, generation: 1, stamp, region, dense: false };
+        let slot = (1, 1, 5, false);
+        let keys = Arc::new(KeySet::from_flat(2, (0..2000).collect()));
+        let mut cache = NzCache::default();
+        // Kept for two versions (no cell added between them), and another region.
+        cache.insert_within(key(1, 5), Some(keys.clone()), usize::MAX);
+        cache.insert_within(key(2, 5), Some(keys.clone()), usize::MAX);
+        cache.insert_within(key(2, 6), Some(Arc::new(KeySet::from_flat(2, vec![1, 1]))), usize::MAX);
+        // A reader holds it: kept.
+        let reader = keys.clone();
+        cache.give_up(slot, &keys);
+        assert_eq!(cache.len(), 3);
+        drop(reader);
+        cache.give_up(slot, &keys);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&key(2, 6)).is_some() && cache.get(&key(1, 5)).is_none());
+        assert_eq!(cache.bytes(), cache.get(&key(2, 6)).unwrap().unwrap().bytes());
+        assert!(cache.stamps.get(&slot).is_none_or(|s| s.is_empty()));
+        assert!(Arc::try_unwrap(keys).is_ok(), "the caller's alone");
+    }
+
     fn set(n: u32) -> Option<Arc<FxHashSet<ElementId>>> {
         Some(Arc::new((0..n).collect()))
     }
