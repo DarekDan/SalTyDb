@@ -1153,7 +1153,8 @@ fn non_empty_grid(mdx: &str, factor: f64, spread: (usize, usize)) -> usize {
 /// written in where no cell is in two of them (one batch, or the pieces a
 /// database opened from its image holds): a list of the latest of every
 /// cell was made for each cube first (memory audit 18). Where a cell was
-/// written twice its latest value is written.
+/// written twice its latest value is written, the cells of the later
+/// batches alone looked up (the latest of every cell was listed first).
 #[test]
 fn a_checkpoint_writes_sandbox_cells_from_where_they_are() {
     let _one = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1219,7 +1220,9 @@ fn a_checkpoint_writes_sandbox_cells_from_where_they_are() {
         cells: vec![CellWrite { coords: vec![7, 9], value: CellValue::Number(5.0) }],
     }])
     .unwrap();
-    db.checkpoint().unwrap();
+    let peak = checkpoint(&db);
+    println!("with a cell written again: {:.1} MB at most", peak as f64 / 1e6);
+    assert!(peak < 8 << 20, "{peak} bytes to write a sandbox of {n} cells, one written again");
     drop(db);
     let db = Database::open(config()).unwrap();
     assert_eq!(sandbox(&db).changed_cells(), n);

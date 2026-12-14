@@ -1490,7 +1490,7 @@ enum PieceOut<'a> {
         revision: u64,
     },
     /// Cells of the sandbox before, in a cube.
-    SandboxCells(&'a str, &'a [crate::ops::CellWrite]),
+    SandboxCells(&'a str, &'a [&'a crate::ops::CellWrite]),
     PrivateViews(&'a (String, String, Vec<crate::view::View>)),
     PrivateSubsets(&'a (String, String, String, Vec<crate::dimension::Subset>)),
     Holds(&'a (String, String, crate::spread::Holds)),
@@ -1548,7 +1548,7 @@ fn write_catalog<W: Write>(w: &mut W, d: &CheckpointData, frames: &mut u64) -> R
     }
     for s in &d.sandboxes {
         put(PieceOut::Sandbox { name: &s.name, owner: &s.owner, shared_with: &s.shared_with, revision: s.revision() })?;
-        s.each_cube_changes(|cube, cells| cells.chunks(CHUNK).try_for_each(|c| put(PieceOut::SandboxCells(cube, c))))?;
+        s.each_cube_changes(CHUNK, |cube, cells| put(PieceOut::SandboxCells(cube, cells)))?;
     }
     for v in &d.private_views {
         put(PieceOut::PrivateViews(v))?;

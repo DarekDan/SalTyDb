@@ -90,9 +90,10 @@ struct Seen {
 struct SandboxCube {
     cube: String,
     batches: Vec<Arc<Vec<CellWrite>>>,
-    /// No cell is in two of the batches: each holds its cells' latest
-    /// values (one batch, or the pieces of a checkpoint image).
-    distinct: bool,
+    /// How many of the first batches no cell is in two of (one batch, or
+    /// the pieces of a checkpoint image): a cell of theirs is its latest
+    /// value unless a batch after them writes it again.
+    distinct: usize,
     /// The overlay built over a base cube. Model snapshots share it: it is
     /// brought up to date by whoever reads through it next.
     overlay: Arc<parking_lot::Mutex<Option<Overlay>>>,
@@ -177,24 +178,46 @@ impl Sandbox {
         state.cubes.values().map(|c| (c.cube.clone(), c.latest())).filter(|(_, cells)| !cells.is_empty()).collect()
     }
 
-    /// `changes`, a cube at a time.
+    /// The changed cells, a cube at a time and at most `chunk` at a time:
+    /// each cell once, with its latest value, taken from the batches where
+    /// they are. (A list of the latest of every cell was made for every
+    /// cube whose batches named a cell twice, at every checkpoint: memory
+    /// audit 18.) Only the cells of the batches after the first are looked
+    /// up by their coordinates: a cell of the first is passed over where a
+    /// later batch writes it again.
     pub(crate) fn each_cube_changes(
         &self,
-        mut each: impl FnMut(&str, &[CellWrite]) -> crate::Result<()>,
+        chunk: usize,
+        mut each: impl FnMut(&str, &[&CellWrite]) -> crate::Result<()>,
     ) -> crate::Result<()> {
+        let chunk = chunk.max(1);
         for c in self.contents().cubes.values() {
-            // Batches no cell is in twice are given as they are (a list of
-            // the latest of every cell was made for every cube at every
-            // checkpoint: memory audit 18).
-            if c.distinct || c.batches.len() == 1 {
-                for cells in c.batches.iter().filter(|b| !b.is_empty()) {
-                    each(&c.cube, cells)?;
+            // Where each cell of the batches after the distinct ones was
+            // written last.
+            let mut last: FxHashMap<&[crate::dimension::ElementId], (u32, u32)> = FxHashMap::default();
+            for (b, batch) in c.batches.iter().enumerate().skip(c.distinct.max(1)) {
+                for (i, w) in batch.iter().enumerate() {
+                    last.insert(w.coords.as_slice(), (b as u32, i as u32));
                 }
-                continue;
             }
-            let cells = c.latest();
-            if !cells.is_empty() {
-                each(&c.cube, &cells)?;
+            let mut out: Vec<&CellWrite> = Vec::with_capacity(chunk.min(c.batches.iter().map(|b| b.len()).sum()));
+            for (b, batch) in c.batches.iter().enumerate() {
+                for (i, w) in batch.iter().enumerate() {
+                    let latest = match last.get(w.coords.as_slice()) {
+                        Some(&at) => at == (b as u32, i as u32),
+                        None => true,
+                    };
+                    if latest {
+                        out.push(w);
+                        if out.len() == chunk {
+                            each(&c.cube, &out)?;
+                            out.clear();
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                each(&c.cube, &out)?;
             }
         }
         Ok(())
@@ -326,14 +349,16 @@ impl Writer<'_> {
             .cubes
             .entry(NameKey::new(cube))
             .or_insert_with(|| SandboxCube { cube: cube.to_string(), ..Default::default() });
-        entry.distinct = distinct && (entry.distinct || entry.batches.is_empty());
+        if entry.batches.is_empty() || (distinct && entry.distinct == entry.batches.len()) {
+            entry.distinct += 1;
+        }
         entry.batches.push(Arc::new(cells));
         if entry.batches.len() > MAX_BATCHES {
             // One batch with every cell once; the overlay starts over.
             *entry = SandboxCube {
                 cube: entry.cube.clone(),
                 batches: vec![Arc::new(entry.latest())],
-                distinct: true,
+                distinct: 1,
                 ..Default::default()
             };
         }
@@ -435,6 +460,50 @@ mod tests {
         assert_eq!(s.changed_cells(), 7);
         let back = Sandbox::restore(s.snapshot());
         assert_eq!(back.changes(), s.changes());
+    }
+
+    /// The changes a checkpoint writes: each cell once with its latest
+    /// value, from the batches where they are, in chunks (memory audit 18).
+    #[test]
+    fn each_cell_is_given_once_with_its_latest_value() {
+        let s = Sandbox::new("ann", "plan");
+        s.write("c", vec![w(&[1, 1], 1.0), w(&[1, 2], 2.0), w(&[1, 3], 3.0)]);
+        s.write("c", vec![w(&[1, 2], 20.0), w(&[1, 4], 4.0), w(&[1, 2], 21.0)]);
+        s.write("c", vec![w(&[1, 4], 40.0)]);
+        s.write("d", vec![w(&[2], 9.0), w(&[2], 10.0)]);
+        let mut got: Vec<(String, CellWrite)> = Vec::new();
+        let mut chunks = 0;
+        s.each_cube_changes(2, |cube, cells| {
+            assert!(!cells.is_empty() && cells.len() <= 2);
+            chunks += 1;
+            got.extend(cells.iter().map(|c| (cube.to_string(), (*c).clone())));
+            Ok(())
+        })
+        .unwrap();
+        let mut want: Vec<(String, CellWrite)> =
+            s.changes().into_iter().flat_map(|(cube, cells)| cells.into_iter().map(move |c| (cube.clone(), c))).collect();
+        // (One batch is given as it is: a cell twice in it comes twice, the
+        // later after.)
+        want.push(("d".into(), w(&[2], 9.0)));
+        let key = |x: &(String, CellWrite)| (x.0.clone(), x.1.coords.clone(), format!("{:?}", x.1.value));
+        got.sort_by_key(key);
+        want.sort_by_key(key);
+        assert_eq!(got, want);
+        assert_eq!(chunks, 3);
+        // Pieces of an image, then a write: the later batch alone is looked
+        // up, and a cell it writes again is given once.
+        let s = Sandbox::new("ann", "plan");
+        s.write_distinct("c", vec![w(&[1, 1], 1.0), w(&[1, 2], 2.0)]);
+        s.write_distinct("c", vec![w(&[1, 3], 3.0)]);
+        s.write("c", vec![w(&[1, 3], 30.0)]);
+        assert_eq!(s.state.lock().cubes[&NameKey::new("c")].distinct, 2);
+        let mut got = Vec::new();
+        s.each_cube_changes(64, |_, cells| {
+            got.extend(cells.iter().map(|c| (*c).clone()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, vec![w(&[1, 1], 1.0), w(&[1, 2], 2.0), w(&[1, 3], 30.0)]);
     }
 
     #[test]
