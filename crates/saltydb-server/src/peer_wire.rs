@@ -226,10 +226,16 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
     let (ca_pem, ca_key_file) = (ca_dir.join("ca.pem"), ca_dir.join("ca.key"));
     let ca_key = match std::fs::read_to_string(&ca_key_file) {
         Ok(pem) => {
+            let key = KeyPair::from_pem(&pem).map_err(|e| format!("cannot read {}: {e}", ca_key_file.display()))?;
+            // (A run stopped between the key and its certificate: the
+            // certificate is made again of the key, the authority's name and
+            // key the same. It stopped the next run, the key kept and of no
+            // use, until someone deleted it.)
             if !ca_pem.exists() {
-                return Err(format!("{} is there without {}", ca_key_file.display(), ca_pem.display()));
+                let cert = authority()?.self_signed(&key).map_err(made)?;
+                write_whole(&ca_pem, &cert.pem(), false).map_err(|e| io("write", &ca_pem, e))?;
             }
-            KeyPair::from_pem(&pem).map_err(|e| format!("cannot read {}: {e}", ca_key_file.display()))?
+            key
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if ca_pem.exists() {
@@ -241,8 +247,8 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
             }
             let key = KeyPair::generate().map_err(made)?;
             let cert = authority()?.self_signed(&key).map_err(made)?;
-            write_private(&ca_key_file, &key.serialize_pem()).map_err(|e| io("write", &ca_key_file, e))?;
-            std::fs::write(&ca_pem, cert.pem()).map_err(|e| io("write", &ca_pem, e))?;
+            write_whole(&ca_key_file, &key.serialize_pem(), true).map_err(|e| io("write", &ca_key_file, e))?;
+            write_whole(&ca_pem, &cert.pem(), false).map_err(|e| io("write", &ca_pem, e))?;
             key
         }
         Err(e) => return Err(io("read", &ca_key_file, e)),
@@ -255,8 +261,8 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
     let key = KeyPair::generate().map_err(made)?;
     let cert = params.signed_by(&key, &issuer).map_err(made)?;
     let (node_pem, node_key) = (out.join("node.pem"), out.join("node.key"));
-    write_private(&node_key, &key.serialize_pem()).map_err(|e| io("write", &node_key, e))?;
-    std::fs::write(&node_pem, cert.pem()).map_err(|e| io("write", &node_pem, e))?;
+    write_whole(&node_key, &key.serialize_pem(), true).map_err(|e| io("write", &node_key, e))?;
+    write_whole(&node_pem, &cert.pem(), false).map_err(|e| io("write", &node_pem, e))?;
     let copy = out.join("ca.pem");
     if copy != ca_pem {
         std::fs::copy(&ca_pem, &copy).map_err(|e| io("write", &copy, e))?;
@@ -264,23 +270,35 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
     Ok(())
 }
 
-/// Writes a private key: its owner's alone where the system has file modes.
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+/// Writes a file whole or not at all (beside it first, on the disk, then in
+/// its place: a run stopped half way left half a key, which no later run
+/// could read); a private key its owner's alone where the system has file
+/// modes.
+fn write_whole(path: &std::path::Path, text: &str, private: bool) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    let beside = path.with_file_name(name);
+    let _ = std::fs::remove_file(&beside);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?
-            .write_all(text.as_bytes())
+        options.mode(if private { 0o600 } else { 0o644 });
     }
     #[cfg(not(unix))]
-    {
-        std::fs::write(path, text)
+    let _ = private;
+    let written = (|| {
+        let mut f = options.open(&beside)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&beside, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
     }
+    written
 }
 
 #[cfg(test)]
@@ -363,5 +381,30 @@ mod tests {
         assert!(connecting.is_err() || reached.is_err());
         // Names no certificate can hold.
         assert!(issue_node_certificate("node a", &ca, &dir.path().join("x")).is_err());
+    }
+
+    /// Regression: a run stopped after the authority's key was written and
+    /// before its certificate left a key no later run would use ("is there
+    /// without"): the certificate is made again of the key, and a node
+    /// issued before it and one issued after reach each other.
+    #[test]
+    fn an_authority_key_without_its_certificate_has_it_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("authority");
+        issue_node_certificate("a", &ca, &dir.path().join("a")).unwrap();
+        let key = std::fs::read(ca.join("ca.key")).unwrap();
+        std::fs::remove_file(ca.join("ca.pem")).unwrap();
+        issue_node_certificate("b", &ca, &dir.path().join("b")).unwrap();
+        assert_eq!(std::fs::read(ca.join("ca.key")).unwrap(), key, "the key is kept");
+        let names: Vec<_> = std::fs::read_dir(&ca).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let (a, b) = (
+            PeerTls::load(&tls(dir.path(), "a"), "a").map_err(drop).unwrap(),
+            PeerTls::load(&tls(dir.path(), "b"), "b").unwrap(),
+        );
+        let (connecting, reached) = meet(&a, &b, "b");
+        assert!(connecting.is_ok() && reached.unwrap().names("a"));
+        let (connecting, reached) = meet(&b, &a, "a");
+        assert!(connecting.is_ok() && reached.unwrap().names("b"));
     }
 }
