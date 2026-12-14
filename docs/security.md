@@ -472,11 +472,38 @@ each node keeps its own logs) replaces the name by a stand-in made for the occas
 * as the author of annotations (`Creator`, the last to change one). The text of an annotation is
   left as it is.
 
-The write-ahead log segments that still hold the user's changes (the user made, their groups,
-their private views) go with the next checkpoint: `POST saltydb.PurgeDeleted` takes one at once.
+The write-ahead log segments that still name the user (the changes they made, the user made,
+their groups, their private views) go with the next checkpoint: `POST saltydb.PurgeDeleted` takes one at once.
 Not reached: backups, fault reports already written (`Reporting.Pseudonymize` names users by a
 stand-in in new ones), copies of the logs made elsewhere, and the name where a person typed it
 into data (a cell, an element, an annotation's text).
+
+## Sending the audit log to a log collector
+
+The server writes its audit log to files and has no network output of its own for it (no syslog,
+no collector protocol): an agent on the same machine that follows the files sends them on, over
+TLS where the collector takes it, keeps its place across restarts, and never holds the server up.
+
+* The audit log is `audit.ndjson` in the database's data folder, one JSON object a line; a line
+  ends with a newline once it is written whole (a line cut short by a stop is taken off when the
+  database opens). An entry:
+
+  ```json
+  {"id":42,"time":1796000000000,"user":"ann","description":"Signed in with a password from 10.0.0.5","object_type":"User","object_name":"ann","hash":"9f2c...64 hex digits"}
+  ```
+
+  `id` counts the entries from 0 across files; `time` is milliseconds since 1970-01-01 UTC;
+  `hash` is the SHA-256 chain (`--verify-audit-log`). `object_type` is the kind of thing
+  (`Cube`, `Dimension`, `User`, `Group`, `Request`, `Process`, ...).
+* Past `Engine.AuditLogMaxMb` the file is renamed `audit-<time>-<id>.ndjson` and a new
+  `audit.ndjson` begun: have the agent follow `audit*.ndjson` and track a file across a rename
+  by its identity, not its name, so that nothing is sent twice or left out. Files put aside are
+  deleted after `Engine.AuditLogKeepDays`: keep it longer than the agent can be behind.
+* The event log (`saltydb-events.ndjson.<date>` in the log folder, a file a day) is JSON lines
+  too, and is sent the same way where operations want it.
+* A copy kept by the collector is also what shows a log changed on the server: compare the
+  hash of its last entry with the server's. `saltydb.ForgetUser` rewrites the server's copy; it
+  does not reach the collector's.
 
 ## Secrets at rest
 
