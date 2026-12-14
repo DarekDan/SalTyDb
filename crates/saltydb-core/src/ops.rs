@@ -575,21 +575,18 @@ pub struct NamedCells {
     pub cube: String,
     pub cells: Vec<(Vec<String>, CellValue)>,
     /// Whether the values are added to the cells (see [`Op::IncrementCells`]).
-    #[serde(default)]
     pub add: bool,
     /// Per dimension, each element the names stand for, with its type and
     /// hierarchy where the writes were staged: a name is taken for the
     /// element of that name, type and hierarchy, as [`Op::Addressed`]
     /// follows its ids (a cell of a leaf another writer made a
-    /// consolidation is left out). Empty: by name alone (writes logged
-    /// before).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// consolidation is left out). One list a dimension of the cube: the
+    /// writes of a list of another length are left out whole.
     pub meant: Vec<Vec<AddressedElement>>,
     /// Per cell, the ids its names stood for where the writes were staged:
     /// each is followed through [`NamedCells::meant`] by id, so two
     /// elements of one name (consolidations of two hierarchies) stay two.
-    /// Empty: by name.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// One a cell.
     pub coords: Vec<Vec<ElementId>>,
 }
 

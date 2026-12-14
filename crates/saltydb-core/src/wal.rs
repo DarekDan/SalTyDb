@@ -51,7 +51,6 @@ pub struct LogRecord {
     /// Shard logs: catalog LSN the transaction was validated against.
     /// Recovery applies the record after that catalog record and before
     /// the next one.
-    #[serde(default)]
     pub catalog_lsn: u64,
     /// Who made the change (the user the writing thread acted for); none
     /// for changes made by no user.

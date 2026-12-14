@@ -139,27 +139,23 @@ pub(super) fn is_data(op: &Op) -> bool {
     op.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube) && !cube.starts_with('}'))
 }
 
-/// Element id of a name in any hierarchy of a dimension (writes logged
-/// without what their names meant).
-fn lookup(d: &Dimension, name: &str) -> Option<ElementId> {
-    d.default_hierarchy()
-        .and_then(|h| d.lookup_in(h, name).ok())
-        .or_else(|| d.hierarchies().find_map(|h| d.lookup_in(h, name).ok()))
-}
-
 /// Applies a prepared transaction's writes. A name is taken for the element
 /// of that name, type and hierarchy it stood for where the writes were
 /// staged (see [`NamedCells::meant`]), as a commit on one node follows its
 /// cells. Cells whose elements no longer exist so, or that no longer take
-/// the value, are dropped the same way on every replica. Whether a rule
-/// gives a cell its value or a lock holds it is not asked: the transaction
-/// was taken when it was prepared, and a replica that has rules or a lock set
-/// since before it applies the commit keeps the cells as the others do (see
-/// `validate_writes_as`).
+/// the value, are dropped the same way on every replica, and so are writes
+/// that do not say what their names meant (one list a dimension, one place
+/// a cell). Whether a rule gives a cell its value or a lock holds it is not
+/// asked: the transaction was taken when it was prepared, and a replica
+/// that has rules or a lock set since before it applies the commit keeps
+/// the cells as the others do (see `validate_writes_as`).
 pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<Effect>) -> Result<()> {
     for w in &p.writes {
         let Ok(c) = model.cube(&w.cube).cloned() else { continue };
         let Ok(dims) = model.cube_dimensions(&c) else { continue };
+        if w.meant.len() != dims.len() || w.coords.len() != w.cells.len() {
+            continue;
+        }
         // Per dimension, each element meant (by its id where the writes
         // were staged, and by its name) and its element here (`None`: none
         // of that name, type and hierarchy).
@@ -177,20 +173,14 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
                     .collect()
             })
             .collect();
-        let by_meant = meant.len() == dims.len() && w.coords.len() == w.cells.len();
         let mut cells = Vec::with_capacity(w.cells.len());
-        'cells: for (i, (names, value)) in w.cells.iter().enumerate() {
-            if names.len() != dims.len() || (by_meant && w.coords[i].len() != dims.len()) {
+        'cells: for ((names, value), at) in w.cells.iter().zip(&w.coords) {
+            if names.len() != dims.len() || at.len() != dims.len() {
                 continue;
             }
             let mut coords = Vec::with_capacity(names.len());
-            for (k, (d, n)) in dims.iter().zip(names).enumerate() {
-                let like = if by_meant { meant[k].get(&w.coords[i][k]).copied() } else { None };
-                let found = match like {
-                    Some(like) => like,
-                    None => lookup(d, n),
-                };
-                match found {
+            for (k, id) in at.iter().enumerate() {
+                match meant[k].get(id).copied().flatten() {
                     Some(id) => coords.push(id),
                     None => continue 'cells,
                 }

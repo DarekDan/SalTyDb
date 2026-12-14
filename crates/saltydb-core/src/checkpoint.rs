@@ -1424,16 +1424,11 @@ pub(crate) struct CubeSnapshot {
     pub numeric_values: Vec<f64>,
     pub text_coords: Vec<ElementId>,
     pub text_values: Vec<String>,
-    #[serde(default)]
     pub created_ms: u64,
-    #[serde(default)]
     pub data_updated_ms: u64,
     /// Shard owning the cube.
-    #[serde(default)]
     pub shard: u32,
-    #[serde(default)]
     pub rules: Option<String>,
-    #[serde(default)]
     pub views: Vec<crate::view::View>,
     /// The move that last brought the cube to its shard.
     pub moved: Option<crate::cube::Moved>,
@@ -1927,5 +1922,86 @@ mod numbers_tests {
         let wide: Vec<ElementId> = (0..500).flat_map(|i| [i, 1 << 29, i * 3, 7, 1_000_000_000]).collect();
         round_trip(5, wide, (0..500).map(|i| i as f64 * 0.001).collect());
         round_trip(2, Vec::new(), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod stored_fields_tests {
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+
+    /// Whether `value`, written out and read back without its field `field`,
+    /// is refused.
+    fn refused_without<T: Serialize + DeserializeOwned>(value: &T, field: &str) -> bool {
+        let mut v = ciborium::Value::serialized(value).unwrap();
+        let ciborium::Value::Map(entries) = &mut v else { panic!("a map") };
+        let before = entries.len();
+        entries.retain(|(k, _)| k.as_text() != Some(field));
+        assert_eq!(entries.len() + 1, before, "{field} written");
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&v, &mut bytes).unwrap();
+        ciborium::from_reader::<T, _>(&bytes[..]).is_err()
+    }
+
+    /// What images, logs and consensus entries hold is written whole and
+    /// read whole: a field left out is refused, not taken as its default
+    /// (the formats are versioned, and a file of another version is refused
+    /// before its frames are read).
+    #[test]
+    fn a_stored_field_left_out_is_refused() {
+        let cube = super::CubeSnapshot {
+            name: "C".into(),
+            dimensions: vec!["A".into()],
+            numeric_coords: Vec::new(),
+            numeric_values: Vec::new(),
+            text_coords: Vec::new(),
+            text_values: Vec::new(),
+            created_ms: 1,
+            data_updated_ms: 2,
+            shard: 0,
+            rules: None,
+            views: Vec::new(),
+            moved: None,
+        };
+        // (An `Option` left out reads as `None` whatever the attributes say.)
+        for field in ["created_ms", "data_updated_ms", "shard", "views"] {
+            assert!(refused_without(&cube, field), "CubeSnapshot.{field}");
+        }
+        let sandbox = crate::sandbox::SandboxSnapshot { revision: 3, ..Default::default() };
+        assert!(refused_without(&sandbox, "revision"), "SandboxSnapshot.revision");
+        let view = crate::view::NativeView {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            titles: Vec::new(),
+            suppress_empty_columns: false,
+            suppress_empty_rows: false,
+            format_string: String::new(),
+            extract: crate::view::ViewExtract::default(),
+        };
+        assert!(refused_without(&view, "extract"), "NativeView.extract");
+        assert!(
+            refused_without(&crate::view::ViewExtract::default(), "skip_consolidated_strings"),
+            "ViewExtract.skip_consolidated_strings"
+        );
+        let record = crate::wal::LogRecord {
+            lsn: 1,
+            timestamp_us: 1,
+            ops: Vec::new(),
+            catalog_lsn: 0,
+            user: None,
+            users: Vec::new(),
+            depends: None,
+        };
+        assert!(refused_without(&record, "catalog_lsn"), "LogRecord.catalog_lsn");
+        let named = crate::ops::NamedCells {
+            cube: "C".into(),
+            cells: Vec::new(),
+            add: false,
+            meant: Vec::new(),
+            coords: Vec::new(),
+        };
+        for field in ["add", "meant", "coords"] {
+            assert!(refused_without(&named, field), "NamedCells.{field}");
+        }
     }
 }
