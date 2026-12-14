@@ -432,9 +432,13 @@ fn needs_fresh_sign_in(op: &Op) -> bool {
         | Op::CreateGroup { .. }
         | Op::DeleteGroup { .. }
         | Op::CreateApiToken { .. } => true,
-        Op::WriteCells { cube, .. } | Op::SandboxWrite { cube, .. } => {
-            cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX)
-        }
+        // (A control cube's rules decide its cells as much as a write does.)
+        Op::WriteCells { cube, .. }
+        | Op::SandboxWrite { cube, .. }
+        | Op::IncrementCells { cube, .. }
+        | Op::ClearCube { cube }
+        | Op::SetRules { cube, .. } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        Op::Addressed { op, .. } => needs_fresh_sign_in(op),
         _ => false,
     }
 }

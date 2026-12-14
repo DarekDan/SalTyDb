@@ -4206,6 +4206,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             ("POST", "Groups", json!({ "Name": "Auditors" })),
             ("POST", "Users('ana')/saltydb.CreateApiToken", json!({ "Name": "t" })),
             ("POST", "Cubes('%7DClientGroups')/tm1.Update", membership.clone()),
+            ("PATCH", "Cubes('%7DClientGroups')", json!({ "Rules": "" })),
             ("POST", "saltydb.Backup", json!({})),
             ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
             ("DELETE", "Users('ana')", Value::Null),

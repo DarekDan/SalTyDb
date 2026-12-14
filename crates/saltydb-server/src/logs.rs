@@ -611,7 +611,7 @@ fn forget_name_in(
     use std::io::{BufRead, Write};
     fn scrub(v: &mut Value, name: &str, stand_in: &str) -> bool {
         match v {
-            Value::String(s) => match saltydb_core::audit::replace_name(s, name, stand_in) {
+            Value::String(s) => match replace_text(s, name, stand_in) {
                 Some(r) => {
                     *s = r;
                     true
@@ -644,7 +644,7 @@ fn forget_name_in(
             let text = String::from_utf8_lossy(&line);
             let new = match serde_json::from_str::<Value>(&text) {
                 Ok(mut v) => scrub(&mut v, name, stand_in).then(|| v.to_string()),
-                Err(_) => saltydb_core::audit::replace_name(&text, name, stand_in),
+                Err(_) => replace_text(&text, name, stand_in),
             };
             match new {
                 Some(new) => {
@@ -668,6 +668,17 @@ fn forget_name_in(
     Ok((changed, left))
 }
 
+/// `text` with `name` replaced where it stands alone (see
+/// `audit::replace_name`), read as written or, where it is not found so,
+/// with its percent escapes decoded: the access line's path is the one the
+/// client sent (`Users(%27ann%27)`, `Users('Jo%20Doe')`).
+fn replace_text(text: &str, name: &str, stand_in: &str) -> Option<String> {
+    saltydb_core::audit::replace_name(text, name, stand_in).or_else(|| {
+        let decoded = crate::odata::percent_decode(text, false).ok().filter(|d| d != text)?;
+        saltydb_core::audit::replace_name(&decoded, name, stand_in)
+    })
+}
+
 #[cfg(test)]
 mod message_tests {
     use super::*;
@@ -681,18 +692,20 @@ mod message_tests {
         let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
         write(
             "saltydb-events.ndjson.2026-12-01",
-            "{\"fields\":{\"message\":\"request\",\"user\":\"Ann\"}}\n{\"fields\":{\"message\":\"started\"}}\nnot json: ann left\n",
+            "{\"fields\":{\"message\":\"request\",\"user\":\"Ann\"}}\n{\"fields\":{\"message\":\"started\"}}\nnot json: ann left\n\
+             {\"fields\":{\"path\":\"/api/v1/Users(%27ann%27)\"}}\n",
         );
         write("saltydb-events.ndjson.2026-12-02", "{\"fields\":{\"message\":\"Joanna, annex\"}}\n");
         write("saltydb-events.ndjson.2026-12-03", "{\"fields\":{\"user\":\"ann\"}}\n");
         write("other.txt", "ann\n");
         let (changed, left) = forget_name_in(dir.path(), "ANN", "erased-1").unwrap();
-        assert_eq!(changed, 2);
+        assert_eq!(changed, 3);
         assert_eq!(left.unwrap().file_name().unwrap(), "saltydb-events.ndjson.2026-12-03");
         let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert_eq!(
             read("saltydb-events.ndjson.2026-12-01"),
-            "{\"fields\":{\"message\":\"request\",\"user\":\"erased-1\"}}\n{\"fields\":{\"message\":\"started\"}}\nnot json: erased-1 left\n"
+            "{\"fields\":{\"message\":\"request\",\"user\":\"erased-1\"}}\n{\"fields\":{\"message\":\"started\"}}\nnot json: erased-1 left\n\
+             {\"fields\":{\"path\":\"/api/v1/Users('erased-1')\"}}\n"
         );
         assert_eq!(read("saltydb-events.ndjson.2026-12-02"), "{\"fields\":{\"message\":\"Joanna, annex\"}}\n");
         assert_eq!(read("saltydb-events.ndjson.2026-12-03"), "{\"fields\":{\"user\":\"ann\"}}\n");
