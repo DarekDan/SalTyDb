@@ -4352,3 +4352,76 @@ fn account_rules_remember_expire_and_disable() {
     assert_eq!(sign_in("rue", "rue-password-5").status, 200);
     assert_eq!(sign_in("sol", "sol-password-1").status, 401);
 }
+
+/// `saltydb.ForgetUser` replaces a deleted user's name by one stand-in in
+/// the audit log (its chain made again, checking whole), and as the author
+/// of annotations; it says what it did in the audit log without the name.
+/// A user that still exists is refused, and only a full administrator may.
+#[test]
+fn a_deleted_users_name_can_be_forgotten() {
+    use base64::Engine;
+    let auth = |user: &str, pw: &str| {
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
+    };
+    let admin = auth("Admin", ADMIN_PASSWORD);
+    let dir = tempfile::tempdir().unwrap();
+    let (base, registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let as_admin =
+        |method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", &admin)], body);
+    for d in ["Area", "Figure"] {
+        let e = if d == "Area" { "North" } else { "v" };
+        let a = as_admin(
+            "POST",
+            "Dimensions",
+            json!({ "Name": d, "Hierarchies": [{ "Name": d, "Elements": [{ "Name": e }] }] }),
+        );
+        assert_eq!(a.status, 201, "{}", a.text);
+    }
+    let a = as_admin(
+        "POST",
+        "Cubes",
+        json!({ "Name": "Props", "Dimensions@odata.bind": ["Dimensions('Area')", "Dimensions('Figure')"] }),
+    );
+    assert_eq!(a.status, 201, "{}", a.text);
+    let a = as_admin(
+        "POST",
+        "Users",
+        json!({ "Name": "wren", "Password": "wren-password-1", "Groups@odata.bind": ["Groups('ADMIN')"] }),
+    );
+    assert_eq!(a.status, 201, "{}", a.text);
+    let wren = auth("wren", "wren-password-1");
+    let member = |d: &str, e: &str| format!("Dimensions('{d}')/Hierarchies('{d}')/Members('{e}')");
+    let note = json!({
+        "Text": "checked by wren",
+        "ApplicationContext": [{ "Facet@odata.bind": "ApplicationContextFacets('}Cubes')", "Value": "Props" }],
+        "DimensionalContext@odata.bind": [member("Area", "North"), member("Figure", "v")],
+    });
+    let a = send(&base, "POST", "Annotations", &[("Authorization", &wren)], note);
+    assert_eq!(a.status, 201, "{}", a.text);
+    assert_eq!(send(&base, "POST", "Dimensions", &[("Authorization", &wren)], json!({ "Name": "d1" })).status, 201);
+    // Still a user: refused. Not an administrator: refused.
+    let a = as_admin("POST", "saltydb.ForgetUser", json!({ "Name": "wren" }));
+    assert!(a.status == 400 && a.text.contains("delete the user first"), "{} {}", a.status, a.text);
+    assert_eq!(as_admin("DELETE", "Users('wren')", Value::Null).status, 204);
+    let log = registry.default_db().config().storage.data_directory.join(saltydb_core::audit::FILE);
+    let before = std::fs::read_to_string(&log).unwrap();
+    assert!(before.matches("wren").count() >= 4, "{before}");
+    let a = as_admin("POST", "saltydb.ForgetUser", json!({ "Name": "WREN" }));
+    assert_eq!(a.status, 200, "{}", a.text);
+    let v = a.json();
+    let stand_in = v["StandIn"].as_str().unwrap().to_string();
+    assert!(stand_in.starts_with("erased-") && stand_in.len() == 17, "{v}");
+    assert!(v["AuditLogEntries"].as_u64().unwrap() >= 4, "{v}");
+    assert_eq!(v["Annotations"], 1, "{v}");
+    let after = std::fs::read_to_string(&log).unwrap();
+    assert!(!after.to_lowercase().contains("wren"), "{after}");
+    assert!(after.contains(&format!("\"{stand_in}\"")), "{after}");
+    assert!(after.contains("A deleted user's name replaced by"), "{after}");
+    assert_eq!(after.lines().count(), before.lines().count() + 1);
+    assert!(saltydb_core::audit::verify(&log).is_ok(), "{:?}", saltydb_core::audit::verify(&log));
+    let notes = as_admin("GET", "Annotations", Value::Null).json();
+    assert_eq!(notes["value"][0]["Creator"], stand_in.as_str(), "{notes}");
+    // The log goes on whole.
+    assert_eq!(as_admin("POST", "Dimensions", json!({ "Name": "d2" })).status, 201);
+    assert!(saltydb_core::audit::verify(&log).is_ok());
+}

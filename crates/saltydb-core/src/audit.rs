@@ -305,6 +305,59 @@ impl<T: Numbered> Log<T> {
         Ok(copies)
     }
 
+    /// Changes entries where they lie, every file of the log, and makes the
+    /// chain again over them (each entry's hash from the one before it, as
+    /// written): `change` says whether it changed an entry. Gives how many
+    /// were changed and the id of the first. A log whose chain is broken
+    /// is not rewritten (that would make what was changed in it look
+    /// whole). No entry is written meanwhile. A file without a change, and
+    /// none before it, is left as it was.
+    pub fn rewrite(&self, mut change: impl FnMut(&mut T) -> bool) -> std::io::Result<(usize, Option<u64>)> {
+        let mut w = self.out.lock();
+        if let Some(mut out) = w.out.take() {
+            out.flush()?;
+        }
+        verify(&self.path).map_err(|e| std::io::Error::other(format!("not rewritten: {e}")))?;
+        let (mut previous, mut changed, mut first) = (String::new(), 0usize, None);
+        for file in files_of(&self.path) {
+            let Ok(f) = File::open(&file) else { continue };
+            let made = file.with_extension("ndjson.rewritten");
+            let mut out = BufWriter::with_capacity(1 << 16, File::create(&made)?);
+            for line in BufReader::new(f).lines() {
+                let line = line?;
+                match serde_json::from_str::<T>(&line) {
+                    Ok(mut e) => {
+                        if change(&mut e) {
+                            changed += 1;
+                            first.get_or_insert(e.id());
+                        }
+                        e.set_hash(String::new());
+                        let bare = serde_json::to_vec(&e).map_err(std::io::Error::other)?;
+                        let hash = chained(&previous, &bare);
+                        e.set_hash(hash.clone());
+                        previous = hash;
+                        out.write_all(&serde_json::to_vec(&e).map_err(std::io::Error::other)?)?;
+                    }
+                    // (Only an empty line: the chain was checked whole.)
+                    Err(_) => out.write_all(line.as_bytes())?,
+                }
+                out.write_all(b"\n")?;
+            }
+            let out = out.into_inner().map_err(|e| e.into_error())?;
+            if first.is_none() {
+                drop(out);
+                fs::remove_file(&made)?;
+                continue;
+            }
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&made, &file)?;
+        }
+        w.last = previous;
+        w.len = fs::metadata(&self.path).map_or(0, |m| m.len());
+        Ok((changed, first))
+    }
+
     /// The entries `keep` accepts, oldest first, from every file.
     pub fn read(&self, mut keep: impl FnMut(&T) -> bool) -> Vec<T> {
         let mut out = Vec::new();
@@ -334,6 +387,44 @@ impl<T: Numbered> Log<T> {
             }
         }
     }
+}
+
+/// `text` with `name` replaced by `stand_in` wherever it stands alone, in
+/// any case of letters (not inside a longer name: next to a letter or a
+/// digit it is not the name); `None` where it is nowhere.
+pub fn replace_name(text: &str, name: &str, stand_in: &str) -> Option<String> {
+    let wanted: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let word = |c: char| c.is_alphanumeric();
+    let mut out = String::new();
+    let (mut at, mut copied, mut found) = (0, 0, false);
+    while at < chars.len() {
+        // The name's letters from here, as many as it has once lowered.
+        let mut lowered = Vec::with_capacity(wanted.len());
+        let mut end = at;
+        while lowered.len() < wanted.len() && end < chars.len() {
+            lowered.extend(chars[end].1.to_lowercase());
+            end += 1;
+        }
+        let alone = at == 0 || !word(chars[at - 1].1);
+        if lowered == wanted && alone && (end == chars.len() || !word(chars[end].1)) {
+            let (from, to) = (chars[at].0, chars.get(end).map_or(text.len(), |c| c.0));
+            out.push_str(&text[copied..from]);
+            out.push_str(stand_in);
+            copied = to;
+            found = true;
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    found.then(|| {
+        out.push_str(&text[copied..]);
+        out
+    })
 }
 
 /// Checks an audit log's chain, every file of it, oldest first: the number
@@ -454,6 +545,66 @@ mod chain_tests {
         let log: AuditLog = Log::open(other.clone());
         log.append(vec![entry(0)]);
         assert_eq!(verify(&other), Ok(1));
+    }
+
+    /// A name is replaced where it stands alone, in any case of letters, not
+    /// inside a longer name.
+    #[test]
+    fn a_name_is_replaced_where_it_stands_alone() {
+        let r = |t: &str| replace_name(t, "Ann", "erased-1");
+        assert_eq!(r("ann").as_deref(), Some("erased-1"));
+        assert_eq!(r("Signed in: ANN, then Ann.").as_deref(), Some("Signed in: erased-1, then erased-1."));
+        assert_eq!(r("Groups of 'ann' set"), Some("Groups of 'erased-1' set".into()));
+        assert_eq!(r("Joanna and annex and ann2 and Joann"), None);
+        assert_eq!(replace_name("x jo.doe@x.org y", "Jo.Doe@x.org", "s"), Some("x s y".into()));
+        assert_eq!(replace_name("Ünal and ünal", "ÜNAL", "s"), Some("s and s".into()));
+        assert_eq!(replace_name("anything", "", "s"), None);
+    }
+
+    /// Entries rewritten where they lie, across the files the log was put
+    /// aside into: the chain is made again and checks whole, the entries
+    /// before the first changed file are left as they were, and the log goes
+    /// on from the new chain; a log whose chain was broken is not rewritten.
+    #[test]
+    fn a_rewritten_log_checks_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let keeping = Keeping { max_bytes: 600, keep_days: 0 };
+        let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+        for n in 0..12 {
+            log.append(vec![entry(n)]);
+        }
+        let files = files_of(&path);
+        assert!(files.len() > 2, "{files:?}");
+        let first_file = fs::read(&files[0]).unwrap();
+        let (changed, first) = log
+            .rewrite(|e| {
+                let hit = e.object_name == "C7" || e.object_name == "C9";
+                if hit {
+                    e.user = "erased".into();
+                }
+                hit
+            })
+            .unwrap();
+        assert_eq!((changed, first), (2, Some(7)));
+        assert_eq!(verify(&path), Ok(12));
+        assert_eq!(fs::read(&files[0]).unwrap(), first_file, "a file before the first change is left");
+        let users: Vec<String> = log.read(|_| true).into_iter().map(|e| e.user).collect();
+        assert_eq!(users.iter().filter(|u| *u == "erased").count(), 2);
+        // Written on from the new chain, and after reopening.
+        log.append(vec![entry(12)]);
+        assert_eq!(verify(&path), Ok(13));
+        drop(log);
+        let log: AuditLog = Log::open_keeping(path.clone(), keeping);
+        log.append(vec![entry(13)]);
+        assert_eq!(verify(&path), Ok(14));
+        // Broken first: refused, nothing written.
+        let aside = files_of(&path)[0].clone();
+        let text = fs::read_to_string(&aside).unwrap();
+        fs::write(&aside, text.replacen("Cube created 1", "Cube created 8", 1)).unwrap();
+        assert!(log.rewrite(|_| true).is_err());
+        assert!(fs::read_to_string(&aside).unwrap().contains("Cube created 8"));
+        assert_eq!(log.read(|e| e.user == "rowan").len(), 12);
     }
 
     /// Entries chain by hash across the files the log is put aside into and

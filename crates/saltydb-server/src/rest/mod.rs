@@ -1179,6 +1179,7 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                     "saltydb.rebalance",
                     "saltydb.backup",
                     "saltydb.purgedeleted",
+                    "saltydb.forgetuser",
                     "saltydb.clusterstatus",
                     "saltydb.accessreview",
                 ]
@@ -2344,6 +2345,92 @@ fn access_review(model: &Model) -> R<Reply> {
     ))
 }
 
+/// `saltydb.ForgetUser` (`{"Name": "..."}`): a deleted user's name replaced
+/// by a stand-in made for the occasion (`erased-` and ten random hex
+/// digits, kept nowhere with the name) in the audit log, whose chain is made
+/// again, in the event log's files the server no longer writes to, and as
+/// the author of annotations. The write-ahead log segments that still name
+/// the user go with the next checkpoint (`saltydb.PurgeDeleted` takes one
+/// at once).
+fn forget_user(db: &mut dyn Backend, svc: &Services, body: &Value) -> R<Reply> {
+    use saltydb_core::NameKey;
+    let name = body
+        .get("Name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| bad_request("'Name' is required"))?;
+    // (Each node keeps logs of its own.)
+    if svc.cluster.is_some() {
+        return Err(bad_request("not on a cluster: a name is forgotten on a single server"));
+    }
+    let database = db.database().ok_or_else(|| bad_request("not inside a transaction"))?.clone();
+    if database.model().user(name).is_some() {
+        return Err(bad_request(format!("'{name}' is a user: delete the user first")));
+    }
+    let stand_in = {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 5];
+        ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| bad_request("no random numbers"))?;
+        format!("erased-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    };
+    let key = NameKey::new(name);
+    let is = |n: &str| NameKey::new(n) == key;
+    let mut annotations = 0;
+    for a in database.model().annotations().iter() {
+        if !(is(&a.creator) || a.updated_by.as_deref().is_some_and(is)) {
+            continue;
+        }
+        let mut a = (**a).clone();
+        if is(&a.creator) {
+            a.creator.clone_from(&stand_in);
+        }
+        if a.updated_by.as_deref().is_some_and(is) {
+            a.updated_by = Some(stand_in.clone());
+        }
+        // (One whose cell is gone stays as it is, and is not counted.)
+        if Database::execute(&database, vec![Op::SetAnnotation { annotation: a }]).is_ok() {
+            annotations += 1;
+        }
+    }
+    let (entries, from) = database.rewrite_audit_log(|e| {
+        let mut hit = false;
+        if is(&e.user) {
+            e.user.clone_from(&stand_in);
+            hit = true;
+        }
+        for text in [&mut e.object_name, &mut e.description] {
+            if let Some(new) = saltydb_core::audit::replace_name(text, name, &stand_in) {
+                *text = new;
+                hit = true;
+            }
+        }
+        hit
+    })?;
+    let (lines, left) = crate::logs::forget_name(name, &stand_in)
+        .map_err(|e| Reply::error(500, "500", format!("the event log: {e}")))?;
+    let chain = from.map_or(String::new(), |id| format!(" (its chain made again from entry {id})"));
+    database.audit_event(
+        &principal().user,
+        "User",
+        &stand_in,
+        format!(
+            "A deleted user's name replaced by {stand_in}: {entries} audit log entries{chain}, {lines} event log lines, {annotations} annotations"
+        ),
+    );
+    Ok(Reply::json(
+        200,
+        json!({
+            "@odata.context": "$metadata#saltydb.ForgetUser",
+            "StandIn": stand_in,
+            "AuditLogEntries": entries,
+            "ChainFrom": from,
+            "EventLogLines": lines,
+            "EventLogLeft": left.map(|p| p.display().to_string()),
+            "Annotations": annotations,
+        }),
+    ))
+}
+
 /// The cluster: its status for operations administrators; its membership
 /// and where cubes lie for full administrators only.
 fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) -> R<Reply> {
@@ -2363,6 +2450,9 @@ fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) -> R<Reply>
         return Err(sign_in_again("This action").into());
     }
     let body = parse_body(body)?;
+    if name == "saltydb.forgetuser" {
+        return forget_user(db, svc, &body);
+    }
     if name == "saltydb.backup" || name == "saltydb.purgedeleted" {
         // (A cluster node is brought back by joining again; its consensus
         // logs hold what a checkpoint here does not reach.)

@@ -452,6 +452,32 @@ checkpointed and replicated with the catalog, and are removed with their user, c
 * Any user who can read the cube or dimension may create them.
 * Nobody else sees them, administrators included.
 
+## Forgetting a deleted user
+
+A deleted user stays named where their actions were recorded. `POST saltydb.ForgetUser`
+`{"Name": "..."}` (full administrators; refused while the user exists, and on a cluster, where
+each node keeps its own logs) replaces the name by a stand-in made for the occasion
+(`erased-` and ten random hex digits; nothing keeps the two together):
+
+* in the audit log, every file of it: the user of an entry, and the name where it stands alone in
+  its object name and description (any case of letters; not inside a longer name). The chain is
+  made again over the entries and checks whole with `--verify-audit-log`; a log whose chain is
+  already broken is not rewritten (that would make what was changed in it look whole). A copy
+  of the log taken before (a backup, a log shipper's) still has the name and the old hashes; the
+  last line written says how many entries were changed and from which entry the chain was made
+  again, without the name.
+* in the event log's files (`saltydb-events.ndjson.*`), each line's text values, every file but
+  the newest, which the server is writing into: the answer names it as `EventLogLeft`; run the
+  action again after the next day's file has started.
+* as the author of annotations (`Creator`, the last to change one). The text of an annotation is
+  left as it is.
+
+The write-ahead log segments that still hold the user's changes (the user made, their groups,
+their private views) go with the next checkpoint: `POST saltydb.PurgeDeleted` takes one at once.
+Not reached: backups, fault reports already written (`Reporting.Pseudonymize` names users by a
+stand-in in new ones), copies of the logs made elsewhere, and the name where a person typed it
+into data (a cell, an element, an annotation's text).
+
 ## Secrets at rest
 
 The server's secret key is a file kept apart from the data: `Server.SecretKeyFile` names it (or

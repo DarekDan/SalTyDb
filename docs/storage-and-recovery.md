@@ -394,7 +394,8 @@ yet (on Windows a run file a reader still has mapped; the next checkpoint remove
 
 It is taken on a single server, not on a cluster (whose consensus logs hold the changes too).
 What it does not reach: backups (remove those that hold the data, or let `BackupKeep` age them
-out), sandboxes (a user's own copy of cells), the audit log, and the blocks of the files removed,
+out), sandboxes (a user's own copy of cells), the audit log (a deleted user's name is replaced in
+it by `saltydb.ForgetUser`: see [security](security.md#forgetting-a-deleted-user)), and the blocks of the files removed,
 which the operating system frees but does not overwrite. Where data must not be readable from
 the disk after it is deleted, keep the data folder and the backups on an encrypted volume; on
 solid-state disks overwriting a file in place does not reach the blocks it was in anyway.

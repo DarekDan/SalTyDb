@@ -588,9 +588,117 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
     }
 }
 
+/// Replaces a name by `stand_in` in the event log's files the server no
+/// longer writes to (see `forget_name_in`): the lines changed, and the
+/// file left. Nothing without an event log.
+pub fn forget_name(name: &str, stand_in: &str) -> std::io::Result<(usize, Option<PathBuf>)> {
+    match EVENT_LOG.get() {
+        Some(log) => forget_name_in(&log.directory, name, stand_in),
+        None => Ok((0, None)),
+    }
+}
+
+/// Replaces a name by `stand_in` wherever it stands alone in the text of
+/// the event log's files in `directory` (each line's text values, or the
+/// line where it is no JSON), every file but the newest: the server writes
+/// on into that one (it is put aside each day), and it is given back as
+/// left. The lines changed.
+fn forget_name_in(
+    directory: &std::path::Path,
+    name: &str,
+    stand_in: &str,
+) -> std::io::Result<(usize, Option<PathBuf>)> {
+    use std::io::{BufRead, Write};
+    fn scrub(v: &mut Value, name: &str, stand_in: &str) -> bool {
+        match v {
+            Value::String(s) => match saltydb_core::audit::replace_name(s, name, stand_in) {
+                Some(r) => {
+                    *s = r;
+                    true
+                }
+                None => false,
+            },
+            Value::Array(items) => items.iter_mut().fold(false, |any, x| scrub(x, name, stand_in) | any),
+            Value::Object(map) => map.values_mut().fold(false, |any, x| scrub(x, name, stand_in) | any),
+            _ => false,
+        }
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("saltydb-events")))
+        .filter(|p| !p.extension().is_some_and(|x| x == "rewritten"))
+        .collect();
+    files.sort();
+    let left = files.pop();
+    let mut changed = 0;
+    for file in files {
+        let made = file.with_extension(format!(
+            "{}.rewritten",
+            file.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
+        ));
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, std::fs::File::create(&made)?);
+        let before = changed;
+        for line in std::io::BufReader::new(std::fs::File::open(&file)?).split(b'\n') {
+            let line = line?;
+            let text = String::from_utf8_lossy(&line);
+            let new = match serde_json::from_str::<Value>(&text) {
+                Ok(mut v) => scrub(&mut v, name, stand_in).then(|| v.to_string()),
+                Err(_) => saltydb_core::audit::replace_name(&text, name, stand_in),
+            };
+            match new {
+                Some(new) => {
+                    changed += 1;
+                    out.write_all(new.as_bytes())?;
+                }
+                None => out.write_all(&line)?,
+            }
+            out.write_all(b"\n")?;
+        }
+        let out = out.into_inner().map_err(|e| e.into_error())?;
+        if changed == before {
+            drop(out);
+            std::fs::remove_file(&made)?;
+            continue;
+        }
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&made, &file)?;
+    }
+    Ok((changed, left))
+}
+
 #[cfg(test)]
 mod message_tests {
     use super::*;
+
+    /// A name is replaced in every file of the event log but the one being
+    /// written, in a line's text values (a field, the message) or in a line
+    /// that is no JSON; other lines and names are left as they were.
+    #[test]
+    fn a_name_is_replaced_in_the_event_logs_put_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write(
+            "saltydb-events.ndjson.2026-12-01",
+            "{\"fields\":{\"message\":\"request\",\"user\":\"Ann\"}}\n{\"fields\":{\"message\":\"started\"}}\nnot json: ann left\n",
+        );
+        write("saltydb-events.ndjson.2026-12-02", "{\"fields\":{\"message\":\"Joanna, annex\"}}\n");
+        write("saltydb-events.ndjson.2026-12-03", "{\"fields\":{\"user\":\"ann\"}}\n");
+        write("other.txt", "ann\n");
+        let (changed, left) = forget_name_in(dir.path(), "ANN", "erased-1").unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(left.unwrap().file_name().unwrap(), "saltydb-events.ndjson.2026-12-03");
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(
+            read("saltydb-events.ndjson.2026-12-01"),
+            "{\"fields\":{\"message\":\"request\",\"user\":\"erased-1\"}}\n{\"fields\":{\"message\":\"started\"}}\nnot json: erased-1 left\n"
+        );
+        assert_eq!(read("saltydb-events.ndjson.2026-12-02"), "{\"fields\":{\"message\":\"Joanna, annex\"}}\n");
+        assert_eq!(read("saltydb-events.ndjson.2026-12-03"), "{\"fields\":{\"user\":\"ann\"}}\n");
+        assert_eq!(read("other.txt"), "ann\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4, "no file left behind");
+    }
 
     /// An event log entry's `ID` is its line in the whole log, and only the
     /// latest lines are read: a line that is not text (or not an entry) is
