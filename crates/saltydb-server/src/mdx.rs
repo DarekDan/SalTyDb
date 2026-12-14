@@ -411,7 +411,8 @@ fn update_cellset_as(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, bo
                     && own
                     && saltydb_core::picklist::refuses(&target_model, &target_cube, &w.coords, &w.value, &filter)
                 {
-                    return Err(bad_request("ValueNotInPickList"));
+                    // (The reference server's text, as it is: no sentence.)
+                    return Err(Reply::error(400, "278", "ValueNotInPickList"));
                 }
             }
             writes.extend(e.writes);
