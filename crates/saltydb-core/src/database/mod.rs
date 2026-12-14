@@ -2488,9 +2488,9 @@ impl Database {
     }
 
     /// [`Self::read_cells`] of one cell. (Read here, as the one cell it is:
-    /// a block of places, a list of them borrowed and a list of values were
-    /// made for it, three allocations a cell an MDX query or a spreading
-    /// reads alone.)
+    /// a block of places and a list of them borrowed were made for it, two
+    /// of the three allocations a cell an MDX query or a spreading reads
+    /// alone; the list of the one value read is still made.)
     pub fn read_one(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         if self.remote.read().is_none() || self.serves_reads(cube) {
             return model
@@ -3890,6 +3890,20 @@ mod broken_tests {
         assert!(restaged() > before);
         // (The write, then the increment.)
         assert_eq!((units("Nails"), units("Screws"), units("Bolts")), (12.0, 7.5, 0.0));
+
+        // Increments alone (summed in an overlay of their own, taken out of
+        // it before the gate): staged again, they are kept.
+        let before = restaged();
+        let mut t = db.begin();
+        t.execute(vec![Op::IncrementCells {
+            cube: "Stock".into(),
+            cells: vec![CellWrite { coords: vec![1, 0], value: CellValue::Number(0.25) }],
+        }])
+        .unwrap();
+        db.execute(vec![element("Item", "Washers")]).unwrap();
+        t.commit().unwrap();
+        assert!(restaged() > before);
+        assert_eq!(units("Screws"), 7.75);
 
         // The cube is locked meanwhile: the write is refused, as it is
         // when it is staged again.
