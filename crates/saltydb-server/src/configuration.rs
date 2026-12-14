@@ -122,6 +122,9 @@ fn change(db: &dyn Backend, svc: &Services, body: &[u8]) -> R<()> {
     if !principal().can_operate() {
         return Err(Reply::error(403, "278", "Only an operations administrator changes the server's configuration."));
     }
+    if !crate::rest::signed_in_lately(db, svc) {
+        return Err(crate::rest::sign_in_again("A change to the configuration").into());
+    }
     let v: Value = serde_json::from_slice(body).map_err(|e| bad_request(format!("Invalid JSON: {e}")))?;
     let Some(top) = v.as_object() else { return Err(bad_request("the configuration is a JSON object")) };
     let in_file = |path: &str| {

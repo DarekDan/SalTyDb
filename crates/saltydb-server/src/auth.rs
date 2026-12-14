@@ -93,6 +93,10 @@ struct Open {
     unconfirmed: std::collections::HashSet<u64>,
     /// When each session was opened (for `Sessions::lifetime`).
     opened: HashMap<u64, Instant>,
+    /// When each session's user last gave their credentials: when it was
+    /// opened, and at each request that sent them again
+    /// (`Security.ReauthMinutes`).
+    proved: HashMap<u64, Instant>,
     /// When idle sessions were last swept out.
     swept: Instant,
 }
@@ -151,6 +155,7 @@ impl Open {
         });
         let map = &self.map;
         self.opened.retain(|sid, _| map.contains_key(sid));
+        self.proved.retain(|sid, _| map.contains_key(sid));
         unconfirmed.retain(|sid| map.contains_key(sid));
         self.by_credential.retain(|_, (sid, _)| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
@@ -186,6 +191,7 @@ impl Sessions {
                 password_at: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
                 opened: HashMap::new(),
+                proved: HashMap::new(),
                 swept: Instant::now(),
             }),
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
@@ -302,6 +308,7 @@ impl Sessions {
         let now = Instant::now();
         open.map.insert(sid, (identity, now));
         open.opened.insert(sid, now);
+        open.proved.insert(sid, now);
         open.unconfirmed.insert(sid);
         token
     }
@@ -326,6 +333,7 @@ impl Sessions {
                         *held = identity.clone();
                     }
                     *last = now;
+                    open.proved.insert(sid, now);
                     return (token, false);
                 }
             }
@@ -334,6 +342,7 @@ impl Sessions {
         let token = self.sign(&identity.user, sid);
         open.map.insert(sid, (identity.clone(), now));
         open.opened.insert(sid, now);
+        open.proved.insert(sid, now);
         open.by_credential.insert(key.to_string(), (sid, token.clone()));
         (token, true)
     }
@@ -375,6 +384,31 @@ impl Sessions {
             if open.map.contains_key(&sid) {
                 open.password_at.insert(sid, password);
             }
+        }
+    }
+
+    /// Notes that a session's user gave their credentials with this request.
+    fn proved(&self, token: &str) {
+        if let Some((sid, _)) = self.decode(token) {
+            let mut open = self.open.lock();
+            if open.map.contains_key(&sid) {
+                open.proved.insert(sid, Instant::now());
+            }
+        }
+    }
+
+    /// Whether a session's user gave their credentials less than `within`
+    /// ago (`Security.ReauthMinutes`).
+    pub fn proved_within(&self, token: &str, within: Duration) -> bool {
+        let Some((sid, _)) = self.decode(token) else { return false };
+        self.open.lock().proved.get(&sid).is_some_and(|at| at.elapsed() < within)
+    }
+
+    /// Moves back when every session's user last gave their credentials.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age_proofs(&self, by: Duration) {
+        for at in self.open.lock().proved.values_mut() {
+            *at = at.checked_sub(by).unwrap_or(*at);
         }
     }
 
@@ -432,7 +466,111 @@ fn api_token(db: &Arc<Database>, token: &str) -> Option<Identity> {
     if !user.enabled || t.expires_ms.is_some_and(|e| e <= now) {
         return None;
     }
+    if !may_sign_in(db, user, None) {
+        return None;
+    }
     Principal::for_user(&model, &user.name).map(|p| Identity::from_principal(&p))
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+/// The time the account rules (`Security.MaxInactiveDays`,
+/// `Security.PasswordMaxAgeDays`) are judged at.
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    #[cfg(feature = "test-support")]
+    let now = now + DAYS_AHEAD.load(std::sync::atomic::Ordering::Relaxed) * DAY_MS;
+    now
+}
+
+/// Days the account rules are judged ahead of the clock (a test of them
+/// that does not wait).
+#[cfg(feature = "test-support")]
+static DAYS_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Judges the account rules `days` ahead of the clock from now on.
+#[cfg(feature = "test-support")]
+pub fn judge_accounts_days_ahead(days: u64) {
+    DAYS_AHEAD.store(days, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `user` is an administrator and no other enabled user is one:
+/// never disabled or locked out by a rule of the configuration (nobody
+/// could enable it again).
+fn only_administrator(model: &saltydb_core::Model, user: &str) -> bool {
+    let administers = |name: &str| Principal::for_user(model, name).is_some_and(|p| p.admin);
+    administers(user) && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
+}
+
+/// Whether an account whose credentials were right may sign in, by
+/// `Security.MaxInactiveDays` and, signing in with a password (`from`:
+/// where from), `Security.PasswordMaxAgeDays`. An account unused for
+/// longer than the days is disabled. A sign-in let through is noted as the
+/// account's last use, at most once a day (a write of the model each time).
+fn may_sign_in(db: &Arc<Database>, user: &saltydb_core::security::UserInfo, from: Option<&str>) -> bool {
+    let cfg = &db.config().security;
+    let now = now_ms();
+    let days = |n: u32| u64::from(n) * DAY_MS;
+    let model = db.model();
+    if cfg.max_inactive_days > 0 && now.saturating_sub(user.last_active_ms) > days(cfg.max_inactive_days) {
+        if only_administrator(&model, &user.name) {
+            tracing::warn!(
+                database = db.name(),
+                user = user.name,
+                "the only administrator is unused for longer than Security.MaxInactiveDays: not disabled"
+            );
+        } else {
+            let n = cfg.max_inactive_days;
+            tracing::warn!(
+                database = db.name(),
+                user = user.name,
+                days = n,
+                "account disabled: not used for longer than Security.MaxInactiveDays"
+            );
+            db.audit_event(&user.name, "User", &user.name, format!("Disabled after {n} days unused"));
+            let _ = db.execute(vec![Op::UpdateUser {
+                name: user.name.clone(),
+                friendly_name: None,
+                password_hash: None,
+                enabled: Some(false),
+                earlier_kept: 0,
+            }]);
+            return false;
+        }
+    }
+    if let Some(from) = from {
+        let expired = user.password_set_ms.is_some_and(|at| now.saturating_sub(at) > days(cfg.password_max_age_days));
+        if cfg.password_max_age_days > 0 && expired {
+            if only_administrator(&model, &user.name) {
+                tracing::warn!(
+                    database = db.name(),
+                    user = user.name,
+                    "the only administrator's password is older than Security.PasswordMaxAgeDays: let in"
+                );
+            } else {
+                if first_sign_in_lately(db, &user.name, from, "an expired password") {
+                    let n = cfg.password_max_age_days;
+                    db.audit_event(
+                        &user.name,
+                        "User",
+                        &user.name,
+                        format!("Sign-in refused from {from}: the password is older than {n} days"),
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    note_sign_in(db, user);
+    true
+}
+
+/// Notes a sign-in as the account's last use, when the last noted is a
+/// day old or more.
+fn note_sign_in(db: &Database, user: &saltydb_core::security::UserInfo) {
+    if now_ms().saturating_sub(user.last_active_ms) >= DAY_MS {
+        let _ = db.execute(vec![Op::UserSignedIn { name: user.name.clone() }]);
+    }
 }
 
 /// The user an administrator acts as (the impersonation header: see
@@ -498,7 +636,7 @@ pub(crate) fn is_password_of(model: &saltydb_core::Model, user: &str, password: 
     model.user(user).and_then(|u| u.password_hash.as_deref()).is_some_and(|h| verify_password(h, password))
 }
 
-fn verify_password(hash: &str, password: &str) -> bool {
+pub fn verify_password(hash: &str, password: &str) -> bool {
     let _turn = Verifying::enter();
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
@@ -784,7 +922,10 @@ pub fn authenticate(
         Some(identity) => {
             // Reuse the client's session when it is still valid.
             let (new_session, opened) = match session_id(headers).and_then(|id| sessions.get(&id).map(|i| (id, i))) {
-                Some((_, existing)) if existing == identity => (None, false),
+                Some((id, existing)) if existing == identity => {
+                    sessions.proved(&id);
+                    (None, false)
+                }
                 _ if stateless => {
                     // Keyed by the credential and who it acts as (an
                     // administrator's token acts as several users).
@@ -998,11 +1139,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
     if n >= max {
         // (Never the last administrator: nobody could enable it again, and
         // anybody who knows its name could have it disabled.)
-        let model = db.model();
-        let administers = |name: &str| Principal::for_user(&model, name).is_some_and(|p| p.admin);
-        if administers(user)
-            && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
-        {
+        if only_administrator(&db.model(), user) {
             tracing::warn!(
                 database = db.name(),
                 user,
@@ -1020,6 +1157,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             friendly_name: None,
             password_hash: None,
             enabled: Some(false),
+            earlier_kept: 0,
         }]);
     }
 }
@@ -1046,6 +1184,10 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
             }
             GUESSES.lock().remove(&who);
             FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), u.name.to_lowercase()));
+            let from = peer.map_or_else(|| "an unknown address".to_string(), |p| p.to_string());
+            if !may_sign_in(db, u, Some(&from)) {
+                return None;
+            }
         }
         // First login of the configured administrator creates it: while
         // the database has no administrator. (The configured password made
@@ -1178,8 +1320,12 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
         }]);
     }
     let model = db.model();
-    if model.user(&user).is_some_and(|u| !u.enabled) {
-        return None;
+    match model.user(&user) {
+        Some(u) if !u.enabled => return None,
+        // (The provider's own rules decide whether its account may sign
+        // in; the use is noted.)
+        Some(u) => note_sign_in(db, u),
+        None => {}
     }
     // The reference server groups from }ClientGroups plus the token's groups that exist.
     let mut principal = Principal::for_user(&model, &user)?;
@@ -1375,6 +1521,32 @@ mod tests {
         assert!(s.open.lock().map.len() == 1 && s.get(&token).is_none());
         assert!(s.open.lock().map.is_empty(), "the lookup took it out");
         assert!(s.get("not.a.token").is_none());
+    }
+
+    /// A session's user gave their credentials when it was opened, and again
+    /// with each request that sends them; a request with the cookie alone
+    /// does not (`Security.ReauthMinutes`).
+    #[test]
+    fn credentials_given_again_are_noted_and_a_cookie_is_not_them() {
+        let s = sessions(Duration::from_secs(60));
+        let minute = Duration::from_secs(60);
+        let token = s.create(user("ann"));
+        assert!(s.proved_within(&token, minute));
+        s.age_proofs(Duration::from_secs(120));
+        assert!(!s.proved_within(&token, minute));
+        // The cookie alone: still the session, not a proof.
+        assert!(s.get(&token).is_some());
+        assert!(!s.proved_within(&token, minute));
+        s.proved(&token);
+        assert!(s.proved_within(&token, minute));
+        // A credential sent with every request proves itself each time.
+        let (t, _) = s.for_credential("k", &user("bo"));
+        s.age_proofs(Duration::from_secs(120));
+        assert!(!s.proved_within(&t, minute));
+        let (again, opened) = s.for_credential("k", &user("bo"));
+        assert!(!opened && again == t);
+        assert!(s.proved_within(&t, minute));
+        assert!(!s.proved_within("not a token", minute));
     }
 
     #[test]

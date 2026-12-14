@@ -123,6 +123,7 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         }
         Op::CreateUser { .. }
         | Op::UpdateUser { .. }
+        | Op::UserSignedIn { .. }
         | Op::CreateApiToken { .. }
         | Op::DeleteApiToken { .. }
         | Op::DeleteUser { .. }
@@ -560,6 +561,9 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
                     enabled: *enabled,
                     password_hash: password_hash.clone(),
                     tokens: Vec::new(),
+                    password_set_ms: password_hash.is_some().then_some(now),
+                    earlier_passwords: Vec::new(),
+                    last_active_ms: now,
                 },
             );
             ensure_property_cubes(model, effects, cache_limit, now)?;
@@ -571,15 +575,25 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
                 write_client_property(model, effects, name, "IsDisabled", CellValue::Number(1.0))?;
             }
         }
-        Op::UpdateUser { name, friendly_name, password_hash, enabled } => {
+        Op::UpdateUser { name, friendly_name, password_hash, enabled, earlier_kept } => {
             let u = model.users.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("User", name.clone()))?;
             if let Some(f) = friendly_name {
                 u.friendly_name = f.clone();
             }
             if let Some(h) = password_hash {
-                u.password_hash = Some(h.clone());
+                if let Some(before) = u.password_hash.replace(h.clone()) {
+                    u.earlier_passwords.insert(0, before);
+                }
+                u.earlier_passwords.truncate(*earlier_kept as usize);
+                u.password_set_ms = Some(now);
+                u.last_active_ms = u.last_active_ms.max(now);
             }
             if let Some(e) = enabled {
+                // (Enabled again: in use from now, not disabled again at its
+                // next sign-in for the days it was not used.)
+                if *e && !u.enabled {
+                    u.last_active_ms = u.last_active_ms.max(now);
+                }
                 u.enabled = *e;
             }
             if password_hash.is_some() {
@@ -595,6 +609,10 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
                     CellValue::Number(if *e { 0.0 } else { 1.0 }),
                 )?;
             }
+        }
+        Op::UserSignedIn { name } => {
+            let u = model.users.get_mut(&NameKey::new(name)).ok_or_else(|| Error::not_found("User", name.clone()))?;
+            u.last_active_ms = u.last_active_ms.max(now);
         }
         Op::CreateApiToken { user, token } => {
             let u = model.users.get_mut(&NameKey::new(user)).ok_or_else(|| Error::not_found("User", user.clone()))?;

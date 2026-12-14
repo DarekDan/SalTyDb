@@ -203,7 +203,7 @@ pub(super) fn create(db: &mut dyn Backend, parent: Option<&Node>, coll: &str, bo
                 password_hash: body
                     .get("Password")
                     .and_then(Value::as_str)
-                    .map(|pw| checked_password(db, pw))
+                    .map(|pw| checked_password(db, None, pw))
                     .transpose()?,
                 enabled: body.get("Enabled").and_then(Value::as_bool).unwrap_or(true),
             });
@@ -791,7 +791,13 @@ fn hierarchy_patch(d: &Dimension, h: &str, body: &Value) -> R<Vec<Op>> {
     Ok(vec![Op::ReplaceHierarchy { dimension: dim, hierarchy: hname, elements, edges }])
 }
 
-pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> {
+/// How many of a user's passwords before a new one the user keeps
+/// (`Security.PasswordHistory`, less the current one).
+pub(super) fn earlier_kept(db: &dyn Backend) -> u32 {
+    db.database().map_or(0, |d| d.config().security.password_history.saturating_sub(1))
+}
+
+pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value, earlier_kept: u32) -> R<Vec<Op>> {
     match node {
         Node::Element(..) => {
             if body.get("Attributes").is_some() {
@@ -805,6 +811,7 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value) -> R<Vec<Op>> 
                 friendly_name: body.get("FriendlyName").and_then(Value::as_str).map(String::from),
                 password_hash: body.get("Password").and_then(Value::as_str).map(crate::auth::hash_password),
                 enabled: body.get("Enabled").and_then(Value::as_bool),
+                earlier_kept,
             }];
             if let Some(groups) = group_binds(body)? {
                 ops.push(Op::SetUserGroups { user: u.name.clone(), groups });

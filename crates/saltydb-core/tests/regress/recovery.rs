@@ -333,6 +333,7 @@ fn users_and_groups() {
                     friendly_name: Some("Changed".into()),
                     password_hash: None,
                     enabled: None,
+                    earlier_kept: 0,
                 },
                 Op::DeleteUser { name: "u3".into() },
                 Op::DeleteGroup { name: "G2".into() },
@@ -347,6 +348,69 @@ fn users_and_groups() {
             assert!(!m.user("u2").unwrap().enabled && m.user("u3").is_none(), "{how}");
             let p = saltydb_core::security::Principal::for_user(&m, "u1").unwrap();
             assert_eq!(p.groups, ["G1"], "{how}");
+        },
+    );
+}
+
+/// What the account rules keep of a user (Security.PasswordHistory,
+/// PasswordMaxAgeDays, MaxInactiveDays): the earlier passwords as many as
+/// asked for, newest first, when the password was set, and the last use
+/// (a sign-in, being enabled again; not being disabled).
+#[test]
+fn password_records() {
+    let user = |n: &str, hash: Option<&str>| Op::CreateUser {
+        name: n.into(),
+        friendly_name: None,
+        password_hash: hash.map(String::from),
+        enabled: true,
+    };
+    let set = |n: &str, hash: Option<&str>, enabled: Option<bool>, kept: u32| Op::UpdateUser {
+        name: n.into(),
+        friendly_name: None,
+        password_hash: hash.map(String::from),
+        enabled,
+        earlier_kept: kept,
+    };
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    each_way(
+        move |db| {
+            db.execute(vec![user("u1", Some("h1")), user("u2", None), user("u3", Some("h1"))]).unwrap();
+            db.execute(vec![user("u4", Some("h1")), user("u5", Some("h1")), user("u6", Some("h1"))]).unwrap();
+            pause();
+            for h in ["h2", "h3", "h4"] {
+                db.execute(vec![set("u1", Some(h), None, 2)]).unwrap();
+            }
+            db.execute(vec![set("u3", Some("h2"), None, 2), set("u3", Some("h3"), None, 0)]).unwrap();
+            db.execute(vec![set("u4", None, Some(false), 0)]).unwrap();
+            db.execute(vec![set("u4", None, Some(true), 0)]).unwrap();
+            db.execute(vec![Op::UserSignedIn { name: "u5".into() }]).unwrap();
+            db.execute(vec![set("u6", None, Some(false), 0)]).unwrap();
+            assert!(db.execute(vec![Op::UserSignedIn { name: "nobody".into() }]).is_err());
+        },
+        |db, how| {
+            let m = db.model();
+            let u1 = m.user("u1").unwrap();
+            assert_eq!(u1.password_hash.as_deref(), Some("h4"), "{how}");
+            assert_eq!(u1.earlier_passwords, ["h3", "h2"], "{how}");
+            assert!(
+                u1.password_set_ms.is_some_and(|t| t > 0) && u1.last_active_ms >= u1.password_set_ms.unwrap(),
+                "{how}"
+            );
+            assert!(
+                m.user("u2").unwrap().password_set_ms.is_none() && m.user("u2").unwrap().last_active_ms > 0,
+                "{how}"
+            );
+            assert!(m.user("u3").unwrap().earlier_passwords.is_empty(), "{how}");
+            // (Set again after the pause: later than one never set again.)
+            assert!(u1.password_set_ms > m.user("u6").unwrap().password_set_ms, "{how}");
+            let used_later = |n: &str| {
+                let u = m.user(n).unwrap();
+                u.last_active_ms > u.password_set_ms.unwrap()
+            };
+            assert!(used_later("u4") && used_later("u5") && !used_later("u6"), "{how}");
+            assert!(m.user("u1").unwrap().had_password("h2", 2, |h, p| h == p), "{how}");
+            assert!(!m.user("u1").unwrap().had_password("h2", 1, |h, p| h == p), "{how}");
+            assert!(m.user("u1").unwrap().had_password("h4", 0, |h, p| h == p), "{how}");
         },
     );
 }
@@ -511,7 +575,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A log of another version (that of 0.9.0-beta.23, format 2) is refused
+/// A log of another version (format 3, without the account records) is refused
 /// when the database opens, not read, with an error that says so (formats
 /// are not kept across versions in the beta).
 #[test]
@@ -529,8 +593,8 @@ fn a_log_of_another_version_is_refused() {
                 changed += as_other(&path);
             } else if path.extension().is_some_and(|x| x == "sdtl") {
                 let mut bytes = std::fs::read(&path).unwrap();
-                assert_eq!(bytes[8..12], 3u32.to_le_bytes());
-                bytes[8] = 2;
+                assert_eq!(bytes[8..12], 4u32.to_le_bytes());
+                bytes[8] = 3;
                 std::fs::write(&path, bytes).unwrap();
                 changed += 1;
             }
@@ -542,11 +606,11 @@ fn a_log_of_another_version_is_refused() {
         Ok(_) => panic!("a log of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported log version 2"), "{refused}");
+    assert!(refused.contains("unsupported log version 3"), "{refused}");
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
 }
 
-/// A checkpoint of another version (that of 0.9.0-beta.23, format 10) is
+/// A checkpoint of another version (format 11, without the account records) is
 /// refused when the database opens, not read, with an error that says so
 /// rather than one of a damaged file.
 #[test]
@@ -562,8 +626,8 @@ fn a_checkpoint_of_another_version_is_refused() {
         let path = e.path();
         if path.extension().is_some_and(|x| x == "sdcp") {
             let mut bytes = std::fs::read(&path).unwrap();
-            assert_eq!(bytes[8..12], 11u32.to_le_bytes());
-            bytes[8] = 10;
+            assert_eq!(bytes[8..12], 12u32.to_le_bytes());
+            bytes[8] = 11;
             std::fs::write(&path, bytes).unwrap();
             changed += 1;
         }
@@ -573,7 +637,7 @@ fn a_checkpoint_of_another_version_is_refused() {
         Ok(_) => panic!("a checkpoint of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported image version 10"), "{refused}");
+    assert!(refused.contains("unsupported image version 11"), "{refused}");
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
     assert!(!refused.contains("from a backup"), "{refused}");
 }

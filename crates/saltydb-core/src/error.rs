@@ -69,6 +69,11 @@ pub enum Error {
     #[error("{message}")]
     AccessDenied { code: &'static str, message: String },
 
+    /// What is asked needs its user to have given their credentials lately
+    /// (`Security.ReauthMinutes`): sent again, the request is let through.
+    #[error("sign in again: {0}")]
+    SignInAgain(String),
+
     /// A spreading command cannot update the cell.
     #[error("The spreading reaches a cell that cannot be written.")]
     NotUpdatable(String),

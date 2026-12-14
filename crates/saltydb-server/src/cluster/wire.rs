@@ -64,6 +64,7 @@ impl From<&Error> for WireError {
             Error::ConsolidationHold(m) => w("ConsolidationHold", m, ""),
             Error::SpreadConsolidationRule => w("SpreadConsolidationRule", "", ""),
             Error::AccessDenied { code, message } => w("AccessDenied", code, message),
+            Error::SignInAgain(m) => w("SignInAgain", m, ""),
             Error::WrongArity { expected, got } => WireError {
                 variant: "WrongArity".into(),
                 a: String::new(),
@@ -124,6 +125,7 @@ impl From<WireError> for Error {
                 },
                 message: w.b,
             },
+            "SignInAgain" => Error::SignInAgain(w.a),
             "WrongArity" => Error::WrongArity { expected: w.x as usize, got: w.y as usize },
             "InUse" => Error::InUse(w.a),
             "MemoryLimit" => Error::MemoryLimit(w.a),

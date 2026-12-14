@@ -737,12 +737,20 @@ impl<'db> Run<'db, '_> {
                 {
                     return minor("The password is one of those tried first by anyone guessing: choose another.");
                 }
+                let history = self.tx.database().config().security.password_history;
+                if let (true, Some(verify)) = (history > 0, self.env.verify_password) {
+                    let model = self.model();
+                    if model.user(&s(0)).is_some_and(|u| u.had_password(&s(1), history as usize - 1, verify)) {
+                        return minor(format!("The password is one of the last {history}: choose another."));
+                    }
+                }
                 // Like the other client changes: when the procedure ends.
                 f.pending.push(Op::UpdateUser {
                     name: s(0),
                     friendly_name: None,
                     password_hash: Some(hash(&s(1))),
                     enabled: None,
+                    earlier_kept: history.saturating_sub(1),
                 });
                 void
             }

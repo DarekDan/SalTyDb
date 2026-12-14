@@ -213,6 +213,27 @@ pub struct UserInfo {
     /// Tokens applications sign in with as this user (see [`ApiToken`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<ApiToken>,
+    /// When the password was last set (milliseconds since the Unix epoch;
+    /// `Security.PasswordMaxAgeDays`).
+    pub password_set_ms: Option<u64>,
+    /// Hashes of the passwords before the current one, newest first: as
+    /// many as `Security.PasswordHistory` asked for when the password was
+    /// last set (none without it).
+    pub earlier_passwords: Vec<String>,
+    /// When the account was last in use (milliseconds since the Unix
+    /// epoch): its last sign-in (noted at most once a day), its password
+    /// last set, or when it was made or enabled again, whichever came last
+    /// (`Security.MaxInactiveDays`).
+    pub last_active_ms: u64,
+}
+
+impl UserInfo {
+    /// Whether `password` is the current password or one of the `earlier`
+    /// before it (`Security.PasswordHistory`), `verify` checking a
+    /// password against a hash.
+    pub fn had_password(&self, password: &str, earlier: usize, verify: impl Fn(&str, &str) -> bool) -> bool {
+        self.password_hash.iter().chain(self.earlier_passwords.iter().take(earlier)).any(|h| verify(h, password))
+    }
 }
 
 /// A token an application signs in with as a user (`Authorization: Bearer

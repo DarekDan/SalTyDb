@@ -382,6 +382,65 @@ fn user_active(user: &str) -> bool {
 struct Secured<'a> {
     inner: &'a mut dyn Backend,
     principal: std::rc::Rc<saltydb_core::security::Principal>,
+    /// Whether the request's user gave their credentials lately enough for
+    /// the changes `Security.ReauthMinutes` guards (see `signed_in_lately`).
+    fresh: bool,
+}
+
+/// Whether the request's user gave their credentials lately enough for the
+/// changes and actions `Security.ReauthMinutes` guards: always without the
+/// setting or without security; otherwise when the request sent them, or
+/// its session was opened or sent them again within those minutes.
+pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
+    let Some(security) = db.database().map(|d| d.config().security.clone()) else { return true };
+    if security.reauth_minutes == 0 || security.mode == saltydb_core::SecurityMode::None {
+        return true;
+    }
+    let within = std::time::Duration::from_secs(security.reauth_minutes.saturating_mul(60));
+    match (&svc.sessions, &svc.session) {
+        (Some(sessions), Some(token)) => sessions.proved_within(token, within),
+        _ => false,
+    }
+}
+
+/// The error for a change or an action `Security.ReauthMinutes` guards,
+/// asked for by a session whose user gave their credentials longer ago.
+pub(crate) fn sign_in_again(what: &str) -> Error {
+    Error::SignInAgain(format!(
+        "{what} needs your credentials given lately (Security.ReauthMinutes): send them with the request"
+    ))
+}
+
+/// `401` with a challenge: a client asks its user for the credentials
+/// and sends the request again with them.
+pub(crate) fn sign_in_again_reply(message: String) -> Reply {
+    let mut r = Reply::error(401, "278", message);
+    r.headers.push(("WWW-Authenticate", "Basic realm=\"SalTyDB\", Bearer".to_string()));
+    r
+}
+
+/// The changes `Security.ReauthMinutes` guards: users, groups and their
+/// memberships, application tokens made, and the cells of the control
+/// cubes (rights, memberships, client properties), the attribute cubes
+/// excepted.
+fn needs_fresh_sign_in(op: &Op) -> bool {
+    match op {
+        Op::CreateUser { .. }
+        | Op::UpdateUser { .. }
+        | Op::DeleteUser { .. }
+        | Op::SetUserGroups { .. }
+        | Op::CreateGroup { .. }
+        | Op::DeleteGroup { .. }
+        | Op::CreateApiToken { .. } => true,
+        // (A control cube's rules decide its cells as much as a write does.)
+        Op::WriteCells { cube, .. }
+        | Op::SandboxWrite { cube, .. }
+        | Op::IncrementCells { cube, .. }
+        | Op::ClearCube { cube }
+        | Op::SetRules { cube, .. } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        Op::Addressed { op, .. } => needs_fresh_sign_in(op),
+        _ => false,
+    }
 }
 
 fn denied(code: &'static str, message: &str) -> Error {
@@ -618,6 +677,9 @@ impl Backend for Secured<'_> {
         self.inner.model()
     }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
+        if !self.fresh && ops.iter().any(needs_fresh_sign_in) {
+            return Err(sign_in_again("A change to users, groups, security or tokens"));
+        }
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
         self.inner.execute(ops)
@@ -718,6 +780,7 @@ impl From<Error> for Reply {
             Error::ConsolidationHold(m) => Reply::error(400, "184", m.clone()),
             Error::SpreadConsolidationRule => Reply::error(400, "185", e.to_string()),
             Error::AccessDenied { code, message } => Reply { denied: true, ..Reply::error(400, code, message.clone()) },
+            Error::SignInAgain(_) => sign_in_again_reply(e.to_string()),
             Error::TypeMismatch(m) => Reply::error(400, "143", m.clone()),
             Error::WrongArity { .. } => Reply::error(400, "500", e.to_string()),
             Error::Invalid(m) => Reply::error(400, "278", m.clone()),
@@ -1120,6 +1183,7 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                     "saltydb.rebalance",
                     "saltydb.backup",
                     "saltydb.purgedeleted",
+                    "saltydb.forgetuser",
                     "saltydb.clusterstatus",
                     "saltydb.accessreview",
                 ]
@@ -1138,6 +1202,9 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                             enabled: true,
                             password_hash: None,
                             tokens: Vec::new(),
+                            password_set_ms: None,
+                            earlier_passwords: Vec::new(),
+                            last_active_ms: 0,
                         }),
                         p.groups.clone(),
                     )),
@@ -1345,7 +1412,8 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     let model = db.model();
     let attributes = model.has_attribute_rules().then(|| Attributes { db: db.database().cloned(), model });
     let scope = RequestScope::enter(principal.clone(), svc.sessions.clone(), attributes.clone());
-    let mut secured = Secured { inner: db, principal };
+    let fresh = signed_in_lately(&*db, svc);
+    let mut secured = Secured { inner: db, principal, fresh };
     // The session's own subsets are part of the model the request sees.
     let mine = svc.session_subsets.of(&svc.session_key());
     let run = |b: &mut dyn Backend| match mine.is_empty() {
@@ -2258,6 +2326,8 @@ fn access_review(model: &Model) -> R<Reply> {
                 "Groups": who.groups,
                 "Roles": roles,
                 "ApplicationTokens": u.tokens.len(),
+                "LastActive": iso_ms(u.last_active_ms),
+                "PasswordSet": u.password_set_ms.map(iso_ms),
                 "Cubes": rights(model.cubes().map(|c| c.name()).filter(model_objects).collect(), &|n| who.cube_level(model, n)),
                 "Dimensions": rights(model.dimensions().map(|d| d.name()).filter(model_objects).collect(), &|n| who.dimension_level(model, n)),
                 "Processes": rights(model.processes().map(|x| x.name.as_str()).collect(), &|n| who.process_level(model, n)),
@@ -2279,6 +2349,97 @@ fn access_review(model: &Model) -> R<Reply> {
     ))
 }
 
+/// `saltydb.ForgetUser` (`{"Name": "..."}`): a deleted user's name replaced
+/// by a stand-in made for the occasion (`erased-` and ten random hex
+/// digits, kept nowhere with the name) in the audit log, whose chain is made
+/// again, in the event log's files the server no longer writes to, and as
+/// the author of annotations. The write-ahead log segments that still name
+/// the user go with the next checkpoint (`saltydb.PurgeDeleted` takes one
+/// at once).
+fn forget_user(db: &mut dyn Backend, svc: &Services, body: &Value) -> R<Reply> {
+    use saltydb_core::NameKey;
+    let name = body
+        .get("Name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| bad_request("'Name' is required"))?;
+    // (Each node keeps logs of its own.)
+    if svc.cluster.is_some() {
+        return Err(bad_request("not on a cluster: a name is forgotten on a single server"));
+    }
+    let database = db.database().ok_or_else(|| bad_request("not inside a transaction"))?.clone();
+    if database.model().user(name).is_some() {
+        return Err(bad_request(format!("'{name}' is a user: delete the user first")));
+    }
+    let stand_in = {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 5];
+        ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| bad_request("no random numbers"))?;
+        format!("erased-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    };
+    let key = NameKey::new(name);
+    let is = |n: &str| NameKey::new(n) == key;
+    let mut annotations = 0;
+    for a in database.model().annotations().iter() {
+        if !(is(&a.creator) || a.updated_by.as_deref().is_some_and(is)) {
+            continue;
+        }
+        let mut a = (**a).clone();
+        if is(&a.creator) {
+            a.creator.clone_from(&stand_in);
+        }
+        if a.updated_by.as_deref().is_some_and(is) {
+            a.updated_by = Some(stand_in.clone());
+        }
+        // (One whose cell is gone stays as it is, and is not counted.)
+        if Database::execute(&database, vec![Op::SetAnnotation { annotation: a }]).is_ok() {
+            annotations += 1;
+        }
+    }
+    let (entries, from) = database.rewrite_audit_log(|e| {
+        let mut hit = false;
+        if is(&e.user) {
+            e.user.clone_from(&stand_in);
+            hit = true;
+        }
+        // The object name only where it names a user (a user's entries, a
+        // refused request's path): a cube, dimension or process of the same
+        // name keeps its own.
+        let names_user = matches!(e.object_type.as_str(), "User" | "Request");
+        let texts = if names_user { vec![&mut e.object_name, &mut e.description] } else { vec![&mut e.description] };
+        for text in texts {
+            if let Some(new) = saltydb_core::audit::replace_name(text, name, &stand_in) {
+                *text = new;
+                hit = true;
+            }
+        }
+        hit
+    })?;
+    let (lines, left) = crate::logs::forget_name(name, &stand_in)
+        .map_err(|e| Reply::error(500, "500", format!("the event log: {e}")))?;
+    let chain = from.map_or(String::new(), |id| format!(" (its chain made again from entry {id})"));
+    database.audit_event(
+        &principal().user,
+        "User",
+        &stand_in,
+        format!(
+            "A deleted user's name replaced by {stand_in}: {entries} audit log entries{chain}, {lines} event log lines, {annotations} annotations"
+        ),
+    );
+    Ok(Reply::json(
+        200,
+        json!({
+            "@odata.context": "$metadata#saltydb.ForgetUser",
+            "StandIn": stand_in,
+            "AuditLogEntries": entries,
+            "ChainFrom": from,
+            "EventLogLines": lines,
+            "EventLogLeft": left.map(|p| p.display().to_string()),
+            "Annotations": annotations,
+        }),
+    ))
+}
+
 /// The cluster: its status for operations administrators; its membership
 /// and where cubes lie for full administrators only.
 fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) -> R<Reply> {
@@ -2293,7 +2454,14 @@ fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) -> R<Reply>
     if !allowed {
         return Err(denied("63", "ObjectSecurityNoAdminRights").into());
     }
+    // (The cluster's status is read, not changed.)
+    if name != "saltydb.clusterstatus" && !signed_in_lately(&*db, svc) {
+        return Err(sign_in_again("This action").into());
+    }
     let body = parse_body(body)?;
+    if name == "saltydb.forgetuser" {
+        return forget_user(db, svc, &body);
+    }
     if name == "saltydb.backup" || name == "saltydb.purgedeleted" {
         // (A cluster node is brought back by joining again; its consensus
         // logs hold what a checkpoint here does not reach.)
@@ -2377,7 +2545,7 @@ fn patch_hierarchy(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &
             m.insert("Structure".into(), 0.into());
         }
     }
-    db.execute(patch_ops(model, &node, &body)?)?;
+    db.execute(patch_ops(model, &node, &body, earlier_kept(&*db))?)?;
     prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
     Ok(Reply::json(200, v))
 }
@@ -2390,7 +2558,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
     let current = body.as_object_mut().and_then(|m| m.remove("CurrentPassword"));
     if let (Node::User(u, _), Some(pw)) = (&node, body.get("Password").and_then(Value::as_str)) {
         // (Hashed once, by the change itself.)
-        password_allowed(&*db, pw)?;
+        password_allowed(&*db, Some(u), pw)?;
         // A change of one's own password gives the current one, where that
         // is asked for (`Security.PasswordChangeNeedsCurrent`).
         let asked = db.database().is_some_and(|d| d.config().security.password_change_needs_current);
@@ -2401,7 +2569,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
             }
         }
     }
-    db.execute(patch_ops(model, &node, &body)?)?;
+    db.execute(patch_ops(model, &node, &body, earlier_kept(&*db))?)?;
     // The reference server answers a PATCH with the updated entity.
     let model = db.model();
     // (A user's other sessions end with a change of their password; the

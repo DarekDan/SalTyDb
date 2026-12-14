@@ -51,6 +51,19 @@ user it was made for (see [Application tokens](#application-tokens)).
   requests share it instead of opening one each, so a client that never keeps the cookie does
   not fill the session list. The session is per token and per user acted as.
 * `GET Sessions` lists sessions by number with `=User,Threads`; the token is never shown.
+* **Re-authentication** (`Security.ReauthMinutes`, off by default): a session whose user gave
+  their credentials longer ago than that many minutes may not create, change or delete users
+  and groups (a user's own password and name included), change memberships, make application
+  tokens, write the cells or the rules of control cubes (`}ClientGroups`, `}CubeSecurity`,
+  `}ElementSecurity_*`, `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are
+  not guarded), take a backup or a purge, add, remove or rebalance cluster nodes, or
+  `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
+  same request with the credentials sent again (`Authorization` beside the cookie) is let
+  through and counts as giving them from then on. A session opened by credentials counts as
+  given at its opening; a token sent with every request (an application token, an OAuth token)
+  gives them with each request. Reads and model changes are not guarded, and neither are the changes a process makes when
+  it runs. Clients made for the reference server ask for the password again only when
+  they are told `401`, which is why the setting is opt-in.
 * Passwords are stored as Argon2 hashes. `Password` always reads as `null`. A user changes their own
   password and `FriendlyName` (`PATCH ActiveUser` or their `Users('name')`); whether they are enabled, and
   their groups, are for security administrators.
@@ -227,8 +240,18 @@ it. `ADMIN` has every feature. The cube appears with the security objects.
 it is 12 unless configured. `Security.PasswordDenyCommon` refuses the passwords tried first by
 anyone guessing, whatever their length; it is off unless configured. For a deployment under a
 password standard turn the deny list on, or better, sign users in through an
-identity provider (`OAuth` mode), whose policy, expiry and second factor then apply: the
-server keeps no history of passwords and expires none itself.
+identity provider (`OAuth` mode), whose policy, expiry and second factor then apply.
+`Security.PasswordHistory` refuses a user's last passwords (the current one among them) wherever
+a password is set (REST, `AssignClientPassword`); the earlier ones are kept with the user as
+hashes, as many as it asks for and no more. `Security.PasswordMaxAgeDays` refuses a Basic
+sign-in with a password set longer ago (an administrator sets a new one).
+`Security.MaxInactiveDays` disables, at its next sign-in with a password or an application
+token, an account unused for longer: unused means no sign-in (noted at most once a day), no
+password set and not made or enabled again in that time. Accounts are judged when they sign
+in, so one past the days shows as enabled in `Users` until it tries;
+`saltydb.AccessReview` lists each user's `LastActive` and `PasswordSet` for a review. The
+only enabled administrator is never refused or disabled by these two (a warning is logged), and
+all three are off unless configured.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so
 that a session someone else got hold of cannot be made theirs for good.
 `Security.MaximumLoginAttempts` disables an account after that many failed Basic logins in a row;
@@ -428,6 +451,61 @@ Private views (`Cubes('c')/PrivateViews`) and private subsets
 checkpointed and replicated with the catalog, and are removed with their user, cube or dimension.
 * Any user who can read the cube or dimension may create them.
 * Nobody else sees them, administrators included.
+
+## Forgetting a deleted user
+
+A deleted user stays named where their actions were recorded. `POST saltydb.ForgetUser`
+`{"Name": "..."}` (full administrators; refused while the user exists, and on a cluster, where
+each node keeps its own logs) replaces the name by a stand-in made for the occasion
+(`erased-` and ten random hex digits; nothing keeps the two together):
+
+* in the audit log, every file of it: the user of an entry, and the name where it stands alone in
+  its description and, in the entries of users and refused requests, its object name (any case
+  of letters; not inside a longer name; a cube, dimension or process of the same name keeps its
+  own). The chain is made again over the entries and checks whole with `--verify-audit-log`; a
+  log whose chain is already broken is not rewritten (that would make what was changed in it
+  look whole), and one whose files cannot all be written again is left as it was. A copy
+  of the log taken before (a backup, a log shipper's) still has the name and the old hashes; the
+  last line written says how many entries were changed and from which entry the chain was made
+  again, without the name.
+* in the event log's files (`saltydb-events.ndjson.*`), each line's text values, every file but
+  the newest, which the server is writing into: the answer names it as `EventLogLeft`; run the
+  action again after the next day's file has started.
+* as the author of annotations (`Creator`, the last to change one). The text of an annotation is
+  left as it is.
+
+The write-ahead log segments that still name the user (the changes they made, the user made,
+their groups, their private views) go with the next checkpoint: `POST saltydb.PurgeDeleted` takes one at once.
+Not reached: backups, fault reports already written (`Reporting.Pseudonymize` names users by a
+stand-in in new ones), copies of the logs made elsewhere, and the name where a person typed it
+into data (a cell, an element, an annotation's text).
+
+## Sending the audit log to a log collector
+
+The server writes its audit log to files and has no network output of its own for it (no syslog,
+no collector protocol): an agent on the same machine that follows the files sends them on, over
+TLS where the collector takes it, keeps its place across restarts, and never holds the server up.
+
+* The audit log is `audit.ndjson` in the database's data folder, one JSON object a line; a line
+  ends with a newline once it is written whole (a line cut short by a stop is taken off when the
+  database opens). An entry:
+
+  ```json
+  {"id":42,"time":1796000000000,"user":"ann","description":"Signed in with a password from 10.0.0.5","object_type":"User","object_name":"ann","hash":"9f2c...64 hex digits"}
+  ```
+
+  `id` counts the entries from 0 across files; `time` is milliseconds since 1970-01-01 UTC;
+  `hash` is the SHA-256 chain (`--verify-audit-log`). `object_type` is the kind of thing
+  (`Cube`, `Dimension`, `User`, `Group`, `Request`, `Process`, ...).
+* Past `Engine.AuditLogMaxMb` the file is renamed `audit-<time>-<id>.ndjson` and a new
+  `audit.ndjson` begun: have the agent follow `audit*.ndjson` and track a file across a rename
+  by its identity, not its name, so that nothing is sent twice or left out. Files put aside are
+  deleted after `Engine.AuditLogKeepDays`: keep it longer than the agent can be behind.
+* The event log (`saltydb-events.ndjson.<date>` in the log folder, a file a day) is JSON lines
+  too, and is sent the same way where operations want it.
+* A copy kept by the collector is also what shows a log changed on the server: compare the
+  hash of its last entry with the server's. `saltydb.ForgetUser` rewrites the server's copy; it
+  does not reach the collector's.
 
 ## Secrets at rest
 

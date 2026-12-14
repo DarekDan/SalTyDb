@@ -87,6 +87,7 @@ pub(crate) fn run_env(db: &Database, logs: &ErrorLogs, user: &str, security_acce
         max_depth: cfg.processes.max_nesting,
         security_access,
         hash_password: Some(crate::auth::hash_password),
+        verify_password: Some(crate::auth::verify_password),
         sandbox: None,
         hooks: Some(Arc::new(RunHooks {
             counter: logs.counter.clone(),

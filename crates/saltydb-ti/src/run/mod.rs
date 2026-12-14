@@ -136,6 +136,8 @@ pub struct Env {
     pub security_access: bool,
     /// Hashes passwords for `AssignClientPassword` (the server's scheme).
     pub hash_password: Option<fn(&str) -> String>,
+    /// Checks a password against a hash (`Security.PasswordHistory`).
+    pub verify_password: Option<fn(&str, &str) -> bool>,
     /// The sandbox (owner, name) the run's cell functions work in: they
     /// read the data as the sandbox shows it, and their writes stay in it
     /// (`ServerActiveSandboxSet` changes it during the run).
@@ -161,6 +163,7 @@ impl Env {
             max_depth: 64,
             security_access: true,
             hash_password: None,
+            verify_password: None,
             sandbox: None,
             hooks: None,
             allow_commands: true,

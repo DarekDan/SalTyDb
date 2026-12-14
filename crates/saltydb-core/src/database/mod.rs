@@ -826,6 +826,16 @@ impl Database {
         }
     }
 
+    /// Changes the audit log's entries where they lie and makes its chain
+    /// again (see [`crate::audit::Log::rewrite`]): how many were changed,
+    /// and the id of the first.
+    pub fn rewrite_audit_log(
+        &self,
+        change: impl FnMut(&mut crate::audit::AuditEntry) -> bool,
+    ) -> Result<(usize, Option<u64>)> {
+        self.audit.rewrite(change).map_err(Error::Io)
+    }
+
     /// The audit log's entries that `keep` accepts, oldest first.
     pub fn audit_log(&self, keep: impl FnMut(&crate::audit::AuditEntry) -> bool) -> Vec<crate::audit::AuditEntry> {
         self.audit.read(keep)
