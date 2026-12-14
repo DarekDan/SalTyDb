@@ -148,12 +148,13 @@ fn start(db: &Arc<Database>, svc: &Services, process: Process, body: &Value) -> 
         args.push((name.to_string(), value));
     }
     let cfg = db.config();
-    let env = crate::process::run_env(
+    let mut env = crate::process::run_env(
         db,
         &svc.error_logs,
         &principal().user,
         principal().admin || process.has_security_access,
     );
+    env.refuse = crate::process::refused_lately(db, svc);
     let timeout = Duration::from_secs(cfg.processes.debug_timeout_seconds.max(1));
     // The run is listed among the server's running work (`Threads`) for as
     // long as it lives, paused or running, as the reference server lists a

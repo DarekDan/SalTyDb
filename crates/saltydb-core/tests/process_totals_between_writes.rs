@@ -81,6 +81,7 @@ fn run(db: &Database, dir: &std::path::Path, code: &str) -> ti::Outcome {
         allow_commands: false,
         commands_inherit_environment: true,
         files_anywhere: false,
+        refuse: None,
     };
     let mut p = Process::new("Totals");
     p.prolog = code.into();

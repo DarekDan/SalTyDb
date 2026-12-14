@@ -3266,6 +3266,8 @@ impl Database {
             staged_model: false,
             locked: Vec::new(),
             heir: None,
+            refuse: None,
+            refused: false,
         }
     }
 

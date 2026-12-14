@@ -84,9 +84,26 @@ pub struct Transaction<'a> {
     /// `commit_and_continue`): it takes over the named locks and the cubes
     /// asked for by name when this one ends.
     pub(super) heir: Option<u64>,
+    /// Operations this transaction does not take (see [`Self::refuse`]),
+    /// and whether one was asked for.
+    pub(super) refuse: Option<fn(&Op) -> bool>,
+    pub(super) refused: bool,
 }
 
 impl<'a> Transaction<'a> {
+    /// Refuses from now on the operations `which` picks: each is answered
+    /// [`Error::SignInAgain`] and noted (see [`Self::refused`]). A process
+    /// run for a session whose user gave their credentials longer ago than
+    /// `Security.ReauthMinutes` changes no user, group or right.
+    pub fn refuse(&mut self, which: fn(&Op) -> bool) {
+        self.refuse = Some(which);
+    }
+
+    /// Whether an operation was refused (see [`Self::refuse`]).
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
     /// Where the waits of the database's transactions are written down.
     pub fn waits(&self) -> &'a crate::deadlock::Waits {
         &self.db.waits
@@ -299,6 +316,10 @@ impl Transaction<'_> {
     }
 
     pub fn execute(&mut self, ops: Vec<Op>) -> Result<()> {
+        if self.refuse.is_some_and(|which| ops.iter().any(which)) {
+            self.refused = true;
+            return Err(Error::sign_in_again("A change to users, groups, security or tokens"));
+        }
         // (Whatever is staged here may change how the next cell is held.)
         self.last = None;
         let cache_limit = self.db.config.engine.consolidation_cache_entries.max(1);
@@ -601,12 +622,14 @@ impl Transaction<'_> {
         let id = stand_in.id;
         self.heir = Some(id);
         let (named, locked) = (self.named.clone(), self.locked.clone());
+        let (refuse, refused) = (self.refuse, self.refused);
         let kept: Vec<Arc<Cube>> =
             self.owned.iter().filter(|c| locked.contains(&NameKey::new(c.name()))).cloned().collect();
         let done = std::mem::replace(self, stand_in).commit();
         let mut next = self.db.begin();
         next.id = id;
         next.named = named;
+        (next.refuse, next.refused) = (refuse, refused);
         let wait = Duration::from_secs(self.db.config.engine.lock_wait_seconds.max(1));
         for held in kept {
             // (A cube the commit made anew, with a dimension of its own

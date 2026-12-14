@@ -137,6 +137,7 @@ fn env(dir: &Path) -> ti::Env {
         allow_commands: false,
         commands_inherit_environment: true,
         files_anywhere: false,
+        refuse: None,
     }
 }
 

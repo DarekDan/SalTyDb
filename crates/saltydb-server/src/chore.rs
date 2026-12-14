@@ -147,7 +147,14 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                                 .database()
                                 .cloned()
                                 .ok_or_else(|| bad_request("Chores cannot run inside a change set."))?;
-                            let failed = run(&database, &svc.error_logs, &chore, &principal().user, principal().admin)?;
+                            let failed = run(
+                                &database,
+                                &svc.error_logs,
+                                &chore,
+                                &principal().user,
+                                principal().admin,
+                                crate::process::refused_lately(&database, svc),
+                            )?;
                             if failed {
                                 Err(Reply::error(500, "278", "Chore execution finished with errors."))
                             } else {
@@ -188,13 +195,21 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
 
 /// Runs a chore as an administrator (startup chores).
 pub(crate) fn run_as_admin(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore) -> R<bool> {
-    run(db, logs, chore, "Admin", true)
+    run(db, logs, chore, "Admin", true, None)
 }
 
 /// Runs a chore and stores its tasks' error logs. Returns whether any task
 /// failed.
-fn run(db: &Arc<Database>, logs: &ErrorLogs, chore: &Chore, user: &str, security_access: bool) -> R<bool> {
-    let env = crate::process::run_env(db, logs, user, security_access);
+fn run(
+    db: &Arc<Database>,
+    logs: &ErrorLogs,
+    chore: &Chore,
+    user: &str,
+    security_access: bool,
+    refuse: Option<fn(&Op) -> bool>,
+) -> R<bool> {
+    let mut env = crate::process::run_env(db, logs, user, security_access);
+    env.refuse = refuse;
     let outcomes = ti::execute_chore(db, chore, &env).map_err(crate::process::ran)?;
     for t in &outcomes {
         if let Some(o) = &t.outcome {
@@ -247,7 +262,7 @@ pub fn spawn_scheduler(
                     return;
                 }
                 let previous = saltydb_core::cancel::install(Some(registration.info.token.clone()));
-                let result = run(&db, &logs, &chore, "Admin", true);
+                let result = run(&db, &logs, &chore, "Admin", true, None);
                 saltydb_core::cancel::install(previous);
                 drop(registration);
                 if let Err(e) = result {

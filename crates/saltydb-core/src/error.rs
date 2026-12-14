@@ -165,6 +165,15 @@ pub fn sentence(text: &str) -> String {
 }
 
 impl Error {
+    /// The error for a change or an action `Security.ReauthMinutes`
+    /// guards, asked for by a session whose user gave their credentials
+    /// longer ago.
+    pub fn sign_in_again(what: &str) -> Error {
+        Error::SignInAgain(format!(
+            "{what} needs your credentials given lately (Security.ReauthMinutes): send them with the request"
+        ))
+    }
+
     pub fn not_found(kind: &'static str, name: impl Into<String>) -> Self {
         Error::NotFound { kind, name: name.into() }
     }

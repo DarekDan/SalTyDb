@@ -69,6 +69,7 @@ fn memory_per_cell_written() {
         allow_commands: true,
         commands_inherit_environment: true,
         files_anywhere: true,
+        refuse: None,
     };
     let n = 1_000_000;
     for (label, call) in [("CellPutN", "CellPutN(i + 1,"), ("CellIncrementN", "CellIncrementN(1,")] {
@@ -128,6 +129,7 @@ fn memory_of_data_sources() {
         allow_commands: true,
         commands_inherit_environment: true,
         files_anywhere: true,
+        refuse: None,
     };
     let n = 1_000_000usize;
     let mut text = String::with_capacity(n * 24);
@@ -349,6 +351,7 @@ fn memory_of_zero_out_and_rule_extract() {
         allow_commands: true,
         commands_inherit_environment: true,
         files_anywhere: true,
+        refuse: None,
     };
     let measure = |label: &str, p: &ti::Process| {
         let before = LIVE.load(Ordering::Relaxed);

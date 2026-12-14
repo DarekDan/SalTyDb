@@ -98,6 +98,7 @@ pub(crate) fn run_env(db: &Database, logs: &ErrorLogs, user: &str, security_acce
         allow_commands: cfg.processes.allow_execute_command,
         commands_inherit_environment: cfg.processes.execute_command_inherits_environment,
         files_anywhere: cfg.processes.allow_files_outside_directory,
+        refuse: None,
     }
 }
 
@@ -376,6 +377,7 @@ pub(crate) fn run(db: &mut dyn Backend, svc: &Services, p: &Process, body: &Valu
     }
     let mut env = environment(&database, svc);
     env.security_access = principal().admin || p.has_security_access;
+    env.refuse = refused_lately(&database, svc);
     // Run inside a sandbox (`!sandbox=`): its cell functions work there.
     env.sandbox = db.sandbox();
     let outcome = ti::execute_definition(&database, p, &args, &env).map_err(ran)?;
@@ -391,6 +393,13 @@ pub(crate) fn run(db: &mut dyn Backend, svc: &Services, p: &Process, body: &Valu
 /// commands before it failed.
 pub(crate) fn ran(e: Error) -> Reply {
     Reply::from(e).never_retried()
+}
+
+/// What a run for the request may not change: users, groups and rights,
+/// when its session's user gave their credentials longer ago than
+/// `Security.ReauthMinutes` (as the request itself may not).
+pub(crate) fn refused_lately(db: &Database, svc: &Services) -> Option<fn(&Op) -> bool> {
+    (!crate::rest::signed_in_lately_to(db, svc)).then_some(crate::rest::needs_fresh_sign_in as fn(&Op) -> bool)
 }
 
 fn environment(db: &Arc<Database>, svc: &Services) -> ti::Env {
