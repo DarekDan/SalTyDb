@@ -453,15 +453,7 @@ fn message_entries_in(
     mut visit: impl FnMut(Map<String, Value>) -> bool,
 ) {
     use std::io::{BufRead, Read};
-    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
-        .map(|d| {
-            d.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("saltydb-events")))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
+    let files = event_log_files(directory).unwrap_or_default();
     let lines_of = |f: &PathBuf| -> usize {
         let Ok(mut file) = std::fs::File::open(f) else { return 0 };
         let (mut lines, mut last) = (0, b'\n');
@@ -588,6 +580,21 @@ fn loggers(method: &str, segs: &[Segment], body: &[u8], prefix: &str) -> R<Reply
     }
 }
 
+/// The event log's files in `directory`, oldest first (by name: one a day,
+/// named after it), without the copies `forget_name_in` writes beside them
+/// (one being written, or left by a server that stopped in it, repeated the
+/// lines of its file and, the newest by time, stood for the newest file).
+pub(crate) fn event_log_files(directory: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("saltydb-events")))
+        .filter(|p| !p.extension().is_some_and(|x| x == "rewritten"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
 /// Replaces a name by `stand_in` in the event log's files the server no
 /// longer writes to (see `forget_name_in`): the lines changed, and the
 /// file left. Nothing without an event log.
@@ -623,13 +630,7 @@ fn forget_name_in(
             _ => false,
         }
     }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("saltydb-events")))
-        .filter(|p| !p.extension().is_some_and(|x| x == "rewritten"))
-        .collect();
-    files.sort();
+    let mut files = event_log_files(directory)?;
     let left = files.pop();
     let mut changed = 0;
     for file in files {
@@ -752,5 +753,33 @@ mod message_tests {
         assert_eq!(read(100), all);
         assert_eq!(read(4), all[2..]);
         assert_eq!(read(2), all[4..]);
+    }
+
+    /// Regression: the copy ForgetUser writes beside a day's file (being
+    /// written, or left by a server that stopped in it) was read as a file
+    /// of the log: its lines listed twice, the IDs after them moved, and,
+    /// newer by time than today's file, taken for the newest by reports.
+    #[test]
+    fn a_rewritten_copy_is_no_file_of_the_event_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |m: &str| format!("{{\"level\":\"INFO\",\"fields\":{{\"message\":\"{m}\"}},\"target\":\"t\"}}\n");
+        let first = dir.path().join("saltydb-events.ndjson.2026-12-01");
+        let newest = dir.path().join("saltydb-events.ndjson.2026-12-02");
+        std::fs::write(&first, line("a")).unwrap();
+        std::fs::write(&newest, line("b")).unwrap();
+        std::fs::write(dir.path().join("saltydb-events.ndjson.2026-12-01.rewritten"), line("a")).unwrap();
+        let files = event_log_files(dir.path()).unwrap();
+        assert_eq!(files, [first, newest]);
+        let mut seen = Vec::new();
+        message_entries_in(
+            dir.path(),
+            100,
+            |_| true,
+            |m| {
+                seen.push((m["ID"].as_u64().unwrap(), m["Message"].as_str().unwrap().to_string()));
+                true
+            },
+        );
+        assert_eq!(seen, [(0, "a".to_string()), (1, "b".to_string())]);
     }
 }

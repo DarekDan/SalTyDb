@@ -522,13 +522,10 @@ impl Reporter {
 /// file's last 256 KB are read (the whole day's file was: memory audit 24).
 fn log_tail(directory: &Path, lines: usize, keeps: impl Fn(&str) -> bool) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let newest = std::fs::read_dir(directory).ok().and_then(|d| {
-        d.flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("saltydb-events"))
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .max_by_key(|(t, _)| *t)
-    });
-    let Some((_, path)) = newest else { return Vec::new() };
+    // (The newest by name: by time, a day's file ForgetUser wrote again
+    // after the last event stood for the newest.)
+    let newest = crate::logs::event_log_files(directory).ok().and_then(|mut files| files.pop());
+    let Some(path) = newest else { return Vec::new() };
     let Ok(mut file) = std::fs::File::open(&path) else { return Vec::new() };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let from = len.saturating_sub(256 * 1024);
