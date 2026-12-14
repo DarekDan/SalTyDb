@@ -25,6 +25,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Fixed
 
+- Write-ahead log: a log continued past a consensus snapshot wakes the writer about to sync that waits for records the snapshot moved the log past (it slept out its whole wait, up to a millisecond, as nothing it waited for would be written).
 - Clusters: a leader's read lease is counted from when the request was sent that a majority last acknowledged, its age worked out as each read is served: a leader whose consensus task was held up for longer than the lease (a machine starved of CPU) kept the last, fresh-looking age and could answer reads from before writes the others had committed under a new leader. A leader a majority has not acknowledged for the longest election timeout takes no new writes either.
 - Clusters: a snapshot being received is written into files of its own for each transfer: a transfer begun again (a piece lost, the leader changed) gives up the one before it and removes its files (also when a piece of the earlier one was still being written as it began), and transfers a stop cut short are removed when the group opens.
 - Clusters: a read sent on to the leader of a shard (an MDX query, cells, the leaves under a consolidation) that finds the node it came to elected the leader meanwhile (a node started again that won its group back) is answered there: it went from member to member, each naming that node, and failed after ten seconds with `503` "no leader".
