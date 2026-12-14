@@ -13,11 +13,14 @@
 //   * no request hangs;
 //   * when the faults are over, every node agrees on every cell.
 //
-//   node tools/docker/cluster-chaos.mjs [--build] [--down] [seconds=180] [seed=1] [fault]
+//   node tools/docker/cluster-chaos.mjs [--build] [--down] [--logs folder] [--require-docker] [seconds=180] [seed=1] [fault]
 //
-// The script starts the Docker daemon and the cluster when they are not
-// running (daemon.mjs). `--build` rebuilds the image first; `--down`
-// removes the cluster and its data at the end.
+// The script runs when a Docker engine answers, and starts the cluster
+// when it is not running (daemon.mjs); when no engine answers it says so
+// in one line and exits with status 77, skipped (`--require-docker`: with
+// status 1, failed). `--build` rebuilds the image first; `--down`
+// removes the cluster and its data at the end; `--logs folder` writes the
+// nodes' logs there when the run ended with a violation.
 // (`fault`: the beginning of one fault's name, to apply that one only.)
 //
 // Faults: the leading node cut off from its peers while its clients still
@@ -27,11 +30,10 @@
 // every node restarted one after another. The seed makes a run repeatable
 // in its choice of faults.
 import { execFileSync } from 'node:child_process';
-import { ensureCluster, removeCluster } from './daemon.mjs';
+import { ensureCluster, options, removeCluster, saveLogs } from './daemon.mjs';
 
-const flag = name => { const i = process.argv.indexOf(name); if (i < 0) return false; process.argv.splice(i, 1); return true; };
-const [build, down, plain] = [flag('--build'), flag('--down'), flag('--plain')];
-await ensureCluster({ build, plain });
+const { build, down, plain, required, logs } = options();
+ensureCluster({ build, plain, required });
 
 const seconds = Number(process.argv[2] ?? 180);
 let seed = Number(process.argv[3] ?? 1) >>> 0 || 1;
@@ -46,7 +48,8 @@ const nodes = { a: 18081, b: 18082, c: 18083 };
 const ids = Object.keys(nodes);
 const container = n => `saltydb-cluster-node-${n}-1`;
 const network = 'saltydb-cluster_cluster';
-const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// (No call to Docker waits without end: one that gives no answer fails its step.)
+const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 }).trim();
 const quiet = (...args) => { try { return docker(...args); } catch (e) { return String(e.stderr ?? e); } };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const now = () => performance.now();
@@ -394,9 +397,11 @@ async function verify() {
 }
 
 // ----- run -----
-await setup();
-// What an earlier run left: the registers go on from it, the counters count from it.
-{
+// (A run that cannot begin or breaks off ends as one with a violation: with
+// its report, the nodes' logs and the cluster removed when asked.)
+try {
+  await setup();
+  // What an earlier run left: the registers go on from it, the counters count from it.
   const start = await readAll('a');
   if (!start) throw new Error('the cells cannot be read before the run');
   for (const c of cubes) {
@@ -404,18 +409,21 @@ await setup();
     regs.forEach((reg, i) => { reg.attempted = start[c][i]; reg.acked.push([start[c][i], 0]); });
     counters[c].base = start[c][regs.length];
   }
+  console.log(`chaos for ${seconds}s, seed ${process.argv[3] ?? 1}`);
+  const end = now() + seconds * 1000;
+  const clients = [...Array(workers).keys()].map(worker);
+  const watching = watch();
+  await nemesis(end);
+  heal();
+  await sleep(5000);
+  stop = true;
+  await Promise.all(clients);
+  await watching;
+  await verify();
+} catch (e) {
+  stop = true;
+  violation(`the run broke off: ${e.message}`);
 }
-console.log(`chaos for ${seconds}s, seed ${process.argv[3] ?? 1}`);
-const end = now() + seconds * 1000;
-const clients = [...Array(workers).keys()].map(worker);
-const watching = watch();
-await nemesis(end);
-heal();
-await sleep(5000);
-stop = true;
-await Promise.all(clients);
-await watching;
-await verify();
 
 console.log(`\nrequests: ${stats.ok} ok, ${stats.failed} failed, slowest ${Math.round(stats.slowest)} ms`);
 for (const [name, f] of stats.byFault) console.log(`  during '${name}': ${f.ok} ok, ${f.failed} failed, slowest ${f.slowest} ms`);
@@ -423,5 +431,6 @@ const errors = [...stats.errors].sort((x, y) => y[1] - x[1]).slice(0, 12);
 if (errors.length) console.log('errors seen:\n' + errors.map(([k, n]) => `  ${n} x ${k}`).join('\n'));
 if (waits.size) console.log('requests seen running 3s or more, and what they waited for:\n' + [...waits].map(([k, v]) => `  ${k} (seen ${v.times}x, up to ${v.longest}s)`).join('\n'));
 console.log(violations.length ? `\n${violations.length} violation(s)` : '\nno violations');
+if (violations.length && logs) saveLogs(logs);
 if (down) removeCluster();
 process.exit(violations.length ? 1 : 0);

@@ -1,48 +1,47 @@
-// Docker for the cluster tests: the daemon is started when it is not
-// running, and the three-node cluster is brought up when it is not there,
-// so the test scripts run from a cold machine.
+// Docker for the cluster tests. The scripts run when a Docker engine
+// answers and say so and leave when none does: nothing here starts an
+// engine (starting Docker Desktop from a script has left it unable to start
+// the next time), so a run needs no one at the keyboard either way. The
+// three-node cluster is brought up when it is not there.
 import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+/// The exit status of a script that did not run because no Docker engine
+/// answers: neither passed (0) nor failed (1), so what runs the scripts
+/// unattended can tell the three apart and go on.
+export const SKIPPED = 77;
 
 const compose = fileURLToPath(new URL('./compose.yaml', import.meta.url));
 const run = (program, args, timeout = 60000) => spawnSync(program, args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
-const answers = () => run('docker', ['info', '--format', '{{.ServerVersion}}'], 20000).status === 0;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-/// Makes sure the Docker daemon answers, starting it if it does not:
-/// Docker Desktop through its own command (`docker desktop start`), a
-/// Linux service through systemd. Throws when Docker is not installed or
-/// does not come up.
-export async function ensureDocker(seconds = 180) {
-  if (run('docker', ['--version'], 20000).status !== 0) {
-    throw new Error('docker is not installed (or not on the PATH)');
-  }
-  if (answers()) return false;
-  console.log('the Docker daemon is not running: starting it');
-  // Docker Desktop (Windows, macOS, Linux): its command waits for the engine.
-  const desktop = run('docker', ['desktop', 'start'], seconds * 1000);
-  if (desktop.status !== 0 && process.platform === 'linux') {
-    // A Linux engine under systemd (needs the rights to start a service).
-    const service = run('systemctl', ['start', 'docker'], 60000);
-    if (service.status !== 0) run('sudo', ['-n', 'systemctl', 'start', 'docker'], 60000);
-  }
-  const deadline = Date.now() + seconds * 1000;
-  while (Date.now() < deadline) {
-    if (answers()) {
-      console.log('the Docker daemon answers');
-      return true;
-    }
-    await sleep(2000);
-  }
-  throw new Error(`the Docker daemon did not start within ${seconds}s (${(desktop.stderr || desktop.stdout || '').trim().slice(0, 200)})`);
+/// Whether a Docker engine answers, and what was said when it does not.
+export function engine() {
+  const info = run('docker', ['info', '--format', '{{.ServerVersion}}'], 30000);
+  if (info.status === 0) return { answers: true };
+  const said = info.error?.code === 'ENOENT' ? 'docker is not installed, or not on the PATH'
+    : info.error?.code === 'ETIMEDOUT' ? 'docker info gave no answer in 30s'
+    : (info.stderr || info.stdout || String(info.error ?? '')).trim().split('\n').pop().slice(0, 160);
+  return { answers: false, said };
+}
+
+/// Returns when a Docker engine answers. When none does the script ends
+/// here with one line: skipped (status 77), or, where the run must not be
+/// passed over (`required`: the CI job), failed (status 1).
+export function ensureDocker({ required = false } = {}) {
+  const { answers, said } = engine();
+  if (answers) return;
+  console.log(`${required ? 'FAILED' : 'SKIPPED'}: no Docker engine answers (${said}); the cluster tests ${required ? 'cannot run' : `did not run (exit status ${SKIPPED}): start Docker and run again`}`);
+  process.exit(required ? 1 : SKIPPED);
 }
 
 /// Makes sure the three nodes of compose.yaml are running, building the
 /// image when it is missing (`build`: always, to pick up source changes).
 /// The image is built profile-guided, as a release is, so the tests run
 /// what ships; `plain`: without the profile (a third of the build).
-export async function ensureCluster({ build = false, plain = false } = {}) {
-  await ensureDocker();
+export function ensureCluster({ build = false, plain = false, required = false } = {}) {
+  ensureDocker({ required });
   const running = run('docker', ['ps', '--filter', 'name=saltydb-cluster-node', '--format', '{{.Names}}']).stdout.split('\n').filter(Boolean).length;
   if (running === 3 && !build) return;
   console.log(build ? 'building the image and starting the cluster' : 'starting the cluster');
@@ -58,4 +57,26 @@ export async function ensureCluster({ build = false, plain = false } = {}) {
 /// Removes the cluster and its data.
 export function removeCluster() {
   run('docker', ['compose', '-f', compose, 'down', '-v'], 120000);
+}
+
+/// Writes what the nodes logged, and the state of their containers, into
+/// `folder` (one file a node): what a failed run leaves to be read, which
+/// an unattended run cannot ask anyone to fetch.
+export function saveLogs(folder) {
+  mkdirSync(folder, { recursive: true });
+  for (const n of ['a', 'b', 'c']) {
+    const logs = run('docker', ['logs', '--timestamps', `saltydb-cluster-node-${n}-1`], 120000);
+    writeFileSync(join(folder, `node-${n}.log`), `${logs.stdout ?? ''}${logs.stderr ?? ''}`);
+  }
+  const ps = run('docker', ['compose', '-f', compose, 'ps', '--all'], 60000);
+  writeFileSync(join(folder, 'containers.txt'), `${ps.stdout ?? ''}${ps.stderr ?? ''}`);
+  console.log(`the nodes' logs are in ${folder}`);
+}
+
+/// The scripts' own options, taken out of the arguments: `--name` (there
+/// or not) and `--name value`.
+export function options(argv = process.argv) {
+  const flag = name => { const i = argv.indexOf(name); if (i < 0) return false; argv.splice(i, 1); return true; };
+  const value = name => { const i = argv.indexOf(name); if (i < 0) return null; const [, v] = argv.splice(i, 2); if (v === undefined) throw new Error(`${name} needs a value`); return v; };
+  return { build: flag('--build'), down: flag('--down'), plain: flag('--plain'), required: flag('--require-docker'), logs: value('--logs') };
 }
