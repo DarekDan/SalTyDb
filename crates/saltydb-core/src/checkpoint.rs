@@ -14,7 +14,8 @@
 //!           4 numbers (binary: up to 64Ki numeric cells of one cube, packed)
 //!           5 run     (binary: a range of blocks of one sorted run, as packed in memory)
 //!           6 run ref (binary: a sorted run held in a run file)
-//!           8 layout  (binary: the element order a store's runs are keyed under)
+//!           8 layout  (binary: the element order a store's runs are keyed under, each
+//!                      position's table written once an image and referred to after)
 //!           9 filter ref (binary: a store's key filter held in a filter file)
 //! runs/run-<id>.sdrun := "SDRUN\0\0\0" run-frame* end
 //! runs/filter-<id>.sdflt := "SDFLT01\0" keys words word* crc32
@@ -59,7 +60,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
 /// The one version read: a data directory of another is refused (and its
 /// key filters, which are read through it).
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const HEADER: u8 = 1;
 const CELLS: u8 = 2;
 const END: u8 = 3;
@@ -71,6 +72,74 @@ const FILTERREF: u8 = 9;
 const CATALOG: u8 = 10;
 /// Cells per cells frame.
 const CHUNK: usize = 1 << 16;
+
+/// In a layout frame, a table written before in the image follows: its
+/// number among the image's tables.
+const TABLE_WRITTEN: u32 = u32::MAX;
+
+/// The element orders an image has written: each table once, by the table
+/// held (the stores of cubes that share a dimension share its table). Each
+/// cube's whole tables were written into every image: a dimension of 2M
+/// elements in 40 cubes, 320 MB (memory audit 13).
+#[derive(Default)]
+struct TablesOut {
+    written: rustc_hash::FxHashMap<*const ElementId, u32>,
+}
+
+impl TablesOut {
+    /// The layout frame of cube `cube`.
+    fn frame(&mut self, cube: u32, layout: &crate::store::Layout) -> Vec<u8> {
+        let tables = layout.tables();
+        let mut out = Vec::with_capacity(8 + tables.len() * 8);
+        put_u32(&mut out, cube);
+        put_u32(&mut out, tables.len() as u32);
+        for t in tables {
+            let next = self.written.len() as u32;
+            match self.written.entry(t.as_ptr()) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    put_u32(&mut out, TABLE_WRITTEN);
+                    put_u32(&mut out, *e.get());
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(next);
+                    put_u32(&mut out, t.len() as u32);
+                    out.reserve(t.len() * 4);
+                    out.extend(t.iter().flat_map(|x| x.to_le_bytes()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The element orders an image has given, in the order they were written.
+#[derive(Default)]
+struct TablesIn {
+    read: Vec<Arc<[ElementId]>>,
+}
+
+impl TablesIn {
+    /// A layout frame: the cube and its layout.
+    fn frame(&mut self, buf: &[u8]) -> Result<(u32, Arc<crate::store::Layout>)> {
+        let mut c = Cursor { buf, pos: 0 };
+        let (cube, n) = (c.u32()?, c.u32()? as usize);
+        let bad = || Error::Stored("image: malformed element order".into());
+        let (mut tables, mut new) = (Vec::new(), Vec::new());
+        for p in 0..n {
+            let len = c.u32()?;
+            if len == TABLE_WRITTEN {
+                let t = self.read.get(c.u32()? as usize).ok_or_else(bad)?;
+                tables.push(t.to_vec());
+            } else {
+                tables.push(c.take(len as usize * 4)?.as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect());
+                new.push(p);
+            }
+        }
+        let layout = crate::store::Layout::from_tables(tables).ok_or_else(bad)?;
+        self.read.extend(new.into_iter().map(|p| layout.tables()[p].clone()));
+        Ok((cube, layout))
+    }
+}
 
 /// Cells of one cube (by its position among the header's cubes).
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -809,6 +878,7 @@ pub(crate) fn write_image<W: Write>(
     w.write_all(&VERSION.to_le_bytes())?;
     let mut frames = 0u64;
     write_catalog(&mut w, header, &mut frames)?;
+    let mut tables = TablesOut::default();
     for (i, store) in stores.iter().enumerate() {
         let arity = store.arity();
         let mut chunk = CellChunk { cube: i as u32, ..Default::default() };
@@ -846,15 +916,7 @@ pub(crate) fn write_image<W: Write>(
         };
         // The element order the runs are keyed under goes before them.
         if let Some(layout) = store.layout().filter(|_| store.image_runs() > 0) {
-            let tables = layout.tables();
-            let mut out = Vec::with_capacity(8 + tables.iter().map(|t| 4 + t.len() * 4).sum::<usize>());
-            put_u32(&mut out, i as u32);
-            put_u32(&mut out, tables.len() as u32);
-            for t in tables {
-                put_u32(&mut out, t.len() as u32);
-                out.extend(t.iter().flat_map(|x| x.to_le_bytes()));
-            }
-            frame_bytes(&mut w, LAYOUT, &out)?;
+            frame_bytes(&mut w, LAYOUT, &tables.frame(i as u32, layout))?;
             frames += 1;
         }
         // Sorted runs go as they are packed; the recent cells follow them.
@@ -946,6 +1008,7 @@ pub(crate) fn read_image<R: Read>(
     }
     let mut on_header = Some(on_header);
     let mut catalog: Option<Assembling> = None;
+    let mut tables = TablesIn::default();
     // The model goes to the caller when its last piece is in: before the
     // first frame of cells.
     fn deliver<F: FnOnce(CheckpointData) -> Result<()>>(
@@ -1009,15 +1072,7 @@ pub(crate) fn read_image<R: Read>(
             }
             LAYOUT => {
                 deliver(&mut catalog, &mut on_header)?;
-                let mut c = Cursor { buf: &buf, pos: 0 };
-                let (cube, n) = (c.u32()?, c.u32()? as usize);
-                let mut tables = Vec::new();
-                for _ in 0..n {
-                    let len = c.u32()? as usize;
-                    tables.push(c.take(len * 4)?.as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect());
-                }
-                let layout = crate::store::Layout::from_tables(tables)
-                    .ok_or_else(|| Error::Stored("image: malformed element order".into()))?;
+                let (cube, layout) = tables.frame(&buf)?;
                 on_cells(CellChunk { cube, layout: Some(layout), ..Default::default() })?;
             }
             END => {
@@ -1793,6 +1848,39 @@ fn sync_dir(_dir: &Path) {}
 #[cfg(test)]
 mod numbers_tests {
     use super::*;
+
+    /// An image writes each element order once: the layout of a second
+    /// cube with the same order refers to the table written (memory audit
+    /// 13), and reads back as the same tables, shared.
+    #[test]
+    fn an_order_shared_by_cubes_is_written_once() {
+        let big: Vec<ElementId> = (0..20_000).rev().collect();
+        let small: Vec<ElementId> = (0..30).map(|i| i * 7 % 30).collect();
+        let a = crate::store::Layout::from_tables(vec![big.clone(), small.clone()]).unwrap();
+        let b = crate::store::Layout::from_tables(vec![(0..5).collect(), big.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&a.tables()[0], &b.tables()[1]), "held once");
+        let mut out = TablesOut::default();
+        let (fa, fb, fa2) = (out.frame(0, &a), out.frame(1, &b), out.frame(2, &a));
+        assert!(fa.len() > big.len() * 4);
+        assert!(fb.len() < 64, "{} bytes", fb.len());
+        assert!(fa2.len() < 64, "{} bytes", fa2.len());
+        let mut tin = TablesIn::default();
+        let (ca, la) = tin.frame(&fa).unwrap();
+        let (cb, lb) = tin.frame(&fb).unwrap();
+        let (ca2, la2) = tin.frame(&fa2).unwrap();
+        assert_eq!((ca, cb, ca2), (0, 1, 2));
+        assert_eq!(la.tables()[0][..], big[..]);
+        assert_eq!(la.tables()[1][..], small[..]);
+        assert_eq!(lb.tables()[1][..], big[..]);
+        assert_eq!(lb.tables()[0][..], [0, 1, 2, 3, 4]);
+        assert!(*la == *a && *lb == *b && *la2 == *a);
+        // A reference to a table not written is refused.
+        let mut bad = Vec::new();
+        for x in [0, 1, TABLE_WRITTEN, 9] {
+            put_u32(&mut bad, x);
+        }
+        assert!(TablesIn::default().frame(&bad).is_err());
+    }
 
     fn round_trip(arity: usize, coords: Vec<ElementId>, values: Vec<f64>) -> usize {
         let bytes = encode_numbers(7, arity, &coords, &values);
