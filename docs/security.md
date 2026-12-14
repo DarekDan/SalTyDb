@@ -240,8 +240,18 @@ it. `ADMIN` has every feature. The cube appears with the security objects.
 it is 12 unless configured. `Security.PasswordDenyCommon` refuses the passwords tried first by
 anyone guessing, whatever their length; it is off unless configured. For a deployment under a
 password standard turn the deny list on, or better, sign users in through an
-identity provider (`OAuth` mode), whose policy, expiry and second factor then apply: the
-server keeps no history of passwords and expires none itself.
+identity provider (`OAuth` mode), whose policy, expiry and second factor then apply.
+`Security.PasswordHistory` refuses a user's last passwords (the current one among them) wherever
+a password is set (REST, `AssignClientPassword`); the earlier ones are kept with the user as
+hashes, as many as it asks for and no more. `Security.PasswordMaxAgeDays` refuses a Basic
+sign-in with a password set longer ago (an administrator sets a new one).
+`Security.MaxInactiveDays` disables, at its next sign-in with a password or an application
+token, an account unused for longer: unused means no sign-in (noted at most once a day), no
+password set and not made or enabled again in that time. Accounts are judged when they sign
+in, so one past the days shows as enabled in `Users` until it tries;
+`saltydb.AccessReview` lists each user's `LastActive` and `PasswordSet` for a review. The
+only enabled administrator is never refused or disabled by these two (a warning is logged), and
+all three are off unless configured.
 `Security.PasswordChangeNeedsCurrent` makes a user give their current password to change it, so
 that a session someone else got hold of cannot be made theirs for good.
 `Security.MaximumLoginAttempts` disables an account after that many failed Basic logins in a row;

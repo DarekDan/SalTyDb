@@ -189,6 +189,7 @@ fn processes(dir: &std::path::Path) {
         max_depth: 16,
         security_access: true,
         hash_password: None,
+        verify_password: None,
         sandbox: None,
         hooks: None,
         allow_commands: true,

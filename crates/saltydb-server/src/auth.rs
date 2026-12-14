@@ -466,7 +466,111 @@ fn api_token(db: &Arc<Database>, token: &str) -> Option<Identity> {
     if !user.enabled || t.expires_ms.is_some_and(|e| e <= now) {
         return None;
     }
+    if !may_sign_in(db, user, None) {
+        return None;
+    }
     Principal::for_user(&model, &user.name).map(|p| Identity::from_principal(&p))
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+/// The time the account rules (`Security.MaxInactiveDays`,
+/// `Security.PasswordMaxAgeDays`) are judged at.
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    #[cfg(feature = "test-support")]
+    let now = now + DAYS_AHEAD.load(std::sync::atomic::Ordering::Relaxed) * DAY_MS;
+    now
+}
+
+/// Days the account rules are judged ahead of the clock (a test of them
+/// that does not wait).
+#[cfg(feature = "test-support")]
+static DAYS_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Judges the account rules `days` ahead of the clock from now on.
+#[cfg(feature = "test-support")]
+pub fn judge_accounts_days_ahead(days: u64) {
+    DAYS_AHEAD.store(days, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `user` is an administrator and no other enabled user is one:
+/// never disabled or locked out by a rule of the configuration (nobody
+/// could enable it again).
+fn only_administrator(model: &saltydb_core::Model, user: &str) -> bool {
+    let administers = |name: &str| Principal::for_user(model, name).is_some_and(|p| p.admin);
+    administers(user) && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
+}
+
+/// Whether an account whose credentials were right may sign in, by
+/// `Security.MaxInactiveDays` and, signing in with a password (`from`:
+/// where from), `Security.PasswordMaxAgeDays`. An account unused for
+/// longer than the days is disabled. A sign-in let through is noted as the
+/// account's last use, at most once a day (a write of the model each time).
+fn may_sign_in(db: &Arc<Database>, user: &saltydb_core::security::UserInfo, from: Option<&str>) -> bool {
+    let cfg = &db.config().security;
+    let now = now_ms();
+    let days = |n: u32| u64::from(n) * DAY_MS;
+    let model = db.model();
+    if cfg.max_inactive_days > 0 && now.saturating_sub(user.last_active_ms) > days(cfg.max_inactive_days) {
+        if only_administrator(&model, &user.name) {
+            tracing::warn!(
+                database = db.name(),
+                user = user.name,
+                "the only administrator is unused for longer than Security.MaxInactiveDays: not disabled"
+            );
+        } else {
+            let n = cfg.max_inactive_days;
+            tracing::warn!(
+                database = db.name(),
+                user = user.name,
+                days = n,
+                "account disabled: not used for longer than Security.MaxInactiveDays"
+            );
+            db.audit_event(&user.name, "User", &user.name, format!("Disabled after {n} days unused"));
+            let _ = db.execute(vec![Op::UpdateUser {
+                name: user.name.clone(),
+                friendly_name: None,
+                password_hash: None,
+                enabled: Some(false),
+                earlier_kept: 0,
+            }]);
+            return false;
+        }
+    }
+    if let Some(from) = from {
+        let expired = user.password_set_ms.is_some_and(|at| now.saturating_sub(at) > days(cfg.password_max_age_days));
+        if cfg.password_max_age_days > 0 && expired {
+            if only_administrator(&model, &user.name) {
+                tracing::warn!(
+                    database = db.name(),
+                    user = user.name,
+                    "the only administrator's password is older than Security.PasswordMaxAgeDays: let in"
+                );
+            } else {
+                if first_sign_in_lately(db, &user.name, from, "an expired password") {
+                    let n = cfg.password_max_age_days;
+                    db.audit_event(
+                        &user.name,
+                        "User",
+                        &user.name,
+                        format!("Sign-in refused from {from}: the password is older than {n} days"),
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    note_sign_in(db, user);
+    true
+}
+
+/// Notes a sign-in as the account's last use, when the last noted is a
+/// day old or more.
+fn note_sign_in(db: &Database, user: &saltydb_core::security::UserInfo) {
+    if now_ms().saturating_sub(user.last_active_ms) >= DAY_MS {
+        let _ = db.execute(vec![Op::UserSignedIn { name: user.name.clone() }]);
+    }
 }
 
 /// The user an administrator acts as (the impersonation header: see
@@ -532,7 +636,7 @@ pub(crate) fn is_password_of(model: &saltydb_core::Model, user: &str, password: 
     model.user(user).and_then(|u| u.password_hash.as_deref()).is_some_and(|h| verify_password(h, password))
 }
 
-fn verify_password(hash: &str, password: &str) -> bool {
+pub fn verify_password(hash: &str, password: &str) -> bool {
     let _turn = Verifying::enter();
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
@@ -1035,11 +1139,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
     if n >= max {
         // (Never the last administrator: nobody could enable it again, and
         // anybody who knows its name could have it disabled.)
-        let model = db.model();
-        let administers = |name: &str| Principal::for_user(&model, name).is_some_and(|p| p.admin);
-        if administers(user)
-            && !model.users().any(|u| u.enabled && !u.name.eq_ignore_ascii_case(user) && administers(&u.name))
-        {
+        if only_administrator(&db.model(), user) {
             tracing::warn!(
                 database = db.name(),
                 user,
@@ -1057,6 +1157,7 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             friendly_name: None,
             password_hash: None,
             enabled: Some(false),
+            earlier_kept: 0,
         }]);
     }
 }
@@ -1083,6 +1184,10 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
             }
             GUESSES.lock().remove(&who);
             FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), u.name.to_lowercase()));
+            let from = peer.map_or_else(|| "an unknown address".to_string(), |p| p.to_string());
+            if !may_sign_in(db, u, Some(&from)) {
+                return None;
+            }
         }
         // First login of the configured administrator creates it: while
         // the database has no administrator. (The configured password made
@@ -1215,8 +1320,12 @@ fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
         }]);
     }
     let model = db.model();
-    if model.user(&user).is_some_and(|u| !u.enabled) {
-        return None;
+    match model.user(&user) {
+        Some(u) if !u.enabled => return None,
+        // (The provider's own rules decide whether its account may sign
+        // in; the use is noted.)
+        Some(u) => note_sign_in(db, u),
+        None => {}
     }
     // The reference server groups from }ClientGroups plus the token's groups that exist.
     let mut principal = Principal::for_user(&model, &user)?;

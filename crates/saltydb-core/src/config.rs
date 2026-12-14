@@ -248,15 +248,18 @@ pub struct SecurityConfig {
     /// (0: never), as the reference server's `MaximumLoginAttempts`.
     pub maximum_login_attempts: u32,
     /// Days a password lasts (0: for good): a Basic sign-in with an older
-    /// one is refused until an administrator sets a new one.
+    /// one is refused until an administrator sets a new one (the only
+    /// administrator is let in).
     pub password_max_age_days: u32,
     /// How many of a user's last passwords, the current one included, a
-    /// new one may not be (0 and 1: only the current one is not asked
-    /// about; at most 24). The earlier ones are kept as hashes.
+    /// new one may not be (0: none is asked about; 1: the current one; at
+    /// most 24). The earlier ones are kept as hashes.
     pub password_history: u32,
     /// Days without a sign-in after which an account is disabled at its
-    /// next sign-in (0: never). Counted from the last sign-in, the password
-    /// last set, the account made or enabled again, whichever came last.
+    /// next sign-in with a password or an application token (0: never; the
+    /// only administrator never). Counted from the last sign-in, the
+    /// password last set, the account made or enabled again, whichever
+    /// came last.
     pub max_inactive_days: u32,
     /// Minutes since its user last gave their credentials within which a
     /// session may change users, groups, security cells or tokens, take a

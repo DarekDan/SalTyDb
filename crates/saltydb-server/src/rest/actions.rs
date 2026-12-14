@@ -77,15 +77,24 @@ fn plain_binding(s: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// A password's hash, when it is long enough (`Security.PasswordMinimumLength`).
-pub(crate) fn checked_password(db: &dyn Backend, password: &str) -> R<String> {
-    password_allowed(db, password)?;
+pub(crate) fn checked_password(
+    db: &dyn Backend,
+    user: Option<&saltydb_core::security::UserInfo>,
+    password: &str,
+) -> R<String> {
+    password_allowed(db, user, password)?;
     Ok(crate::auth::hash_password(password))
 }
 
-/// Whether a password is long enough (`Security.PasswordMinimumLength`)
-/// and, where those are refused, not one everyone tries first
-/// (`Security.PasswordDenyCommon`).
-pub(crate) fn password_allowed(db: &dyn Backend, password: &str) -> R<()> {
+/// Whether a password is long enough (`Security.PasswordMinimumLength`),
+/// where those are refused not one everyone tries first
+/// (`Security.PasswordDenyCommon`), and none of the user's last ones
+/// (`Security.PasswordHistory`).
+pub(crate) fn password_allowed(
+    db: &dyn Backend,
+    user: Option<&saltydb_core::security::UserInfo>,
+    password: &str,
+) -> R<()> {
     let min = db.database().map_or(0, |d| d.config().security.password_minimum_length);
     if password.chars().count() < min {
         return Err(Reply::error(400, "278", format!("The password must have at least {min} characters.")));
@@ -97,6 +106,12 @@ pub(crate) fn password_allowed(db: &dyn Backend, password: &str) -> R<()> {
             "278",
             "The password is one of those tried first by anyone guessing: choose another.",
         ));
+    }
+    // (Last: each earlier password takes as long to check as a sign-in.)
+    let history = db.database().map_or(0, |d| d.config().security.password_history);
+    if history > 0 && user.is_some_and(|u| u.had_password(password, history as usize - 1, crate::auth::verify_password))
+    {
+        return Err(Reply::error(400, "278", format!("The password is one of the last {history}: choose another.")));
     }
     Ok(())
 }

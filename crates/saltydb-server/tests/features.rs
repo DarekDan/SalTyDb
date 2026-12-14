@@ -4249,3 +4249,106 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         assert_eq!(a.status, 200, "{}", a.text);
     }
 }
+
+/// `Security.PasswordHistory` refuses a user's last passwords (the current
+/// one among them) over REST and in processes, and lets go of those past
+/// it; `Security.PasswordMaxAgeDays` refuses a Basic sign-in with an older
+/// password, and `Security.MaxInactiveDays` disables an account unused
+/// longer at its next sign-in, the only administrator excepted from both;
+/// `saltydb.AccessReview` shows when each account was last used and its
+/// password set.
+#[test]
+fn account_rules_remember_expire_and_disable() {
+    use base64::Engine;
+    let auth = |user: &str, pw: &str| {
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
+    };
+    let admin = auth("Admin", ADMIN_PASSWORD);
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _registry) = start_with(dir.path(), |c| {
+        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.password_history = 3;
+        c.security.password_max_age_days = 30;
+        c.security.max_inactive_days = 60;
+    });
+    let as_admin =
+        |method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", &admin)], body);
+    let sign_in =
+        |user: &str, pw: &str| send(&base, "GET", "Dimensions", &[("Authorization", &auth(user, pw))], Value::Null);
+    for (name, pw) in [("rue", "rue-password-1"), ("sol", "sol-password-1")] {
+        let a = as_admin("POST", "Users", json!({ "Name": name, "Password": pw }));
+        assert_eq!(a.status, 201, "{}", a.text);
+    }
+    // History: the current password and the two before it are refused.
+    let set = |pw: &str| as_admin("PATCH", "Users('rue')", json!({ "Password": pw }));
+    assert_eq!(set("rue-password-2").status, 200);
+    assert_eq!(set("rue-password-3").status, 200);
+    for old in ["rue-password-1", "rue-password-2", "rue-password-3"] {
+        let a = set(old);
+        assert!(a.status == 400 && a.text.contains("one of the last 3"), "{old}: {} {}", a.status, a.text);
+    }
+    // A process is told the same, and changes nothing.
+    let a = as_admin(
+        "POST",
+        "ExecuteProcessWithReturn",
+        json!({ "Process": { "PrologProcedure": "AssignClientPassword('rue', 'rue-password-2');" } }),
+    );
+    assert!(a.text.contains("MinorErrors"), "{}", a.text);
+    assert_eq!(sign_in("rue", "rue-password-3").status, 200);
+    // Her own change, the same.
+    let a = send(
+        &base,
+        "PATCH",
+        "ActiveUser",
+        &[("Authorization", &auth("rue", "rue-password-3"))],
+        json!({ "Password": "rue-password-2" }),
+    );
+    assert_eq!(a.status, 400, "{}", a.text);
+    // A fourth one lets the first go.
+    assert_eq!(set("rue-password-4").status, 200);
+    assert_eq!(set("rue-password-1").status, 200);
+    assert_eq!(sign_in("rue", "rue-password-1").status, 200);
+    assert_eq!(sign_in("sol", "sol-password-1").status, 200);
+    let review = as_admin("POST", "saltydb.AccessReview", json!({})).json();
+    let rue = review["Users"].as_array().unwrap().iter().find(|u| u["Name"] == "rue").unwrap().clone();
+    assert!(rue["LastActive"].as_str().is_some_and(|t| t.starts_with("20")), "{rue}");
+    assert!(rue["PasswordSet"].as_str().is_some_and(|t| t.starts_with("20")), "{rue}");
+    // A sign-in is noted as a use once a day: not again the same day, and
+    // again a day on.
+    let last_active = |name: &str| {
+        let review = as_admin("POST", "saltydb.AccessReview", json!({})).json();
+        review["Users"].as_array().unwrap().iter().find(|u| u["Name"] == name).unwrap()["LastActive"].clone()
+    };
+    let before = last_active("sol");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(sign_in("sol", "sol-password-1").status, 200);
+    assert_eq!(last_active("sol"), before);
+    saltydb_server::auth::judge_accounts_days_ahead(1);
+    assert_eq!(sign_in("sol", "sol-password-1").status, 200);
+    assert_ne!(last_active("sol"), before);
+
+    // 31 days on: a password set today is past its 30 days; the right one
+    // is refused, the account stays enabled; the only administrator is
+    // let in.
+    saltydb_server::auth::judge_accounts_days_ahead(31);
+    assert_eq!(sign_in("rue", "rue-password-1").status, 401);
+    assert_eq!(sign_in("Admin", ADMIN_PASSWORD).status, 200);
+    let users = as_admin("GET", "Users?$select=Name,Enabled", Value::Null).json();
+    assert!(users["value"].as_array().unwrap().iter().all(|u| u["Enabled"] == true), "{users}");
+    // 61 days on: unused for longer than 60, disabled at the sign-in.
+    saltydb_server::auth::judge_accounts_days_ahead(61);
+    assert_eq!(sign_in("sol", "sol-password-1").status, 401);
+    let a = as_admin("GET", "Users('sol')?$select=Enabled", Value::Null).json();
+    assert_eq!(a["Enabled"], false, "{a}");
+    assert_eq!(as_admin("GET", "Users('Admin')?$select=Enabled", Value::Null).json()["Enabled"], true);
+    let log = as_admin("GET", "AuditLogEntries?$filter=ObjectType%20eq%20'User'", Value::Null).json();
+    let said: Vec<String> =
+        log["value"].as_array().unwrap().iter().map(|e| e["Description"].as_str().unwrap_or("").to_string()).collect();
+    assert!(said.iter().any(|d| d == "Disabled after 60 days unused"), "{said:?}");
+    assert!(said.iter().any(|d| d.contains("the password is older than 30 days")), "{said:?}");
+    // Today again: rue's password set anew lets her in.
+    saltydb_server::auth::judge_accounts_days_ahead(0);
+    assert_eq!(set("rue-password-5").status, 200);
+    assert_eq!(sign_in("rue", "rue-password-5").status, 200);
+    assert_eq!(sign_in("sol", "sol-password-1").status, 401);
+}

@@ -1197,6 +1197,9 @@ fn resolve(model: &Model, svc: &Services, segs: &[Segment]) -> R<Target2> {
                             enabled: true,
                             password_hash: None,
                             tokens: Vec::new(),
+                            password_set_ms: None,
+                            earlier_passwords: Vec::new(),
+                            last_active_ms: 0,
                         }),
                         p.groups.clone(),
                     )),
@@ -2318,6 +2321,8 @@ fn access_review(model: &Model) -> R<Reply> {
                 "Groups": who.groups,
                 "Roles": roles,
                 "ApplicationTokens": u.tokens.len(),
+                "LastActive": iso_ms(u.last_active_ms),
+                "PasswordSet": u.password_set_ms.map(iso_ms),
                 "Cubes": rights(model.cubes().map(|c| c.name()).filter(model_objects).collect(), &|n| who.cube_level(model, n)),
                 "Dimensions": rights(model.dimensions().map(|d| d.name()).filter(model_objects).collect(), &|n| who.dimension_level(model, n)),
                 "Processes": rights(model.processes().map(|x| x.name.as_str()).collect(), &|n| who.process_level(model, n)),
@@ -2441,7 +2446,7 @@ fn patch_hierarchy(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &
             m.insert("Structure".into(), 0.into());
         }
     }
-    db.execute(patch_ops(model, &node, &body)?)?;
+    db.execute(patch_ops(model, &node, &body, earlier_kept(&*db))?)?;
     prepend_context(&mut v, format!("{prefix}$metadata#{}/$entity", node.context_path()));
     Ok(Reply::json(200, v))
 }
@@ -2454,7 +2459,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
     let current = body.as_object_mut().and_then(|m| m.remove("CurrentPassword"));
     if let (Node::User(u, _), Some(pw)) = (&node, body.get("Password").and_then(Value::as_str)) {
         // (Hashed once, by the change itself.)
-        password_allowed(&*db, pw)?;
+        password_allowed(&*db, Some(u), pw)?;
         // A change of one's own password gives the current one, where that
         // is asked for (`Security.PasswordChangeNeedsCurrent`).
         let asked = db.database().is_some_and(|d| d.config().security.password_change_needs_current);
@@ -2465,7 +2470,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
             }
         }
     }
-    db.execute(patch_ops(model, &node, &body)?)?;
+    db.execute(patch_ops(model, &node, &body, earlier_kept(&*db))?)?;
     // The reference server answers a PATCH with the updated entity.
     let model = db.model();
     // (A user's other sessions end with a change of their password; the

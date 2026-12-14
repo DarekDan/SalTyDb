@@ -803,6 +803,15 @@ pub enum Op {
         friendly_name: Option<String>,
         password_hash: Option<String>,
         enabled: Option<bool>,
+        /// With a new password: how many of the passwords before it the
+        /// user keeps (as hashes, newest first; `Security.PasswordHistory`
+        /// less the current one). Those past it are let go.
+        earlier_kept: u32,
+    },
+    /// A user signed in (noted as the account's last use at most once a
+    /// day: `Security.MaxInactiveDays`).
+    UserSignedIn {
+        name: String,
     },
     DeleteUser {
         name: String,

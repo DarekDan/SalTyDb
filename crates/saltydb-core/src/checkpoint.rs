@@ -59,7 +59,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
 /// The one version read: a data directory of another is refused (and its
 /// key filters, which are read through it).
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const HEADER: u8 = 1;
 const CELLS: u8 = 2;
 const END: u8 = 3;

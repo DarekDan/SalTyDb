@@ -92,6 +92,7 @@ fn env(dir: &std::path::Path) -> ti::Env {
         max_depth: 16,
         security_access: true,
         hash_password: None,
+        verify_password: None,
         sandbox: None,
         hooks: None,
         allow_commands: false,

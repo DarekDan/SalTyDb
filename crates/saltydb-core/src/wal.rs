@@ -39,7 +39,7 @@ use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDTXLOG\0";
 /// The one version read: a log of another is refused.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER_LEN: u64 = 12;
 const MAX_RECORD: u32 = 1 << 30;
 
