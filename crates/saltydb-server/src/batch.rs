@@ -46,10 +46,7 @@ struct Sub<'a> {
 /// The requests of a batch read through a tree of the whole payload, their
 /// bodies written out again: the way that says what is wrong with a batch.
 fn owned_requests(body: &[u8], max_requests: usize) -> Result<Vec<Sub<'static>>, Reply> {
-    let payload: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return Err(Reply::error(400, "248", format!("Invalid JSON: {e}"))),
-    };
+    let payload: Value = serde_json::from_slice(body).map_err(crate::rest::invalid_json)?;
     let Some(requests) = payload.get("requests").and_then(Value::as_array) else {
         return Err(bad("A $batch request needs a 'requests' list."));
     };

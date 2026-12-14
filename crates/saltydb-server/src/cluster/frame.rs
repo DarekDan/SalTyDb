@@ -53,19 +53,6 @@ impl Capped {
     const FULL: &str = "longer than a whole frame";
 }
 
-/// Counts bytes written.
-struct Counted(usize);
-
-impl Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Writes a message as a frame. One of up to [`WHOLE_FRAME`] bytes is
 /// written out and sent whole; a larger one (cells of a query, a page of a
 /// cube) is written out twice, once to count its bytes for the frame's
@@ -88,7 +75,7 @@ pub(super) fn write_frame<T: Serialize, W: Write>(s: &mut W, msg: &T, whole: usi
         Err(e) => return Err(io_err(e)),
     }
     drop(buf);
-    let mut counted = Counted(0);
+    let mut counted = crate::raft::Counted(0);
     ciborium::into_writer(msg, &mut counted).map_err(io_err)?;
     let len = u32::try_from(counted.0)
         .ok()

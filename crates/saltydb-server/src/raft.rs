@@ -263,8 +263,9 @@ impl Cmd {
     }
 }
 
-/// Counts bytes written.
-struct Counted(usize);
+/// Counts bytes written (what a message or a command is written out to
+/// once, for its length).
+pub(crate) struct Counted(pub(crate) usize);
 
 impl Write for Counted {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

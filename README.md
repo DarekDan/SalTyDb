@@ -232,7 +232,7 @@ https://github.com/tylersalminen.
 | `tools/perf/` | The performance baseline: runs the measurement tests and compares them with the last accepted run |
 | `tools/docker/` | Container configurations and the cluster-in-containers and chaos test harnesses |
 
-All third-party dependencies carry permissive licenses (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and CC0-1.0: the list in `deny.toml`), checked with `cargo deny check` where cargo-deny is installed. A package carries their license texts and copyright notices in `THIRD-PARTY-NOTICES.txt` (written by `tools/notices.mjs`).
+All third-party dependencies carry permissive licenses (MIT, Apache-2.0, BSD, ISC, Zlib and Unicode-3.0: the list in `deny.toml`), checked with `cargo deny check` where cargo-deny is installed. A package carries their license texts and copyright notices in `THIRD-PARTY-NOTICES.txt` (written by `tools/notices.mjs`).
 
 ## License
 

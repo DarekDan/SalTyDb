@@ -137,6 +137,8 @@ fn rewrite_mark(path: &std::path::Path) -> PathBuf {
 
 /// Puts a rewrite's copies in place of their files, then takes its mark away.
 fn put_rewritten(path: &std::path::Path, made: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    // (A file a scanner or a backup agent holds a moment is waited out:
+    // one refused would leave the chain broken between files.)
     for (aside, file) in made {
         crate::wal::rename_over(aside, file)?;
     }
@@ -657,6 +659,45 @@ mod chain_tests {
         assert_eq!(replace_name("x jo.doe@x.org y", "Jo.Doe@x.org", "s"), Some("x s y".into()));
         assert_eq!(replace_name("Ünal and ünal", "ÜNAL", "s"), Some("s and s".into()));
         assert_eq!(replace_name("anything", "", "s"), None);
+    }
+
+    /// A file of the log another program holds for a moment (a scanner, a
+    /// backup agent) is rewritten once it is let go: the rewrite is not
+    /// refused half way, its chain broken between the files replaced and
+    /// the rest.
+    #[test]
+    fn a_rewrite_waits_out_a_file_held_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let log: AuditLog = Log::open_keeping(path.clone(), Keeping { max_bytes: 600, keep_days: 0 });
+        for n in 0..12 {
+            log.append(vec![entry(n)]);
+        }
+        let files = files_of(&path);
+        assert!(files.len() > 2, "{files:?}");
+        // (Held without leave to replace it, as such programs hold files on
+        // Windows; elsewhere a held file is replaced at once.)
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new().read(true).share_mode(1).open(&files[1]).unwrap()
+        };
+        #[cfg(not(windows))]
+        let held = File::open(&files[1]).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let (changed, first) = log
+            .rewrite(|e| {
+                e.user = "erased".into();
+                true
+            })
+            .unwrap();
+        holder.join().unwrap();
+        assert_eq!((changed, first), (12, Some(0)));
+        assert_eq!(verify(&path), Ok(12));
+        assert_eq!(log.read(|e| e.user == "erased").len(), 12);
     }
 
     /// Entries rewritten where they lie, across the files the log was put
