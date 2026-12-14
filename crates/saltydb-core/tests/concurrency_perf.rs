@@ -18,7 +18,9 @@
 //! 240), `SALTYDB_CONC_USERS` (96), `SALTYDB_CONC_SECONDS` (each measured
 //! point, 1.5), `SALTYDB_CONC_CONTROL_DBS` (the most databases of the
 //! control, 64: more threads share them), `SALTYDB_CONC_WRITE_PAUSE_US`
-//! (a writer's rest between writes of the mixed workload, 0).
+//! (a writer's rest between writes of the mixed workload, 0),
+//! `SALTYDB_CONC_SYNC` (`always`: each commit on disk before it returns;
+//! by default the log is not synced).
 //!
 //! The thread counts double up to the machine's own threads (and those):
 //! a machine of many cores shows what one of a few cannot.

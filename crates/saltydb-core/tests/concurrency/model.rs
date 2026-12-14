@@ -110,7 +110,12 @@ pub fn users(s: &Sizes) -> Vec<User> {
 /// The model, its data, rules, users and rights.
 pub fn build(dir: &std::path::Path, s: &Sizes) -> Arc<Database> {
     let mut c = DatabaseConfig::in_dir("Conc", dir);
-    c.storage.sync_mode = SyncMode::Never;
+    // (`SALTYDB_CONC_SYNC=always`: each commit on disk before it returns,
+    // several per sync of the log, as a server keeps them by default.)
+    c.storage.sync_mode = match std::env::var("SALTYDB_CONC_SYNC").as_deref() {
+        Ok("always") => SyncMode::Always,
+        _ => SyncMode::Never,
+    };
     let db = Database::open(c).unwrap();
     fill(&db, s, None);
     db

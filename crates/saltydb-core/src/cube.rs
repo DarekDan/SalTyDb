@@ -109,6 +109,32 @@ pub struct Cube {
     /// cube was last used: the cubes used longest ago give up their caches
     /// first when they hold more together than the budget allows.
     used_tick: AtomicU64,
+    /// The time reads of the cube have taken since its caches were last
+    /// let go, in nanoseconds, less what reads of other cubes inside them
+    /// took (see [`Cube::kept_cost`]).
+    kept_cost_ns: AtomicU64,
+}
+
+thread_local! {
+    /// The time reads inside the read under way on this thread have taken
+    /// (see [`Charging`]).
+    static INNER_READS_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Charges the time a read takes to its cube, less the reads of other
+/// cubes inside it (each charged to its own), while it is held.
+pub(crate) struct Charging<'a> {
+    cost: &'a AtomicU64,
+    began: std::time::Instant,
+    outer_inner: u64,
+}
+
+impl Drop for Charging<'_> {
+    fn drop(&mut self) {
+        let took = self.began.elapsed().as_nanos() as u64;
+        let inner = INNER_READS_NS.with(|c| c.replace(self.outer_inner.saturating_add(took)));
+        self.cost.fetch_add(took.saturating_sub(inner), Ordering::Relaxed);
+    }
 }
 
 /// The clock caches are stamped with when they are used (see
@@ -121,10 +147,12 @@ pub fn set_cache_budget(bytes: usize) {
     crate::slice::set_cache_budget(bytes);
 }
 
-/// Moves the cache clock on (once per round of the budget's keeper).
-pub fn tick_caches() {
-    CACHE_TICK.fetch_add(1, Ordering::Relaxed);
+/// Moves the cache clock on (once per round of the budget's keeper) and
+/// gives the tick it is at now.
+pub fn tick_caches() -> u64 {
+    let now = CACHE_TICK.fetch_add(1, Ordering::Relaxed) + 1;
     crate::rules::forget_dropped();
+    now
 }
 
 impl Drop for Cube {
@@ -605,6 +633,7 @@ impl Cube {
             kernel_cells: Mutex::new(None),
             kernel_held: std::sync::atomic::AtomicBool::new(false),
             used_tick: AtomicU64::new(0),
+            kept_cost_ns: AtomicU64::new(0),
             shard: AtomicU32::new(0),
             commit: Mutex::new(()),
             owner: Mutex::new((0, None)),
@@ -1143,6 +1172,7 @@ impl Cube {
             self.used();
             return x;
         }
+        let _charging = self.charging();
         // The version is read with the cells' lock held, so the value
         // computed matches it.
         let (state, value) = self.with_view(at, |v| {
@@ -1400,6 +1430,7 @@ impl Cube {
     }
 
     pub fn read_many(&self, dims: &[Arc<Dimension>], coords: &[&[ElementId]], model_generation: u64) -> Vec<CellValue> {
+        let _charging = self.charging();
         let at = self.snapshot_version();
         // A large grid of leaf cells: one scan of the region they span
         // instead of a lookup per cell, when the region is about as dense
@@ -2402,6 +2433,24 @@ impl Cube {
         self.used_tick.load(Ordering::Relaxed)
     }
 
+    /// Charges the time of a read of the cube to what its caches cost
+    /// (until the guard is dropped).
+    pub(crate) fn charging(&self) -> Charging<'_> {
+        Charging {
+            cost: &self.kept_cost_ns,
+            began: std::time::Instant::now(),
+            outer_inner: INNER_READS_NS.with(|c| c.replace(0)),
+        }
+    }
+
+    /// About what the cube's caches would take to work out again: the time
+    /// reads of the cube have taken since they were last let go, less the
+    /// reads of other cubes inside them. (Reads answered from the caches
+    /// add little; the first reads that filled them, most of it.)
+    pub fn kept_cost(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.kept_cost_ns.load(Ordering::Relaxed))
+    }
+
     /// About how many bytes the cube's caches hold: consolidations and rule
     /// totals kept (as last computed, to bring up to date, and by state),
     /// slices and what rule kernels left (memory audit 1, 2, 8).
@@ -2441,6 +2490,7 @@ impl Cube {
         self.rule_latest.clear();
         *self.slices.lock() = crate::slice::SliceCache::default();
         *self.kernel_cells.lock() = None;
+        self.kept_cost_ns.store(0, Ordering::Relaxed);
     }
 
     /// A transaction-private cube: same definition and cells, and fresh
@@ -3120,11 +3170,17 @@ fn enumerate_slice(
         });
         cells
     });
+    let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
+    let id_at = |d: usize, i: usize| ids[d][i];
+    let mut ahead = Ahead::new(&lens, &key, id_at);
     let mut at = 0usize;
     loop {
         let v = match &held {
             Some(cells) => cells[at],
-            None => store.get_number(&key),
+            None => {
+                ahead.next(store, &lens, id_at);
+                store.get_number(&key)
+            }
         };
         at += 1;
         if v != 0.0 {
@@ -3147,13 +3203,69 @@ fn enumerate_slice(
     }
 }
 
+/// Lookups an enumeration of leaf combinations asks the store's key filter
+/// to bring into the cache ahead of it (see `Ahead`).
+const LOOKUPS_AHEAD: usize = 16;
+
+/// A second odometer over the leaf combinations an enumeration looks up,
+/// `LOOKUPS_AHEAD` of them in front: each combination it passes has its
+/// block of the key filter, the first thing a lookup reads (a cache miss a
+/// combination on a large store), asked for while the lookups behind it
+/// run.
+struct Ahead {
+    idx: Vec<usize>,
+    key: Vec<ElementId>,
+    done: bool,
+}
+
+impl Ahead {
+    fn new(lens: &[usize], first: &[ElementId], at: impl Fn(usize, usize) -> ElementId) -> Ahead {
+        let mut a = Ahead { idx: vec![0; lens.len()], key: first.to_vec(), done: false };
+        for _ in 0..LOOKUPS_AHEAD {
+            a.step(lens, &at);
+        }
+        a
+    }
+
+    /// Asks for the combination in front, and moves on.
+    #[inline]
+    fn next(&mut self, store: &StoreView<'_>, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) {
+        if !self.done {
+            store.prefetch_number(&self.key);
+            self.step(lens, at);
+        }
+    }
+
+    fn step(&mut self, lens: &[usize], at: impl Fn(usize, usize) -> ElementId) {
+        let mut d = lens.len();
+        loop {
+            if d == 0 {
+                self.done = true;
+                return;
+            }
+            d -= 1;
+            self.idx[d] += 1;
+            if self.idx[d] < lens[d] {
+                self.key[d] = at(d, self.idx[d]);
+                return;
+            }
+            self.idx[d] = 0;
+            self.key[d] = at(d, 0);
+        }
+    }
+}
+
 /// Odometer over every leaf combination, probing the hash map for each.
 fn enumerate(store: &StoreView<'_>, weights: &[LeafWeights]) -> Sum {
     let n = weights.len();
     let mut idx = vec![0usize; n];
     let mut key: Vec<ElementId> = weights.iter().map(|w| w.get(0).0).collect();
     let mut sum = Sum::default();
+    let lens: Vec<usize> = weights.iter().map(LeafWeights::len).collect();
+    let at = |d: usize, i: usize| weights[d].get(i).0;
+    let mut ahead = Ahead::new(&lens, &key, at);
     loop {
+        ahead.next(store, &lens, at);
         let v = store.get_number(&key);
         if v != 0.0 {
             // (Weight by weight, as `leaf_term`.)
@@ -3218,4 +3330,75 @@ fn candidate_orders(n: usize) -> Vec<Vec<usize>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod charging_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A read of one cube inside a read of another is charged to the inner
+    /// cube alone: the outer one is charged what it took less that.
+    #[test]
+    fn a_read_inside_another_is_charged_to_its_own_cube() {
+        let (a, b) = (Cube::new("A", vec!["d".into()], &[1], 1, 0), Cube::new("B", vec!["d".into()], &[1], 1, 0));
+        let began = std::time::Instant::now();
+        {
+            let _outer = a.charging();
+            std::thread::sleep(Duration::from_millis(20));
+            {
+                let _inner = b.charging();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            {
+                // (Its own cube again: charged to it, apart.)
+                let _again = a.charging();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let took = began.elapsed();
+        let (ca, cb) = (a.kept_cost(), b.kept_cost());
+        assert!(cb >= Duration::from_millis(60), "{cb:?}");
+        assert!(ca >= Duration::from_millis(25), "{ca:?}");
+        assert!(ca + cb <= took, "{ca:?} + {cb:?} over {took:?}");
+        // A read after on the thread starts from nothing inside it.
+        {
+            let _later = b.charging();
+        }
+        assert!(b.kept_cost() - cb < Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    /// The odometer in front passes the combinations the enumeration looks
+    /// up, in its order, `LOOKUPS_AHEAD` in front, and stops at the last.
+    #[test]
+    fn lookups_are_asked_for_in_the_order_they_come_ahead_of_them() {
+        let ids: Vec<Vec<ElementId>> = vec![vec![3, 9], vec![1, 4, 7], vec![2, 5, 8, 11]];
+        let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
+        let at = |d: usize, i: usize| ids[d][i];
+        let mut all = Vec::new();
+        for a in &ids[0] {
+            for b in &ids[1] {
+                for c in &ids[2] {
+                    all.push(vec![*a, *b, *c]);
+                }
+            }
+        }
+        let first: Vec<ElementId> = ids.iter().map(|v| v[0]).collect();
+        let mut ahead = Ahead::new(&lens, &first, at);
+        let mut passed = Vec::new();
+        while !ahead.done {
+            passed.push(ahead.key.clone());
+            ahead.step(&lens, at);
+        }
+        assert_eq!(passed, all[LOOKUPS_AHEAD..].to_vec());
+        // Fewer combinations than that: nothing in front.
+        let few = [2usize, 3];
+        let ahead = Ahead::new(&few, &[0, 0], |_, i| i as ElementId);
+        assert!(ahead.done);
+    }
 }

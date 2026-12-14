@@ -410,6 +410,13 @@ impl<'a> StoreView<'a> {
         self.store.get_number(coords)
     }
 
+    /// [`CellStore::prefetch_number`] (the overlay and older values, small
+    /// and asked first, are not).
+    #[inline]
+    pub fn prefetch_number(&self, coords: &[ElementId]) {
+        self.store.prefetch_number(coords);
+    }
+
     /// [`CellStore::get_number_near`] through the view (a view with older
     /// values or an overlay reads the usual way).
     #[inline]

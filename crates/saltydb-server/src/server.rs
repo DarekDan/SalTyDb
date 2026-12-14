@@ -42,10 +42,10 @@ pub struct Hosted {
 
 /// Keeps what the caches of every cube of the server's databases hold
 /// together within `budget` bytes (`Server.CacheMemoryMb`): every two
-/// seconds the cache clock moves on and, past the budget, the cubes whose
-/// caches were used longest ago give them up until nine tenths of it are
-/// left (memory audit 1, 2, 8: each cache was bounded per cube by entries,
-/// none across cubes). Runs while the databases do.
+/// seconds the cache clock moves on and, past the budget, cubes give their
+/// caches up in `eviction_order` until nine tenths of it are left (memory
+/// audit 1, 2, 8: each cache was bounded per cube by entries, none across
+/// cubes). Runs while the databases do.
 /// The memory the rule engine keeps its sets of non-zero cells and of
 /// single statements in, for databases holding `stored` cells between
 /// them: room for an address of each (16 bytes, 8 for the statements'), at
@@ -102,6 +102,26 @@ fn follow_databases(registry: &Registry, sets_mb: Option<usize>, statements_mb: 
     }
 }
 
+/// The order cubes give their caches up in: by what each byte of them took
+/// to work out (`Cube::kept_cost`), divided by how many ticks of the cache
+/// clock ago they were last used (one more), least first. Of two cubes
+/// last used together, the one whose caches cost less a byte goes first
+/// (totals that took seconds stay over slices of stored cells that took
+/// milliseconds); one used longest ago goes first among those that cost
+/// alike. (Cubes went by when they were used alone: a large, cheap cache
+/// used a moment later pushed out totals that took a minute.) Each entry is
+/// (tick last used, bytes held, cost); gives indexes into `cubes`, of
+/// those that hold something.
+fn eviction_order(now: u64, cubes: &[(u64, usize, Duration)]) -> Vec<usize> {
+    let worth = |&(used, bytes, cost): &(u64, usize, Duration)| {
+        let age = now.saturating_sub(used) as f64 + 1.0;
+        cost.as_nanos() as f64 / bytes.max(1) as f64 / age
+    };
+    let mut order: Vec<usize> = (0..cubes.len()).filter(|&i| cubes[i].1 > 0).collect();
+    order.sort_by(|&a, &b| worth(&cubes[a]).total_cmp(&worth(&cubes[b])).then(cubes[a].0.cmp(&cubes[b].0)));
+    order
+}
+
 fn keep_caches_within(registry: &Registry, budget: usize) {
     saltydb_core::cube::set_cache_budget(budget);
     if budget == 0 {
@@ -110,32 +130,27 @@ fn keep_caches_within(registry: &Registry, budget: usize) {
     let databases: Vec<std::sync::Weak<Database>> = registry.databases().map(Arc::downgrade).collect();
     let started = std::thread::Builder::new().name("saltydb-caches".into()).spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
-        saltydb_core::cube::tick_caches();
+        let now = saltydb_core::cube::tick_caches();
         let live: Vec<Arc<Database>> = databases.iter().filter_map(std::sync::Weak::upgrade).collect();
         if live.is_empty() {
             return;
         }
-        let mut cubes: Vec<(u64, usize, Arc<saltydb_core::Cube>)> = live
-            .iter()
-            .flat_map(|db| db.model().cubes().cloned().collect::<Vec<_>>())
-            .map(|c| (c.kept_used(), c.kept_bytes(), c))
-            .collect();
-        let mut total: usize = cubes.iter().map(|(_, b, _)| b).sum();
+        let cubes: Vec<Arc<saltydb_core::Cube>> =
+            live.iter().flat_map(|db| db.model().cubes().cloned().collect::<Vec<_>>()).collect();
+        let held: Vec<(u64, usize, Duration)> =
+            cubes.iter().map(|c| (c.kept_used(), c.kept_bytes(), c.kept_cost())).collect();
+        let mut total: usize = held.iter().map(|(_, b, _)| b).sum();
         if total <= budget {
             continue;
         }
         let target = budget / 10 * 9;
-        cubes.sort_by_key(|(used, _, _)| *used);
         let mut dropped = 0;
-        for (_, bytes, cube) in cubes {
+        for i in eviction_order(now, &held) {
             if total <= target {
                 break;
             }
-            if bytes == 0 {
-                continue;
-            }
-            cube.drop_kept();
-            total = total.saturating_sub(bytes);
+            cubes[i].drop_kept();
+            total = total.saturating_sub(held[i].1);
             dropped += 1;
         }
         tracing::debug!(cubes = dropped, held_mb = total >> 20, "caches past Server.CacheMemoryMb let go");
@@ -2264,6 +2279,32 @@ mod compression_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Caches go by what a byte of them cost over how long ago they were
+    /// used: totals that took seconds stay over a larger, cheaper cache
+    /// used as recently or a little later, and of caches that cost alike a
+    /// byte the one used longest ago goes first.
+    #[test]
+    fn caches_that_cost_more_a_byte_are_kept_longer() {
+        let ms = Duration::from_millis;
+        let cubes = [
+            // 0: totals that took 20 s, 100 MB, used three ticks ago.
+            (7, 100 << 20, ms(20_000)),
+            // 1: slices that took 30 ms, 400 MB, used now.
+            (10, 400 << 20, ms(30)),
+            // 2: nothing held.
+            (10, 0, ms(5)),
+            // 3, 4: alike a byte, 3 used longer ago.
+            (2, 10 << 20, ms(100)),
+            (9, 10 << 20, ms(100)),
+        ];
+        let order = eviction_order(10, &cubes);
+        assert_eq!(order, vec![1, 3, 4, 0], "{order:?}");
+        // Used long enough ago, the dear one goes too, before the cheap
+        // one used now.
+        let old = [(100_000, 400 << 20, ms(30)), (1, 100 << 20, ms(20_000))];
+        assert_eq!(eviction_order(100_000, &old), vec![1, 0]);
+    }
 
     /// Turns are given up to the most at once; those past it wait in line
     /// without a thread, up to the most waiting, and the rest are refused.

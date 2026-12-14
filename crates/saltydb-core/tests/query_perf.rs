@@ -4904,3 +4904,87 @@ fn stock_carried_forward_through_a_total_of_another_cube() {
         println!("stock carried forward, cold, {label}: {times:?} (sum {sum})");
     }
 }
+
+/// Totals whose leaf combinations are looked up one by one (400 each, most
+/// of them not stored) in a cube of 10 million cells, whose key filter is
+/// larger than the processor's cache: each lookup's first read is a block
+/// of that filter.
+#[test]
+#[ignore = "performance measurement"]
+fn totals_looked_up_over_a_large_key_filter() {
+    const LEAVES: usize = 20_000;
+    let cells_wanted: usize =
+        std::env::var("SALTYDB_FILTER_CELLS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000_000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("F", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let mut ops = Vec::new();
+    let names: Vec<String> = (0..LEAVES).map(|i| format!("e{i}")).collect();
+    dim(&mut ops, "A", "All", &names, 10, "GA");
+    dim(&mut ops, "B", "All", &names, 10, "GB");
+    let four: Vec<String> = (0..4).map(|i| format!("m{i}")).collect();
+    dim(&mut ops, "M", "All M", &four, 4, "GM");
+    ops.push(Op::CreateCube { name: "F".into(), dimensions: vec!["A".into(), "B".into(), "M".into()] });
+    db.execute(ops).unwrap();
+    let model = db.model();
+    let cube = model.cube("F").unwrap();
+    let a: Vec<u32> =
+        names.iter().map(|n| model.resolve(cube, &[n.as_str().into(), "e0".into(), "m0".into()]).unwrap()[0]).collect();
+    let b: Vec<u32> =
+        names.iter().map(|n| model.resolve(cube, &["e0".into(), n.as_str().into(), "m0".into()]).unwrap()[1]).collect();
+    let m: Vec<u32> =
+        four.iter().map(|n| model.resolve(cube, &["e0".into(), "e0".into(), n.as_str().into()]).unwrap()[2]).collect();
+    drop(model);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut written = 0;
+    while written < cells_wanted {
+        let cells: Vec<CellWrite> = (0..1_000_000.min(cells_wanted - written))
+            .map(|_| {
+                let r = next();
+                CellWrite {
+                    coords: vec![
+                        a[(r % LEAVES as u64) as usize],
+                        b[((r >> 20) % LEAVES as u64) as usize],
+                        m[((r >> 40) % 4) as usize],
+                    ],
+                    value: CellValue::Number(((r >> 50) % 97 + 1) as f64),
+                }
+            })
+            .collect();
+        written += cells.len();
+        db.execute(vec![Op::WriteCells { cube: "F".into(), cells }]).unwrap();
+    }
+    db.checkpoint().unwrap();
+    let model = db.model();
+    let cube = model.cube("F").unwrap();
+    let groups = LEAVES / 10;
+    for round in 0..3 {
+        let coords: Vec<Vec<u32>> = (0..4000)
+            .map(|_| {
+                let r = next();
+                let at = [
+                    format!("GA{}", r as usize % groups),
+                    format!("GB{}", (r >> 24) as usize % groups),
+                    "All M".to_string(),
+                ];
+                model.resolve(cube, &at.each_ref().map(|n| n.as_str().into())).unwrap()
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let mut sum = 0.0;
+        for k in &coords {
+            sum += model.read_cell(cube, k).unwrap().as_number().unwrap();
+        }
+        println!(
+            "4000 totals of 400 combinations looked up over {written} cells, round {round}: {:?} (sum {sum})",
+            t.elapsed()
+        );
+    }
+}
