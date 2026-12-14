@@ -4170,7 +4170,8 @@ fn a_page_of_the_latest_changes_is_read_from_the_end_of_the_logs() {
 /// With `Security.ReauthMinutes`, a session whose user gave their
 /// credentials longer ago than that changes no user, group, security cell
 /// or token, and takes no backup or configuration change (`401`, a
-/// challenge); the same request with the credentials sent again does. What
+/// challenge), nor deletes a control cube; the same request with the
+/// credentials sent again does. What
 /// is not guarded (a read, a model change) goes on with the cookie alone.
 /// Without the setting an old session may all of it.
 #[test]
@@ -4210,6 +4211,8 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             ("POST", "saltydb.Backup", json!({})),
             ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
             ("DELETE", "Users('ana')", Value::Null),
+            // (A control cube deleted: its memberships go as a clear takes them.)
+            ("DELETE", "Cubes('%7DClientGroups')", Value::Null),
         ];
         for (method, path, body) in &guarded {
             let a = with_session(method, path, body.clone());

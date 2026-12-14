@@ -438,7 +438,10 @@ fn needs_fresh_sign_in(op: &Op) -> bool {
         | Op::SandboxWrite { cube, .. }
         | Op::IncrementCells { cube, .. }
         | Op::ClearCube { cube }
-        | Op::SetRules { cube, .. } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        | Op::SetRules { cube, .. }
+        // (Deleted, a control cube's rights and memberships go as a clear
+        // takes them.)
+        | Op::DeleteCube { name: cube } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
         Op::Addressed { op, .. } => needs_fresh_sign_in(op),
         _ => false,
     }

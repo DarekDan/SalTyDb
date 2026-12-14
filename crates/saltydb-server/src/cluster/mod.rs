@@ -958,6 +958,16 @@ impl Cluster {
     }
 
     fn connect(&self, peer: &Peer) -> Result<Wire> {
+        // (Checked at each connection, not only at the start and in
+        // `add_node`: a member the catalog saved, added while another node
+        // allowed it or before this one's configuration took
+        // `AllowUnencrypted` away, is not spoken to in clear either.)
+        if !self.config.may_speak_to(&peer.address) {
+            return Err(Error::invalid(format!(
+                "Node {} ({}) is reached from other machines and the cluster has no Cluster.Tls: nothing is sent to it in clear (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node).",
+                peer.id, peer.address
+            )));
+        }
         let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
         let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         let opened = peer
@@ -2410,6 +2420,25 @@ mod tests {
         ))
         .unwrap();
         cfg.cluster.unwrap()
+    }
+
+    /// A member the catalog saved at an address of another machine (added
+    /// by `AddNode` while it was allowed) is not spoken to in clear by a
+    /// node whose configuration has neither `Tls` nor `AllowUnencrypted`:
+    /// the connection is refused before anything is sent.
+    #[test]
+    fn a_saved_member_on_another_machine_is_not_spoken_to_in_clear() {
+        let cluster = Cluster::new(handshake_config("a", "a-secret-nobody-guesses"));
+        let mut m = cluster.membership();
+        m.nodes.push(MemberNode { id: 9, name: "far".into(), address: "192.0.2.7:7101".into() });
+        cluster.apply_membership(&m);
+        let peer = cluster.peers.read().get("far").cloned().expect("the saved member is a peer");
+        let refused = cluster.connect(&peer).err().expect("refused").to_string();
+        assert!(refused.contains("Cluster.Tls") && refused.contains("192.0.2.7:7101"), "{refused}");
+        // (One on this machine is tried as before.)
+        let near = cluster.peers.read().get("b").cloned().unwrap();
+        let tried = cluster.connect(&near).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!tried.contains("Cluster.Tls"), "{tried}");
     }
 
     /// A result sent to another node arrives as it was: the same axes,
