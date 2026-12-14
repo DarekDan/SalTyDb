@@ -100,6 +100,7 @@ impl Cluster {
             follower_reads: true,
             election_timeout_ms: 0,
             tls: None,
+            allow_unencrypted: false,
             nodes: (0..self.peer_ports.len())
                 .map(|i| ClusterNode {
                     id: IDS[i].into(),

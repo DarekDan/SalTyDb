@@ -19,6 +19,7 @@ pub mod contents;
 pub mod debug;
 pub mod drill;
 pub mod filter;
+pub mod first_password;
 pub mod jwt;
 pub mod logs;
 pub mod mail;

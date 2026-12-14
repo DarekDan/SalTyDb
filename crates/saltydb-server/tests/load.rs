@@ -108,6 +108,7 @@ fn start(dir: &std::path::Path, nodes: usize) -> Server {
                 follower_reads: std::env::var("SALTYDB_LOAD_FOLLOWER_READS").ok().is_none_or(|v| v != "0"),
                 election_timeout_ms: 0,
                 tls: None,
+                allow_unencrypted: false,
                 nodes: (0..nodes)
                     .map(|i| ClusterNode {
                         id: ids[i].clone(),

@@ -13,6 +13,15 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     // (A certificate that cannot be read, or does not name this node, stops
     // the start.)
     let tls = cluster.peer_tls()?;
+    // (Without TLS between machines the configuration was refused, unless
+    // `Cluster.AllowUnencrypted` asked for it: said at every start.)
+    let in_clear = cfg.unencrypted_addresses();
+    if !in_clear.is_empty() {
+        tracing::warn!(
+            addresses = %in_clear.join(", "),
+            "the nodes of the cluster speak without TLS (Cluster.AllowUnencrypted): what they send each other, the cells and the model, is readable on the network between them; give every node Cluster.Tls"
+        );
+    }
     let listener =
         TcpListener::bind(&listen).map_err(|e| Error::Config(format!("cannot bind peer address {listen}: {e}")))?;
     listener.set_nonblocking(true).map_err(io_err)?;

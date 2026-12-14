@@ -81,10 +81,17 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub election_timeout_ms: u64,
     /// TLS between the nodes, each showing the other a certificate that
-    /// names its node id (none: plain TCP, for a network only the nodes
-    /// reach). Every node of a cluster has it or none does.
+    /// names its node id. Every node of a cluster has it or none does. A
+    /// cluster with an address other machines reach does not start without
+    /// it, unless `AllowUnencrypted` says so.
     #[serde(default)]
     pub tls: Option<ClusterTlsConfig>,
+    /// Lets a cluster whose nodes are on different machines speak plain TCP
+    /// (what the nodes send each other, the cells and the model, is
+    /// readable on the way): for a network only the nodes reach. A warning
+    /// is logged at each start. Every node of a cluster has it or none does.
+    #[serde(default)]
+    pub allow_unencrypted: bool,
     pub nodes: Vec<ClusterNode>,
 }
 
@@ -258,8 +265,46 @@ impl ClusterConfig {
             }
             (None, _) => {}
         }
+        // What the nodes send each other is the data: not in clear between
+        // machines, unless that is asked for.
+        if !self.allow_unencrypted {
+            if let Some(address) = self.unencrypted_addresses().first() {
+                return Err(Error::Config(format!(
+                    "Cluster has no Tls and the address {address:?} is reached from other machines: what the nodes send each other would be readable on the way. Give every node Cluster.Tls (certificates from `saltydb --issue-node-certificate`), or set Cluster.AllowUnencrypted to true on every node for a network only the nodes reach"
+                )));
+            }
+        }
         Ok(())
     }
+
+    /// Whether a node at this address may be one of the cluster's: any
+    /// with TLS or `AllowUnencrypted`, else one on this machine only.
+    pub fn may_speak_to(&self, address: &str) -> bool {
+        self.tls.is_some() || self.allow_unencrypted || loopback_address(address)
+    }
+
+    /// The addresses of the cluster (the nodes' `Address`, this node's
+    /// `Listen`) that other machines reach, when the nodes speak without
+    /// TLS: none with `Tls`, and none in a cluster of one machine.
+    pub fn unencrypted_addresses(&self) -> Vec<&str> {
+        if self.tls.is_some() {
+            return Vec::new();
+        }
+        let addresses = self.nodes.iter().map(|n| n.address.as_str()).chain(self.listen.as_deref());
+        addresses.filter(|a| !loopback_address(a)).collect()
+    }
+}
+
+/// Whether a peer address (`host:port`) is this machine's own.
+fn loopback_address(address: &str) -> bool {
+    let address = address.trim();
+    let host = match address.rsplit_once(':') {
+        // (An IPv6 address without a port has colons of its own.)
+        Some((host, port)) if !port.contains(']') && !host.is_empty() => host,
+        _ => address,
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    loopback_host(host)
 }
 
 impl Default for Config {
@@ -716,17 +761,6 @@ impl Config {
     pub fn from_json(text: &str) -> Result<Config> {
         let cfg: Config = serde_json::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
         cfg.validate()?;
-        // A first password written in the file is read by anyone who reads
-        // the file: it is given as a hash, sealed, or in the environment.
-        for db in &cfg.databases {
-            let p = &db.security.admin_password;
-            if !p.is_empty() && !saltydb_core::secrets::is_sealed(p) {
-                return Err(Error::Config(format!(
-                    "database '{}': Security.AdminPassword is in clear text: give AdminPasswordHash instead (make it with `saltydb --hash-password`), seal the password (`saltydb --seal`), or set SALTYDB_ADMIN_PASSWORD in the environment",
-                    db.name
-                )));
-            }
-        }
         Ok(cfg)
     }
 
@@ -1001,7 +1035,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let dir = tempfile::tempdir().unwrap();
         let cluster = |how: &str| {
             format!(
-                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a",{how}"Nodes":[{{"Id":"a","Address":"h:1"}}]}},
+                r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a",{how}"Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}}]}},
                    "Reporting":{{"Webhook":{{"Url":"https://hooks.example.test/x","Headers":{{"X-Kind":"fault"}},"HeadersFile":"hook.json"}}}},
                    "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
             )
@@ -1074,19 +1108,77 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!(cfg.databases[1].storage.sync_mode, SyncMode::Always);
     }
 
-    /// The administrator's first password is never written in clear text
-    /// in the file: a hash, a sealed value or the environment; the refusal
-    /// says how to make the hash.
+    /// The administrator's first password is read from the file as a hash,
+    /// a sealed value or clear text, never as clear text and a hash both.
     #[test]
-    fn a_clear_admin_password_in_the_file_is_refused() {
+    fn a_clear_admin_password_in_the_file_is_read() {
         let with = |security: &str| {
             Config::from_json(&format!(r#"{{ "Databases": [{{ "Name": "d", "Security": {{ {security} }} }}] }}"#))
         };
-        let refused = with(r#""Mode": "Basic", "AdminPassword": "harbour-key""#).unwrap_err().to_string();
-        assert!(refused.contains("AdminPassword is in clear text"), "{refused}");
-        assert!(refused.contains("saltydb --hash-password"), "{refused}");
+        // (Read as it is; the server's start writes the file again with its
+        // hash: `first_password`.)
+        let clear = with(r#""Mode": "Basic", "AdminPassword": "harbour-key""#).unwrap();
+        assert_eq!(clear.databases[0].security.admin_password, "harbour-key");
+        let both = with(
+            r#""Mode": "Basic", "AdminPassword": "harbour-key", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#,
+        );
+        assert!(both.is_err_and(|e| e.to_string().contains("AdminPassword or AdminPasswordHash, not both")));
         assert!(with(r#""Mode": "Basic", "AdminPassword": "sealed:v1:abc""#).is_ok());
         assert!(with(r#""Mode": "Basic", "AdminPasswordHash": "$argon2id$v=19$m=19456,t=2,p=1$x$y""#).is_ok());
+    }
+
+    /// A cluster with an address other machines reach needs TLS between its
+    /// nodes, or `AllowUnencrypted`; a cluster of one machine starts without
+    /// either.
+    #[test]
+    fn a_cluster_reached_from_other_machines_needs_tls_or_the_opt_out() {
+        let cluster = |nodes: &[&str], more: &str| {
+            let nodes: Vec<String> =
+                nodes.iter().enumerate().map(|(i, a)| format!(r#"{{ "Id": "n{i}", "Address": "{a}" }}"#)).collect();
+            Config::from_json(&format!(
+                r#"{{ "Databases": [{{ "Name": "d" }}],
+                     "Cluster": {{ "NodeId": "n0", "CatalogNode": "n0", "Secret": "quay-secret"{more}, "Nodes": [{}] }} }}"#,
+                nodes.join(", ")
+            ))
+        };
+        let tls = r#", "Tls": { "CertificateFile": "node.pem", "KeyFile": "node.key", "CaFile": "ca.pem" }"#;
+        let allow = r#", "AllowUnencrypted": true"#;
+        // One machine: as it was.
+        for local in [
+            &["127.0.0.1:7101", "127.0.0.1:7102"][..],
+            &["localhost:7101", "LOCALHOST:7102", "[::1]:7103", "127.0.0.9:7104"],
+        ] {
+            let cfg = cluster(local, "").unwrap();
+            assert!(cfg.cluster.unwrap().unencrypted_addresses().is_empty(), "{local:?}");
+        }
+        assert!(cluster(&["127.0.0.1:7101"], r#", "Listen": "127.0.0.1:7201""#).is_ok());
+        // Any address of another machine, or a Listen every machine reaches.
+        for (reached, more) in [
+            (&["127.0.0.1:7101", "10.0.0.2:7101"][..], String::new()),
+            (&["node-a:7101", "node-b:7101"], String::new()),
+            (&["[2001:db8::1]:7101"], String::new()),
+            (&["0.0.0.0:7101"], String::new()),
+            (&["127.0.0.1:7101"], r#", "Listen": "0.0.0.0:7101""#.to_string()),
+            (&["127.0.0.1:7101"], r#", "AllowUnencrypted": false, "Listen": "[::]:7101""#.to_string()),
+        ] {
+            let refused = cluster(reached, &more).unwrap_err().to_string();
+            assert!(refused.contains("Cluster.Tls") && refused.contains("Cluster.AllowUnencrypted"), "{refused}");
+            assert!(cluster(reached, &format!("{more}{tls}")).is_ok(), "{reached:?}");
+            let more = more.replace(r#", "AllowUnencrypted": false"#, "");
+            let allowed = cluster(reached, &format!("{more}{allow}")).unwrap().cluster.unwrap();
+            assert!(allowed.allow_unencrypted && !allowed.unencrypted_addresses().is_empty(), "{reached:?}");
+            let with_tls = cluster(reached, &format!("{more}{tls}")).unwrap().cluster.unwrap();
+            assert!(with_tls.unencrypted_addresses().is_empty(), "with TLS nothing is in clear");
+        }
+        let refused = cluster(&["127.0.0.1:7101", "10.0.0.2:7101", "other:7101"], "").unwrap_err().to_string();
+        assert!(refused.contains("\"10.0.0.2:7101\"") && !refused.contains("other:"), "{refused}");
+        let local = cluster(&["127.0.0.1:7101"], "").unwrap().cluster.unwrap();
+        assert!(local.may_speak_to("localhost:7102") && !local.may_speak_to("10.0.0.2:7101"));
+        let secured = cluster(&["127.0.0.1:7101"], tls).unwrap().cluster.unwrap();
+        let asked = cluster(&["127.0.0.1:7101"], allow).unwrap().cluster.unwrap();
+        assert!(secured.may_speak_to("10.0.0.2:7101") && asked.may_speak_to("10.0.0.2:7101"));
+        let warned = cluster(&["127.0.0.1:7101", "10.0.0.2:7101", "other:7101"], allow).unwrap().cluster.unwrap();
+        assert_eq!(warned.unencrypted_addresses(), ["10.0.0.2:7101", "other:7101"]);
     }
 
     /// A shard's replicas go to different failure domains first.
@@ -1103,8 +1195,8 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         let ids =
             |c: &ClusterConfig, shard: u32| -> Vec<String> { c.replicas(shard).iter().map(|n| n.id.clone()).collect() };
         let node = |id: &str, domain: Option<&str>| match domain {
-            Some(d) => format!(r#"{{"Id":"{id}","Address":"h:1","FailureDomain":"{d}"}}"#),
-            None => format!(r#"{{"Id":"{id}","Address":"h:1"}}"#),
+            Some(d) => format!(r#"{{"Id":"{id}","Address":"127.0.0.1:1","FailureDomain":"{d}"}}"#),
+            None => format!(r#"{{"Id":"{id}","Address":"127.0.0.1:1"}}"#),
         };
         // Two racks of two and a single node: three replicas, three domains.
         let nodes = [

@@ -228,6 +228,7 @@ async fn run_case(
                         follower_reads: true,
                         election_timeout_ms: 0,
                         tls: None,
+                        allow_unencrypted: false,
                         nodes: ["a", "b"]
                             .iter()
                             .zip(ports)

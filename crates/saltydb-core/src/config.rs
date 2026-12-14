@@ -216,9 +216,10 @@ pub struct SecurityConfig {
     /// Administrator created on first login when the database has no such
     /// user yet (member of ADMIN).
     pub admin_user: String,
-    /// Its initial password (change it after the first login). Never in
-    /// clear text in the configuration file: sealed there (`saltydb
-    /// --seal`), or from `SALTYDB_ADMIN_PASSWORD`.
+    /// Its initial password (change it after the first login): sealed
+    /// (`saltydb --seal`), from `SALTYDB_ADMIN_PASSWORD`, or in clear text
+    /// in the configuration file, where the server replaces it by its hash
+    /// (`AdminPasswordHash`) when it starts.
     pub admin_password: String,
     /// Its initial password as an Argon2 hash (`saltydb --hash-password`),
     /// instead of `AdminPassword`: the configuration then does not hold

@@ -498,7 +498,7 @@ pub(crate) fn is_password_of(model: &saltydb_core::Model, user: &str, password: 
     model.user(user).and_then(|u| u.password_hash.as_deref()).is_some_and(|h| verify_password(h, password))
 }
 
-fn verify_password(hash: &str, password: &str) -> bool {
+pub(crate) fn verify_password(hash: &str, password: &str) -> bool {
     let _turn = Verifying::enter();
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }

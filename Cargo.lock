@@ -1675,6 +1675,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "windows-service",
+ "windows-sys 0.101.0",
  "zmij",
 ]
 

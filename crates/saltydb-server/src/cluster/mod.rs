@@ -644,6 +644,13 @@ impl Cluster {
     /// fills shards below the replica count. The node must be running at
     /// `address` with a configuration naming this cluster's nodes.
     pub fn add_node(&self, name: &str, address: &str) -> Result<()> {
+        // (As at the start: no node on another machine without TLS, unless
+        // `Cluster.AllowUnencrypted` asked for it.)
+        if !self.config.may_speak_to(address) {
+            return Err(Error::invalid(format!(
+                "the address '{address}' is reached from other machines and the cluster has no Cluster.Tls: what the nodes send each other would be readable on the way (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node)"
+            )));
+        }
         let mut m = self.membership();
         if m.nodes.iter().any(|n| n.name == name) {
             return Err(Error::invalid(format!("node '{name}' is in the cluster already")));
@@ -2270,7 +2277,7 @@ mod tests {
 
     fn handshake_config(node: &str, secret: &str) -> ClusterConfig {
         let cfg = crate::config::Config::from_json(&format!(
-            r#"{{"Cluster":{{"NodeId":"{node}","CatalogNode":"a","Secret":"{secret}","Nodes":[{{"Id":"a","Address":"h:1"}},{{"Id":"b","Address":"h:2"}}]}},
+            r#"{{"Cluster":{{"NodeId":"{node}","CatalogNode":"a","Secret":"{secret}","Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
                 "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"x"}}}}]}}"#
         ))
         .unwrap();

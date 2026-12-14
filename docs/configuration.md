@@ -171,11 +171,11 @@ Authentication and object security. See [security.md](security.md).
 | --- | --- | --- |
 | `Mode` | `"None"` | `None`: no authentication, every request is an administrator. `Basic`: TM1 native users. `OAuth`: OAuth 2.0 / OIDC bearer tokens. `Mixed`: both. |
 | `AdminUser` | `"Admin"` | Administrator created (in `ADMIN`) on its first Basic login while no such user exists. |
-| `AdminPassword` | `""` | Its initial password, sealed (`sealed:v1:...`, made with `saltydb --seal`): a password in clear text in the file is refused at start, with `AdminPasswordHash` the usual form. Change it after the first login, and take it out of the file then: it serves only while the database has no administrator, and the server warns at start while it is still there. Empty: `SALTYDB_ADMIN_PASSWORD` in the environment, or the first line of the file `SALTYDB_ADMIN_PASSWORD_FILE` names; an empty password never makes the administrator, and a database with security, no administrator and no password to make one with is refused at start. |
-| `AdminPasswordHash` | `""` | The initial password as an Argon2 hash, instead of `AdminPassword`: the file then holds no password. Make it with `saltydb --hash-password` (it reads the password from its input: `echo pw | saltydb --hash-password`, or type it). Not both. |
+| `AdminPassword` | `""` | Its initial password. Written in clear text, it is hashed when the server starts and the file is written again with `AdminPasswordHash` and the hash in its place, the rest of the file as it was (see [below](#a-password-in-clear-text-in-the-file)); or sealed (`sealed:v1:...`, made with `saltydb --seal`), which stays as it is. Change the password after the first login, and take a sealed one out of the file then: it serves only while the database has no administrator, and the server warns at start while it is still there. Empty: `SALTYDB_ADMIN_PASSWORD` in the environment, or the first line of the file `SALTYDB_ADMIN_PASSWORD_FILE` names; an empty password never makes the administrator, and a database with security, no administrator and no password to make one with is refused at start. |
+| `AdminPasswordHash` | `""` | The initial password as an Argon2 hash, instead of `AdminPassword`: the file then holds no password. Make it with `saltydb --hash-password` (it reads the password from its input: `echo pw | saltydb --hash-password`, or type it), or let the server make it from a clear `AdminPassword` at its start. Both in one database's `Security` are refused at start. |
 | `SessionTimeoutMinutes` | `60` | Idle minutes before a session (`SalTyDBSessionToken`) expires. |
 | `SessionMaxHours` | `0` | Hours a session lasts however busy it is kept; its user then signs in again. `0`: as long as it is used. A credential sent with every request (an application token, an OAuth token) gets a new session. |
-| `PasswordMinimumLength` | `12` | Shortest password accepted (0: any). It applies to passwords set over REST and by processes; the administrator's first password is the configuration's. |
+| `PasswordMinimumLength` | `12` | Shortest password accepted (0: any). It applies to passwords set over REST and by processes, and to an `AdminPassword` written in clear text in the file (a shorter one is refused at start); not to a sealed one, a hash or the environment's. |
 | `PasswordChangeNeedsCurrent` | `false` | A user changing their own password gives the current one as `CurrentPassword` beside `Password` (`PATCH ActiveUser` or `PATCH Users('me')`); without it, or with a wrong one, the change is refused (`403`). An administrator setting another user's password gives none. Off by default: clients made for the reference server send the new password alone. |
 | `PasswordDenyCommon` | `false` | Refuse the passwords tried first by anyone guessing (`password`, `123456`, `qwerty123` and their like, in any case of letters), whatever their length. |
 | `MaximumLoginAttempts` | `0` | Failed Basic logins in a row after which an account is disabled (0: never). The only enabled administrator is never disabled. Wrong passwords are slowed down whatever this is (see [security.md](security.md#password-policy)). |
@@ -190,6 +190,39 @@ Authentication and object security. See [security.md](security.md).
 | `OAuth.GroupsClaim` | `"groups"` | Claim holding group names; groups that exist in `}Groups` apply. |
 | `OAuth.AutoCreateUsers` | `true` | Create unknown users on their first request. |
 | `OAuth.AdministratorGroupsFromToken` | `false` | Whether a token's group claim may put its user in `ADMIN`, `DataAdmin`, `SecurityAdmin` or `OperationsAdmin`. Off: those memberships are given in the database, by an administrator, and a claim naming one is passed over. Turn it on only when whoever manages groups at the provider may administer this database. |
+
+
+#### A password in clear text in the file
+
+A new server can be given its administrator's first password in the file as it is:
+`"Security": { "Mode": "Basic", "AdminPassword": "..." }`. When the server starts, before it
+opens a database, it
+
+1. checks the password against the database's `PasswordMinimumLength` and `PasswordDenyCommon`
+   (a password they refuse stops the start; the file stays as it was);
+2. hashes it (Argon2id, as `saltydb --hash-password` does);
+3. writes the configuration file again with `"AdminPasswordHash": "<the hash>"` where
+   `"AdminPassword": "<the password>"` stood. Every other byte of the file is kept: the order of
+   its members, its spacing and its line ends. The new text is written to a file beside it
+   (`<name>.<process id>.new`) with the file's permissions (on Windows its access control list,
+   on Linux its mode, and its owner and group where the server's account may give files
+   away), which then takes the file's place in one step: a reader sees the old file or the new
+   one;
+4. logs `Security.AdminPassword was in clear text in the configuration file: the file now holds
+   its hash instead` with the database's name. The password is not logged.
+
+From then on the file is as if `AdminPasswordHash` had been given, and the next start leaves it
+alone. A file with several databases gets a hash for each clear password; the nodes of a cluster
+each hash their own file (the hashes differ, the password they take is the same).
+
+The server does not run on with a password in clear on the disk: where it cannot write the
+file again (the file is marked read-only, its folder is not the server's to write, the file is
+a read-only or single-file mount of a container), it does not start, and says so. Give such a
+deployment `AdminPasswordHash`, a sealed `AdminPassword` or `SALTYDB_ADMIN_PASSWORD`
+(`SALTYDB_ADMIN_PASSWORD_FILE`): none of them is rewritten. The password was in the file until
+that start: copies of the file made before it (a backup, a deployment tool's history) still hold
+it, and the file system does not overwrite the blocks the old file was in, so use a password
+that is changed after the first login, as any first password is.
 
 ### `Databases[].Sharding`
 
@@ -220,8 +253,9 @@ joining node is started with the existing nodes in the same order and itself las
 | `NodeId` | required | This node's id (must appear in `Nodes`). |
 | `CatalogNode` | required | Node that bootstraps the catalog group on first start. Afterwards any node can lead it. |
 | `SecretFile` | none | A file whose first line is the secret, instead of `Secret`: the configuration then does not hold it. Read when the server starts. |
-| `Secret` | required (or `SecretFile`) | Shared secret (at least 8 characters) every peer connection proves first. The secret itself never travels: each side proves it with an HMAC over fresh random numbers of both and the connecting node's name, the node reached first, so a node sent to the wrong address gives nothing away. A connection gets 5 s for that and nothing more than 64 KiB read; at most 64 connections are in that state at once. Without `Tls` the messages after it are neither encrypted nor signed: keep the peer port on a network only the nodes reach, or set `Tls`. |
-| `Tls` | none | TLS between the nodes, both sides showing a certificate: `CertificateFile` (this node's, which names its `NodeId`), `KeyFile`, `CaFile` (the certificate of the authority that signed every node's); relative paths are the configuration file's folder's. A node that connects checks that the certificate it is shown names the node it meant to reach; a node that is reached checks that the certificate names the node the other says it is, so a certificate taken from one node lets nobody be another. A certificate that does not name its node stops the start. Every node of a cluster has `Tls` or none does. `saltydb --issue-node-certificate <id> [--ca <folder>] [--out <folder>]` makes the authority (once: `ca.pem`, and `ca.key`, which signs and is to be kept to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Node ids must then be names a certificate can hold (letters, digits, `-`, `_`, `.`). The certificates do not expire in practice (the authority is your own: replace a node's by issuing another). |
+| `Secret` | required (or `SecretFile`) | Shared secret (at least 8 characters) every peer connection proves first. The secret itself never travels: each side proves it with an HMAC over fresh random numbers of both and the connecting node's name, the node reached first, so a node sent to the wrong address gives nothing away. A connection gets 5 s for that and nothing more than 64 KiB read; at most 64 connections are in that state at once. Without `Tls` the messages after it are neither encrypted nor signed (see `Tls` and `AllowUnencrypted`). |
+| `Tls` | none (required when a node is on another machine) | TLS between the nodes, both sides showing a certificate: `CertificateFile` (this node's, which names its `NodeId`), `KeyFile`, `CaFile` (the certificate of the authority that signed every node's); relative paths are the configuration file's folder's. A node that connects checks that the certificate it is shown names the node it meant to reach; a node that is reached checks that the certificate names the node the other says it is, so a certificate taken from one node lets nobody be another. A certificate that does not name its node stops the start. Every node of a cluster has `Tls` or none does. A cluster with an address other machines reach (a node's `Address`, or `Listen`, that is not `127.0.0.1`, `::1` or `localhost`) does not start without `Tls` unless `AllowUnencrypted` is set, and a node at such an address is not added to it (`saltydb.AddNode`); a cluster of one machine starts without either. `saltydb --issue-node-certificate <id> [--ca <folder>] [--out <folder>]` makes the authority (once: `ca.pem`, and `ca.key`, which signs and is to be kept to yourself) and a node's `node.pem`, `node.key` and `ca.pem`. Node ids must then be names a certificate can hold (letters, digits, `-`, `_`, `.`). The certificates do not expire in practice (the authority is your own: replace a node's by issuing another). |
+| `AllowUnencrypted` | `false` | Lets a cluster with nodes on other machines run without `Tls`: what the nodes send each other (cells, the model, forwarded requests) is then neither encrypted nor signed, for a network only the nodes reach. The server logs a warning at every start. Every node of a cluster has it or none does. |
 | `Shards` | number of nodes | Shards per database. Overrides `Databases[].Sharding.Shards`. |
 | `Replicas` | `min(3, nodes)` | Copies of every shard. A group of `r` copies tolerates `(r - 1) / 2` failed nodes: use 3 (or 5) to survive failures. |
 | `FollowerReads` | `true` | A node's replica of a shard serves reads once it has applied the writes that node has seen committed (reads wait up to 500 ms for it, then go to the leader). `false`: every read goes to the shard's leader. |
@@ -237,6 +271,7 @@ joining node is started with the existing nodes in the same order and itself las
 ```json
 "Cluster": {
   "NodeId": "a", "CatalogNode": "a", "Secret": "change-me-please",
+  "Tls": { "CertificateFile": "node.pem", "KeyFile": "node.key", "CaFile": "ca.pem" },
   "Nodes": [ { "Id": "a", "Address": "10.0.0.1:7101" },
              { "Id": "b", "Address": "10.0.0.2:7101" },
              { "Id": "c", "Address": "10.0.0.3:7101" } ]

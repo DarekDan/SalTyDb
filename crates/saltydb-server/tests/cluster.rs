@@ -84,6 +84,7 @@ impl Cluster {
             listen: None,
             follower_reads: true,
             election_timeout_ms: 0,
+            allow_unencrypted: false,
             tls: self.tls.as_ref().map(|d| {
                 let file = |name: &str| d.join(ids[me]).join(name).to_string_lossy().into_owned();
                 saltydb_server::config::ClusterTlsConfig {
@@ -918,6 +919,16 @@ fn nodes_join_and_leave() {
 
     // The new node starts (knowing the others), then is added from node b.
     nodes.push(cl.start(3, dir.path()));
+    // (Not at an address of another machine: the cluster has no TLS and did
+    // not ask to speak without it.)
+    let (status, body) =
+        nodes[1].call("POST", "/saltydb.AddNode", Some(json!({ "Id": "d", "Address": "10.0.0.9:7101" })));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("Cluster.Tls") && body.to_string().contains("Cluster.AllowUnencrypted"),
+        "{body}"
+    );
+    assert_eq!(nodes[1].registry.cluster().expect("cluster").membership().nodes.len(), 3);
     let (status, body) = nodes[1].call(
         "POST",
         "/saltydb.AddNode",

@@ -257,7 +257,9 @@ cubes that exceed one machine.
 
 ## Inter-node protocol
 
-A dedicated peer port speaking length-prefixed CBOR frames over TCP (or TLS): Raft
+A dedicated peer port speaking length-prefixed CBOR frames over TLS (`Cluster.Tls`, both sides
+showing a certificate; required when a node is on another machine, unless
+`Cluster.AllowUnencrypted` lets the nodes speak plain TCP) or, on one machine, plain TCP: Raft
 messages, cell fetch / cell update batches, snapshot streaming, forwarded REST requests and
 cellset routing. JSON REST stays the client-facing API. A frame is decoded from the connection
 as it arrives (never read into a buffer first), and a message larger than 1 MiB is written onto

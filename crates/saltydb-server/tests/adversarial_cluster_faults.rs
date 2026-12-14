@@ -429,6 +429,7 @@ impl Fleet {
             follower_reads: true,
             election_timeout_ms: 0,
             tls: None,
+            allow_unencrypted: false,
             // A node past the configured ones knows them and itself.
             nodes: (0..self.configured.max(me + 1))
                 .map(|i| ClusterNode {
