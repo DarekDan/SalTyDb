@@ -355,6 +355,17 @@ order), then `}Groups`, as on the reference server. For users outside `ADMIN`:
 * consolidations still include restricted cells;
 * rules on the cell security cube work as on any cube.
 
+What a `NONE` cell hides is its value where it is shown, not everything that follows from it, as
+on the reference server. A total the user may read includes the cells below it that they may
+not: with the other cells of the total readable, the hidden one is the difference. And zero
+suppression (`NON EMPTY`, `NonEmpty`, a view's suppressed rows) keeps the row of a hidden cell
+that holds a value, its cells shown empty: the user learns that the cell is not zero (every
+other expression of a query reads such a cell as empty, see
+[compatibility](tm1-compatibility.md#zero-suppression)). Where the first may not be known,
+restrict the totals above the cell as well. Where the second may not, keep the user from the
+element itself: an element at `NONE` ([object security](#object-security)) is in no set, so it
+has no row to keep.
+
 ## Security overlays
 
 A security overlay locks cells against writes by users outside `ADMIN` (administrators still
