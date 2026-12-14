@@ -1451,8 +1451,9 @@ impl Dimension {
         hierarchy: Option<&NameKey>,
     ) -> Option<ElementId> {
         let key = NameKey::new(name);
-        let alike =
-            |e: &ElementEntry| e.etype == etype && e.hierarchy.map(Owner::key) == hierarchy && NameKey::new(&e.name) == key;
+        let alike = |e: &ElementEntry| {
+            e.etype == etype && e.hierarchy.map(Owner::key) == hierarchy && NameKey::new(&e.name) == key
+        };
         if self.element(id).is_some_and(alike) {
             return Some(id);
         }

@@ -131,7 +131,9 @@ impl TablesIn {
                 let t = self.read.get(c.u32()? as usize).ok_or_else(bad)?;
                 tables.push(t.to_vec());
             } else {
-                tables.push(c.take(len as usize * 4)?.as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect());
+                tables.push(
+                    c.take(len as usize * 4)?.as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect(),
+                );
                 new.push(p);
             }
         }

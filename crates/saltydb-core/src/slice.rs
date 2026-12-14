@@ -703,7 +703,7 @@ impl RecentChanges {
     ) -> FxHashMap<Box<[ElementId]>, f64> {
         let mut out: FxHashMap<Box<[ElementId]>, f64> = FxHashMap::default();
         for k in cells.keys() {
-            let Some(&i) = self.index.get(&**k) else { continue };
+            let Some(&i) = self.index.get(k) else { continue };
             let writes = &self.cells[i as usize].writes;
             if let Some(&(_, old)) = writes.get(writes.partition_point(|w| w.0 <= at)) {
                 out.insert(k.clone(), old);

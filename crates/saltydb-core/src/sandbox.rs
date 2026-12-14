@@ -480,8 +480,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let mut want: Vec<(String, CellWrite)> =
-            s.changes().into_iter().flat_map(|(cube, cells)| cells.into_iter().map(move |c| (cube.clone(), c))).collect();
+        let mut want: Vec<(String, CellWrite)> = s
+            .changes()
+            .into_iter()
+            .flat_map(|(cube, cells)| cells.into_iter().map(move |c| (cube.clone(), c)))
+            .collect();
         // (One batch is given as it is: a cell twice in it comes twice, the
         // later after.)
         want.push(("d".into(), w(&[2], 9.0)));
