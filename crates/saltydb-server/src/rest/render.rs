@@ -406,7 +406,7 @@ pub(super) fn render_filtered(model: &Model, items: &[Node], opts: &QueryOptions
         }
         _ => opts,
     };
-    // Type-cast expansions (`tm1.NativeView/Columns/Subset`) skip MDX views.
+    // Type-cast expansions (native view casts: `.../Columns/Subset`) skip MDX views.
     let mdx_opts = without_typed_axes(opts);
     let values = items
         .iter()
@@ -894,7 +894,7 @@ pub(super) fn written_as_sent(model: &Model, items: &[Node], shown: usize, opts:
 /// hierarchy with its elements): the entity is written first, then each
 /// large expansion entity by entity (after the entity's other properties).
 pub(super) fn stream_entity(model: &Arc<Model>, node: &Node, opts: &QueryOptions, context: String) -> R<Option<Reply>> {
-    // Views' type-cast expansions (`tm1.NativeView/Columns/Subset`) are rendered whole.
+    // Views' type-cast expansions (native view casts: `.../Columns/Subset`) are rendered whole.
     if matches!(node, Node::View(..)) {
         return Ok(None);
     }

@@ -397,7 +397,7 @@ fn group_binds(body: &Value) -> R<Option<Vec<String>>> {
     Ok(Some(out))
 }
 
-/// `tm1.NativeView` / `ibm.tm1.api.v1.MDXView` path segments (type casts).
+/// Native view and MDX view type casts in a path (their names in `compat`).
 pub(super) fn view_type_cast(seg: &str) -> Option<&'static str> {
     match crate::compat::unqualify(seg)?.as_str() {
         "nativeview" => Some("NativeView"),
@@ -416,7 +416,7 @@ pub(super) struct AxisExpand {
     /// `Subset` or (titles) `Selected`.
     pub(super) nav: &'static str,
     pub(super) options: QueryOptions,
-    /// Written with the `tm1.NativeView/` type cast.
+    /// Written with the native view type cast.
     pub(super) typed: bool,
 }
 

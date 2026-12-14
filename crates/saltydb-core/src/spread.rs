@@ -3,7 +3,7 @@
 //! Syntax: `<code>[+|~][<direction>...][<parameters>]`. `+` adds the result
 //! to the current values, `~` subtracts it. Directions (`>` right, `<` left,
 //! `|` down, `^` up) spread over a range of a cellset grid starting at the
-//! written cell; they are ignored for single cells (cube `tm1.Update`).
+//! written cell; they are ignored for single cells (the cube's update action).
 //!
 //! | Command | Leaf cell | Consolidated cell |
 //! | --- | --- | --- |

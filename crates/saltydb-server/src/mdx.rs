@@ -1,5 +1,5 @@
 //! MDX REST actions: `ExecuteMDX`, `ExecuteMDXSetExpression` and
-//! `Cellsets('id')/tm1.UpdateCells`.
+//! the update-cells action on `Cellsets('id')`.
 
 use std::sync::Arc;
 
@@ -331,7 +331,7 @@ pub enum CellsetUpdates<'b> {
     One(Value),
 }
 
-/// `Cellsets('id')/tm1.UpdateCells`: `{"Updates":[{"Ordinal":0,"Value":5}]}`.
+/// The update-cells action on `Cellsets('id')`: `{"Updates":[{"Ordinal":0,"Value":5}]}`.
 /// All updates are applied to the cube in one transaction. Like the reference server, the
 /// cellset itself stays a snapshot: values it already holds are not refreshed.
 pub fn update_cellset(db: &mut dyn Backend, svc: &Services, cs: &Arc<Cellset>, body: &[u8]) -> R<Reply> {

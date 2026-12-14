@@ -305,7 +305,7 @@ fn year_start(day: i64) -> i64 {
 /// The week of the year of a serial day. In English (the US) weeks start
 /// on Sunday, the first holds 1 January, and the week that holds the next
 /// 1 January is that year's first already (31 December 2019 is in week 1,
-/// as TM1 writes it). Elsewhere weeks start on Monday and belong to the
+/// as the reference server writes it). Elsewhere weeks start on Monday and belong to the
 /// year their Thursday is in (ISO 8601).
 fn week_of_year(day: i64, locale: Locale) -> i64 {
     // 1960-01-01, serial day 0, was a Friday.
@@ -453,7 +453,7 @@ mod tests {
             assert_eq!(format_date(at, pattern), tm1, "{pattern}");
         }
         assert_eq!(format_date(at + 200.0, "Q|QQ|QQQ|QQQQ"), "3|03|Q3|3rd quarter");
-        // Weeks around the ends of years, as TM1 writes them (US weeks).
+        // Weeks around the ends of years, as the reference server writes them (US weeks).
         for (days, tm1) in
             [(364.0, "1 365 2019"), (733.0, "2 3 2021"), (368.0, "1 4 2020"), (731.0, "1 1 2021"), (-1.0, "1 365 2018")]
         {

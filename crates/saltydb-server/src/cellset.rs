@@ -1,7 +1,7 @@
 //! Cellsets: stored results of `ExecuteMDX`.
 //!
 //! Like the reference server, a cellset is a snapshot taken when the query runs; later data
-//! changes do not alter it, but `Cellsets('id')/tm1.UpdateCells` writes
+//! changes do not alter it, but the update-cells action on `Cellsets('id')` writes
 //! through to the cube *and* updates the stored values. Cellsets are kept
 //! until deleted or until they expire.
 

@@ -1,6 +1,6 @@
 //! Drill-through: a cell's drill scripts
 //! (`Cellsets('id')/Cells(n)/DrillthroughScripts`), their execution
-//! (`.../DrillthroughScripts('name')/tm1.Execute`: a cube drill answers with
+//! (the execute action on `.../DrillthroughScripts('name')`: a cube drill answers with
 //! the cellset of the view its process returns, a relational drill with the
 //! rows of its data source), and the unbound `ExecuteCubeDrillthrough` /
 //! `ExecuteRelationalDrillthrough`. The rules themselves are a cube's

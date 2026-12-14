@@ -1166,7 +1166,7 @@ fn stage_objects(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_li
             let key = NameKey::new(c.name());
             match rules.as_deref().filter(|r| !r.trim().is_empty()) {
                 // Like the reference server, rules are stored even when they do not compile
-                // (they are then inactive; tm1.CheckRules reports why).
+                // (they are then inactive; the rule check action reports why).
                 Some(text) => {
                     let rules = match model.rules.get(&key) {
                         Some(old) => old.revised(text),

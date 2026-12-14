@@ -99,7 +99,7 @@ pub enum Error {
     #[error("Deadlock: gave up waiting for {0}, held by a transaction that waits for this one.")]
     Deadlock(String),
 
-    /// The work was cancelled (`Threads('id')/tm1.CancelOperation`).
+    /// The work was cancelled (the cancel action on `Threads('id')`).
     #[error("The work was cancelled.")]
     Cancelled,
 

@@ -1,6 +1,6 @@
 //! The server's running work, as `Threads`: every request (and every
 //! scheduled chore run) is listed while it runs and can be cancelled with
-//! `Threads('id')/tm1.CancelOperation`.
+//! the cancel action on `Threads('id')`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

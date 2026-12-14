@@ -610,7 +610,7 @@ pub struct AddressedElement {
     pub hierarchy: Option<String>,
 }
 
-/// An object `tm1.Lock` locks: a locked cube takes no cell writes, a
+/// An object the lock action locks: a locked cube takes no cell writes, a
 /// locked dimension no structure changes, a locked element no writes to
 /// its cells (for anyone, administrators included).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

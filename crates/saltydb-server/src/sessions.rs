@@ -13,7 +13,7 @@ use crate::rest::{bad_request, prepend_context_map, principal, select_props, Cal
 pub fn handles(segs: &[Segment], method: &str) -> bool {
     match segs.first() {
         Some(s) if s.name.eq_ignore_ascii_case("Sessions") => true,
-        // `ActiveSession/tm1.Close` stays with the generic resources.
+        // The close action on `ActiveSession` stays with the generic resources.
         Some(s) if s.name.eq_ignore_ascii_case("ActiveSession") => segs.len() == 1 && method == "GET",
         _ => false,
     }

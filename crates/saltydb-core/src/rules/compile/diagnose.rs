@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Errors of a rule text (`tm1.CheckRules`); empty when it compiles.
+/// Errors of a rule text (the rule check action); empty when it compiles.
 pub fn check(text: &str, model: &Model, cube: &Cube) -> Vec<RuleError> {
     match compile(text, model, cube) {
         Ok(_) => Vec::new(),

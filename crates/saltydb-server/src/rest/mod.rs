@@ -219,7 +219,7 @@ pub struct Services {
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
     /// Who the request runs as.
     pub identity: crate::auth::Identity,
-    /// Sessions of the database (`IsActive`, `ActiveSession/tm1.Close`).
+    /// Sessions of the database (`IsActive`, the close action on `ActiveSession`).
     pub sessions: Option<Arc<crate::auth::Sessions>>,
     /// The request's session id, if any.
     pub session: Option<String>,

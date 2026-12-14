@@ -1,4 +1,4 @@
-//! Process debugging resources: `Processes('p')/tm1.Debug` and
+//! Process debugging resources: the debug action on `Processes('p')` and
 //! `ProcessDebugContexts` (stepping, breakpoints, call stack, variables).
 
 use std::collections::VecDeque;

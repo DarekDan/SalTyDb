@@ -196,7 +196,7 @@ impl Level {
         self >= Level::Write
     }
 
-    /// Whether the object may be locked (`tm1.Lock`).
+    /// Whether the object may be locked (the lock action).
     pub fn can_lock(self) -> bool {
         self >= Level::Lock
     }

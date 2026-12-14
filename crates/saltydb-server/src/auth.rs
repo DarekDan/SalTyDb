@@ -368,7 +368,7 @@ impl Sessions {
         self.open.lock().map.remove(&number).is_some()
     }
 
-    /// Ends a session (`ActiveSession/tm1.Close`).
+    /// Ends a session (the close action on `ActiveSession`).
     pub fn close(&self, token: &str) {
         if let Some((sid, _)) = self.decode(token) {
             self.open.lock().map.remove(&sid);

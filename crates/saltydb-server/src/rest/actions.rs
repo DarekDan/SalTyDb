@@ -220,7 +220,7 @@ pub(super) fn action(
     if let Node::Cellset(_) = parent {
         return Err(unresolved(name, "Cellset"));
     }
-    // tm1.Lock / tm1.Unlock on cubes, dimensions and elements.
+    // The lock and unlock actions on cubes, dimensions and elements.
     let verb = crate::compat::unqualify(name).unwrap_or_default();
     if verb == "lock" || verb == "unlock" {
         use saltydb_core::ops::LockTarget;
@@ -698,7 +698,7 @@ impl<'a> CellUpdates<'a> {
     }
 }
 
-/// `Cubes('c')/tm1.UpdateCells` (`{"Updates": [...]}`) and `tm1.Update`
+/// The update-cells action on `Cubes('c')` (`{"Updates": [...]}`) and the update action
 /// (an entry, or a list of them: each one's value written to its first
 /// cell, all of them or, one of them invalid, none; an empty list writes
 /// nothing), the body read as it comes (see [`CellUpdates`]).
