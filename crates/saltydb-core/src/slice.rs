@@ -431,7 +431,10 @@ fn hand_over(part: &parking_lot::Mutex<Vec<crate::value::Sum>>, held: &mut Vec<(
 /// writes of the last moments under the lock the writers list them under:
 /// stress finding C2.)
 pub(crate) struct RecentChanges {
-    index: FxHashMap<Arc<[ElementId]>, u32>,
+    /// The cells' places in `cells`, by their packed keys where they fit
+    /// (they were a shared boxed key each, held in the index and in the
+    /// cell: memory audit 20).
+    index: crate::keymap::KeyMap<u32>,
     cells: Vec<Written>,
     /// Places in `cells` free to use again.
     free: Vec<u32>,
@@ -464,7 +467,7 @@ pub(crate) struct RecentChanges {
 /// A cell written, in `RecentChanges`.
 struct Written {
     /// `None`: the place is free.
-    key: Option<Arc<[ElementId]>>,
+    key: Option<crate::keymap::MapKey>,
     writes: Vec<(u64, f64)>,
     /// The cells last written before and after it.
     before: u32,
@@ -479,7 +482,7 @@ const UNASKED: std::time::Duration = std::time::Duration::from_secs(600);
 impl Default for RecentChanges {
     fn default() -> Self {
         RecentChanges {
-            index: FxHashMap::default(),
+            index: Default::default(),
             cells: Vec::new(),
             free: Vec::new(),
             first: NO_CELL,
@@ -553,19 +556,20 @@ impl RecentChanges {
                 i
             }
             None => {
-                let key: Arc<[ElementId]> = coords.into();
-                let cell = Written { key: Some(key.clone()), writes: Vec::new(), before: NO_CELL, after: NO_CELL };
-                let i = match self.free.pop() {
-                    Some(i) => {
+                let key = self.index.key_of(coords);
+                let i = self.free.pop().unwrap_or(self.cells.len() as u32);
+                self.index.insert_key(&key, i);
+                let cell = Written { key: Some(key), writes: Vec::new(), before: NO_CELL, after: NO_CELL };
+                let i = match (i as usize) < self.cells.len() {
+                    true => {
                         self.cells[i as usize] = cell;
                         i
                     }
-                    None => {
+                    false => {
                         self.cells.push(cell);
-                        (self.cells.len() - 1) as u32
+                        i
                     }
                 };
-                self.index.insert(key, i);
                 self.link_last(i);
                 i
             }
@@ -592,7 +596,7 @@ impl RecentChanges {
                 cell.writes.drain(..n);
             } else if let Some(key) = cell.key.take() {
                 cell.writes = Vec::new();
-                self.index.remove(&*key);
+                self.index.remove_key(&key);
                 self.unlink(i as u32);
                 self.free.push(i as u32);
             }
@@ -681,7 +685,7 @@ impl RecentChanges {
                     return None;
                 }
                 if let Some(key) = &cell.key {
-                    out.insert((&**key).into(), old);
+                    out.insert(self.index.coords(key), old);
                 }
             }
             i = cell.before;
@@ -1286,6 +1290,37 @@ mod tests {
         let covered = log.covered_from;
         assert_eq!(log.changed(covered, 300_000, usize::MAX).map(|c| c.len() as u64), Some(300_000 - covered));
         assert_eq!(log.index.len(), log.writes);
+    }
+
+    /// A changed cell is listed by its packed key, with no allocation of its
+    /// own (a shared boxed key was held in the index and the cell: memory
+    /// audit 20); a key too wide for the packing is kept boxed; both are
+    /// given back as their coordinates, and let go with their cells.
+    #[test]
+    fn changed_cells_are_listed_by_their_packed_keys() {
+        use crate::keymap::MapKey;
+        let mut log = RecentChanges::default();
+        // Six positions: 21 bits each; 1 << 21 does not fit.
+        let narrow: [ElementId; 6] = [1, 2, 3, 4, 5, 6];
+        let wide: [ElementId; 6] = [1, 2, 3, 4, 5, 1 << 21];
+        log.record(1, &narrow, 10.0);
+        log.record(2, &wide, 20.0);
+        log.record(3, &narrow, 11.0);
+        assert_eq!(std::mem::size_of::<MapKey>(), 24);
+        assert!(matches!(log.cells[0].key, Some(MapKey::Packed(_))));
+        assert!(matches!(log.cells[1].key, Some(MapKey::Boxed(_))));
+        assert_eq!(log.index.len(), 2);
+        let changed = log.changed(0, 3, 10).unwrap();
+        assert_eq!(changed.get(&narrow[..]), Some(&10.0));
+        assert_eq!(changed.get(&wide[..]), Some(&20.0));
+        let at = log.replaced_after(2, &changed);
+        assert_eq!((at.get(&narrow[..]), at.get(&wide[..])), (Some(&11.0), None));
+        // Let go: both keys leave the index, their places are used again.
+        log.let_go(0);
+        assert_eq!((log.index.len(), log.free.len()), (0, 2));
+        log.record(4, &wide, 21.0);
+        assert_eq!(log.index.len(), 1);
+        assert_eq!(log.changed(3, 4, 10).unwrap().get(&wide[..]), Some(&21.0));
     }
 
     /// Writes at random, some let go at random, asked about at random:

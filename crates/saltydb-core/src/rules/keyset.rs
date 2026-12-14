@@ -807,7 +807,7 @@ impl Packing {
     }
 
     #[inline]
-    fn unpack(&self, k: u128, out: &mut Vec<ElementId>) {
+    pub(crate) fn unpack(&self, k: u128, out: &mut Vec<ElementId>) {
         for &(shift, bits) in &self.fields {
             out.push(((k >> shift) as u64 & ((1u64 << bits) - 1)) as ElementId);
         }

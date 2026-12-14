@@ -14,6 +14,22 @@ use rustc_hash::FxHashMap;
 use crate::dimension::ElementId;
 use crate::rules::Packing;
 
+/// A key as a [`KeyMap`] holds it, kept apart from the map (the map's
+/// entry found again by it, the coordinates made again from it): packed,
+/// with no allocation of its own, or boxed where it does not fit. (Two
+/// words for the packed key: 24 bytes, where a `u128` would align it to
+/// 32.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MapKey {
+    Packed([u64; 2]),
+    Boxed(Box<[ElementId]>),
+}
+
+#[inline]
+fn joined(p: &[u64; 2]) -> u128 {
+    u128::from(p[0]) | (u128::from(p[1]) << 64)
+}
+
 pub(crate) struct KeyMap<V> {
     /// Fixed by the first key (`None` before it, or for keys too wide).
     packing: Option<Option<Packing>>,
@@ -77,6 +93,51 @@ impl<V> KeyMap<V> {
     pub(crate) fn clear(&mut self) {
         self.packed.clear();
         self.boxed.clear();
+    }
+
+    /// The key `k` is held by (the packing fixed by it if it is the first).
+    pub(crate) fn key_of(&mut self, k: &[ElementId]) -> MapKey {
+        if self.packing.is_none() {
+            self.packing = Some(packing_for(k.len()));
+        }
+        match self.packed_key(k) {
+            Some(x) => MapKey::Packed([x as u64, (x >> 64) as u64]),
+            None => MapKey::Boxed(k.into()),
+        }
+    }
+
+    /// Puts `v` at a key made by [`Self::key_of`]; the value it replaces.
+    pub(crate) fn insert_key(&mut self, key: &MapKey, v: V) -> Option<V> {
+        match key {
+            MapKey::Packed(p) => self.packed.insert(joined(p), v),
+            MapKey::Boxed(b) => self.boxed.insert(b.clone(), v),
+        }
+    }
+
+    pub(crate) fn remove_key(&mut self, key: &MapKey) -> Option<V> {
+        match key {
+            MapKey::Packed(p) => self.packed.remove(&joined(p)),
+            MapKey::Boxed(b) => self.boxed.remove(b),
+        }
+    }
+
+    /// The coordinates of a key made by [`Self::key_of`].
+    pub(crate) fn coords(&self, key: &MapKey) -> Box<[ElementId]> {
+        match key {
+            MapKey::Packed(p) => {
+                let packing = self.packing.as_ref().and_then(Option::as_ref).expect("packed by it");
+                let mut out = Vec::with_capacity(packing.arity());
+                packing.unpack(joined(p), &mut out);
+                out.into()
+            }
+            MapKey::Boxed(b) => b.clone(),
+        }
+    }
+
+    /// Entries it has room for.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.packed.capacity() + self.boxed.capacity()
     }
 
     /// Bytes held, for keys of `arity` positions.
