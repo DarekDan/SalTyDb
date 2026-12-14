@@ -107,7 +107,7 @@
         "body": {
           "error": {
             "code": "278",
-            "message": "no database or resource at '/Budget/api/v1/Dimensions'"
+            "message": "No database or resource at '/Budget/api/v1/Dimensions'."
           }
         }
       }

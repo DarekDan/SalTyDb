@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::peer_wire::{PeerTls, Wire};
 use crate::raft::{Cmd, Group, LogStore, NodeId, Raft, StateMachine, TypeConfig};
 use crate::Registry;
+use saltydb_core::places::{LeafCells, Places};
 
 const MAX_FRAME: usize = 1 << 30;
 /// Longest a consensus write may wait for a quorum.
@@ -162,7 +163,7 @@ enum Msg {
     ReadCells {
         db: String,
         cube: String,
-        coords: Addresses,
+        coords: Places,
         sandbox: Option<(String, String, u64)>,
         /// The catalog position of the node asking: the node answering
         /// waits until its own catalog has reached it (0: not given).
@@ -182,9 +183,7 @@ enum Msg {
         catalog: u64,
     },
     LeavesAt {
-        /// The leaves' places, and their numbers in the same order.
-        places: Addresses,
-        values: Vec<f64>,
+        leaves: LeafCells,
         positions: Vec<(u32, u64)>,
     },
     ExecuteMdx {
@@ -483,11 +482,10 @@ impl Cluster {
         database: &str,
         shard: u32,
         cube: &str,
-        coords: Vec<Vec<ElementId>>,
+        coords: Places,
         sandbox: Option<(String, String, u64)>,
     ) -> Result<Vec<CellValue>> {
         let catalog = self.catalog_seen(database);
-        let coords = Addresses::of(&coords)?;
         let msg = Msg::ReadCells { db: database.into(), cube: cube.into(), coords, sandbox, catalog };
         self.route(
             database,
@@ -1802,13 +1800,7 @@ impl Remote for Cluster {
         )
     }
 
-    fn read_cells(
-        &self,
-        database: &str,
-        shard: u32,
-        cube: &str,
-        coords: Vec<Vec<ElementId>>,
-    ) -> Result<Vec<CellValue>> {
+    fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>> {
         self.read_cells_from(database, shard, cube, coords, None)
     }
 
@@ -1817,7 +1809,7 @@ impl Remote for Cluster {
         database: &str,
         shard: u32,
         cube: &str,
-        coords: Vec<Vec<ElementId>>,
+        coords: Places,
         sandbox: (String, String, u64),
     ) -> Result<Vec<CellValue>> {
         self.read_cells_from(database, shard, cube, coords, Some(sandbox))
@@ -2100,13 +2092,7 @@ impl Remote for Cluster {
         (at.elapsed() < CONTACT_FRESH).then_some(committed)
     }
 
-    fn leaf_cells(
-        &self,
-        database: &str,
-        shard: u32,
-        cube: &str,
-        under: Vec<ElementId>,
-    ) -> Result<Vec<(Vec<ElementId>, f64)>> {
+    fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells> {
         let catalog = self.catalog_seen(database);
         let msg = Msg::LeafCells { db: database.into(), cube: cube.into(), under, catalog };
         self.route(
@@ -2116,8 +2102,7 @@ impl Remote for Cluster {
             || Ok(Routed::NotLeader(None)),
             &msg,
             |m| match m {
-                Msg::LeavesAt { places, values, positions } => {
-                    let leaves = places.zip(values)?;
+                Msg::LeavesAt { leaves, positions } => {
                     self.saw_positions(database, &positions);
                     Ok(Routed::Done(leaves))
                 }
@@ -2249,23 +2234,37 @@ mod tests {
         peer.join().unwrap();
     }
 
-    /// Places of cells go as one block of ids, and come back as they went;
-    /// blocks that do not divide into places are refused.
+    /// Places of cells and leaves go as one block of ids each, and come
+    /// back as they went; blocks that do not divide into places are
+    /// refused as they are read.
     #[test]
     fn places_of_cells_go_as_one_block() {
-        let rows = vec![vec![1, 2, 3], vec![4, 5, 6]];
-        let a = Addresses::of(&rows).unwrap();
-        assert_eq!((a.width, a.ids.len()), (3, 6));
-        assert_eq!(a.rows().unwrap(), vec![&[1, 2, 3][..], &[4, 5, 6][..]]);
-        assert!(Addresses::of(&[vec![1], vec![1, 2]]).is_err());
-        assert!(Addresses { width: 4, ids: vec![1, 2, 3, 4, 5, 6] }.rows().is_err());
-        assert!(Addresses { width: 0, ids: vec![1] }.rows().is_err());
-        assert!(Addresses::of(&[]).unwrap().rows().unwrap().is_empty());
+        let coords = Places::of(&[vec![1, 2, 3], vec![4, 5, 6]]).unwrap();
+        let msg =
+            Msg::ReadCells { db: "D".into(), cube: "C".into(), coords: coords.clone(), sandbox: None, catalog: 7 };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&msg, &mut buf).unwrap();
+        match ciborium::from_reader::<Msg, _>(&buf[..]).unwrap() {
+            Msg::ReadCells { coords: back, .. } => assert_eq!(back, coords),
+            other => panic!("{other:?}"),
+        }
         let leaves = vec![(vec![1, 2], 1.5), (vec![3, 4], -2.0)];
-        let (places, values) = Addresses::split(leaves.clone(), 2).unwrap();
-        assert_eq!(places.zip(values).unwrap(), leaves);
-        assert!(Addresses::split(leaves.clone(), 3).is_err());
-        assert!(Addresses { width: 2, ids: vec![1, 2, 3] }.zip(vec![1.0, 2.0]).is_err());
+        let msg = Msg::LeavesAt { leaves: LeafCells::of(&leaves, 2).unwrap(), positions: vec![] };
+        let mut buf = Vec::new();
+        ciborium::into_writer(&msg, &mut buf).unwrap();
+        match ciborium::from_reader::<Msg, _>(&buf[..]).unwrap() {
+            Msg::LeavesAt { leaves: back, .. } => assert_eq!(back.into_pairs(), leaves),
+            other => panic!("{other:?}"),
+        }
+        // A block cut short (five ids of places three wide) is refused.
+        #[derive(Serialize)]
+        struct Raw {
+            width: u32,
+            ids: Vec<u32>,
+        }
+        let mut buf = Vec::new();
+        ciborium::into_writer(&Raw { width: 3, ids: vec![1, 2, 3, 4, 5] }, &mut buf).unwrap();
+        assert!(ciborium::from_reader::<Places, _>(&buf[..]).is_err());
     }
 
     fn handshake_config(node: &str, secret: &str) -> ClusterConfig {

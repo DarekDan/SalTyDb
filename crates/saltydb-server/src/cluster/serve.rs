@@ -500,7 +500,7 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
         },
         Msg::ShardOwners { db, shard } => Msg::Owners(cluster.database(registry, &db)?.owners_of_shard(shard)),
         Msg::ReadCells { db, cube, coords, sandbox, catalog } => {
-            let refs = coords.rows()?;
+            let refs = coords.refs();
             let db = cluster.database(registry, &db)?;
             db.await_catalog(catalog)?;
             let pin = saltydb_core::ReadPin::default();
@@ -536,8 +536,8 @@ pub(super) fn handle(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
                 return Ok(Msg::NotLeader { leader: cluster.leader_hint(db.name(), Some(c.shard())) });
             }
             let leaves = pin.run(|| saltydb_core::spread::stored_leaves(&model, c, &under))?;
-            let (places, values) = Addresses::split(leaves, c.dimensions().len())?;
-            Msg::LeavesAt { places, values, positions: db.positions_read(&pin) }
+            let leaves = LeafCells::of(&leaves, c.dimensions().len())?;
+            Msg::LeavesAt { leaves, positions: db.positions_read(&pin) }
         }
         Msg::ExecuteMdx { db, mdx: text, strict_names, identity, sandbox, session_subsets, catalog } => {
             let identity = identity.map_or_else(crate::auth::Identity::system, |(user, groups, admin)| {

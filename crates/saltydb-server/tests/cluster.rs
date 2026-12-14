@@ -669,7 +669,7 @@ fn a_copy_is_not_read_behind_what_the_leader_answered() {
                         let (db, m) = (reader.db(), reader.db().model());
                         let cube = m.cube(c).unwrap();
                         let at = m.resolve(cube, &["North".into(), "Sales".into()]).unwrap();
-                        db.read_cells(&m, cube, vec![at]).unwrap()[0].as_number()
+                        db.read_cells(&m, cube, saltydb_core::places::Places::one(&at)).unwrap()[0].as_number()
                     };
                     if reader.db().reads_served_by_replicas() != served {
                         // (Slow: the two seconds are over, and the reader's copy
@@ -715,7 +715,8 @@ fn single_cells_of_rules_read_from_other_nodes() {
             let (db, m) = (n.db(), n.db().model());
             let cube = m.cube("C1").unwrap();
             let at = m.resolve(cube, &[element.into(), "Sales".into()]).unwrap();
-            let got = saltydb_core::mdx::CellSource::read_cells(&*db, &m, cube, vec![at]).unwrap();
+            let got = saltydb_core::mdx::CellSource::read_cells(&*db, &m, cube, saltydb_core::places::Places::one(&at))
+                .unwrap();
             assert_eq!(got, vec![want.into()], "{element}, asked of {}", n.http);
         }
     }

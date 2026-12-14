@@ -4,6 +4,13 @@
 #   pwsh tools/release.ps1 [...]   (PowerShell 7, on Linux or Windows)
 #       [-Out release] [-Targets windows-x64,linux-x64] [-SkipTests] [-AllowDirty]
 #       [-NoTag] [-NoPush] [-Remote origin] [-NoPgo] [-NoRelease]
+#   pwsh tools/release.ps1 -DryRun -BinDir target/debug [-Out ...]
+#
+# -DryRun checks the pipeline on this host without making a release: the
+# programs already built in -BinDir (any profile) are packaged, verified,
+# started and checksummed for the targets of this host's system, as steps 5
+# to 7 do; no version change, checks, tests, build, tag, push or GitHub
+# release. The CI runs it on Linux on every push.
 #
 # A release is built for every target listed in tools/release-targets.psd1
 # (-Targets picks some of them by name). A target for the host's own system
@@ -66,11 +73,23 @@ param(
     [switch]$NoPush,
     [string]$Remote = "origin",
     [switch]$NoPgo,
+    # (A check of the pipeline: see above.)
+    [switch]$DryRun,
+    [string]$BinDir,
     # (Tagging is what the pipeline does: accepted as it was passed before.)
     [switch]$Tag
 )
 
 $ErrorActionPreference = "Stop"
+if ($DryRun) {
+    if (-not $BinDir) { throw "-DryRun packages programs already built: name their folder with -BinDir" }
+    if ($Version) { throw "-DryRun leaves the version as it is: no -Version" }
+    if (-not (Test-Path $BinDir)) { throw "-BinDir $BinDir does not exist" }
+    $BinDir = (Resolve-Path $BinDir).Path
+    $SkipTests = $true; $NoTag = $true; $NoPush = $true; $NoRelease = $true; $NoPgo = $true; $AllowDirty = $true
+} elseif ($BinDir) {
+    throw "-BinDir is for -DryRun: a release builds its programs"
+}
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 
@@ -96,6 +115,16 @@ if ($Targets) {
     $unknown = $Targets | Where-Object { $name = $_; -not ($listed | Where-Object { $_.Name -eq $name }) }
     if ($unknown) { throw "unknown target(s) $($unknown -join ', ') (tools\release-targets.psd1 lists: $(($listed | ForEach-Object { $_.Name }) -join ', '))" }
     $listed = $listed | Where-Object { $Targets -contains $_.Name }
+}
+if ($DryRun) {
+    # (Programs built here run here: a target of another system is built in
+    # a container or on that system, which a dry run does not do.)
+    $native = { ($_.Os -eq "windows") -eq $onWindows }
+    if ($Targets) {
+        $foreign = $listed | Where-Object { -not (& $native) }
+        if ($foreign) { throw "a dry run checks the targets of this host's system only, not $(($foreign | ForEach-Object { $_.Name }) -join ', ')" }
+    }
+    $listed = $listed | Where-Object $native
 }
 if (-not $listed) { throw "no target to build" }
 # The tool that merges profiles, for a profile-guided build of a target
@@ -219,25 +248,29 @@ if ($tagging) {
 # --- 3. Checks -------------------------------------------------------------
 # (The workspace is in rustfmt's format and clippy reports nothing on it:
 # either no longer being so stops the release, as it stops the CI.)
-Step "Formatting"
-$unformatted = & $cargo fmt --all -- --check -l 2>$null
-$global:LASTEXITCODE = 0
-if ($unformatted) { $unformatted | Select-Object -First 20 | Out-Host; throw "$(@($unformatted).Count) files are not in rustfmt's format (cargo fmt --all)" }
-Step "Clippy"
-$lint = Join-Path $temp "saltydb-release-clippy.txt"
-$clippy = Start-Process -FilePath $cargo -ArgumentList "clippy --workspace --all-targets --release" -NoNewWindow -Wait -PassThru `
-    -RedirectStandardError $lint -RedirectStandardOutput "$lint.out"
-if ($clippy.ExitCode -ne 0) { Get-Content $lint | Select-Object -Last 60; throw "cargo clippy failed (exit $($clippy.ExitCode))" }
-$warnings = @(Select-String -Path $lint -Pattern '^warning: ' | Where-Object { $_.Line -notmatch 'generated \d+ warning' }).Count
-if ($warnings) { Get-Content $lint | Select-Object -Last 60; throw "$warnings clippy warnings (see $lint)" }
-$global:LASTEXITCODE = 0
-if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
-    Step "Dependencies: licenses, advisories, sources"
-    & $cargo deny check; Run "cargo deny"
+if ($DryRun) {
+    Write-Host "`nchecks skipped (-DryRun)" -ForegroundColor Yellow
 } else {
-    # (Loud, and in the summary a reader of the output sees last; the CI
-    # runs the check on every push.)
-    Write-Host "cargo-deny is not installed: the dependency checks were NOT run (cargo install cargo-deny)" -ForegroundColor Red
+    Step "Formatting"
+    $unformatted = & $cargo fmt --all -- --check -l 2>$null
+    $global:LASTEXITCODE = 0
+    if ($unformatted) { $unformatted | Select-Object -First 20 | Out-Host; throw "$(@($unformatted).Count) files are not in rustfmt's format (cargo fmt --all)" }
+    Step "Clippy"
+    $lint = Join-Path $temp "saltydb-release-clippy.txt"
+    $clippy = Start-Process -FilePath $cargo -ArgumentList "clippy --workspace --all-targets --release" -NoNewWindow -Wait -PassThru `
+        -RedirectStandardError $lint -RedirectStandardOutput "$lint.out"
+    if ($clippy.ExitCode -ne 0) { Get-Content $lint | Select-Object -Last 60; throw "cargo clippy failed (exit $($clippy.ExitCode))" }
+    $warnings = @(Select-String -Path $lint -Pattern '^warning: ' | Where-Object { $_.Line -notmatch 'generated \d+ warning' }).Count
+    if ($warnings) { Get-Content $lint | Select-Object -Last 60; throw "$warnings clippy warnings (see $lint)" }
+    $global:LASTEXITCODE = 0
+    if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
+        Step "Dependencies: licenses, advisories, sources"
+        & $cargo deny check; Run "cargo deny"
+    } else {
+        # (Loud, and in the summary a reader of the output sees last; the CI
+        # runs the check on every push.)
+        Write-Host "cargo-deny is not installed: the dependency checks were NOT run (cargo install cargo-deny)" -ForegroundColor Red
+    }
 }
 
 # --- 4. Tests --------------------------------------------------------------
@@ -257,6 +290,7 @@ $programs = @("saltydb")
 
 # Builds a target's programs; gives the folder they are in.
 function Build-Target($t) {
+    if ($DryRun) { return $BinDir }
     $native = ($t.Os -eq "windows") -eq $onWindows
     if ($native) {
         if ($NoPgo) {
@@ -485,7 +519,11 @@ if ($publishing) {
     Remove-Item $notesFile
 }
 
-Write-Host "`nRelease $Version ready:" -ForegroundColor Green
+if ($DryRun) {
+    Write-Host "`nDry run of $Version passed (nothing tagged, pushed or published):" -ForegroundColor Green
+} else {
+    Write-Host "`nRelease $Version ready:" -ForegroundColor Green
+}
 foreach ($archive in $made) {
     Write-Host "  $(Resolve-Path $archive)"
     Write-Host "  $(Resolve-Path "$archive.sha256")"

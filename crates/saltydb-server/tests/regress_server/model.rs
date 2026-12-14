@@ -306,6 +306,17 @@ fn values_out_of_a_picklist() {
     assert_eq!((write(json!(1)), cell(&s, "a", "v")), (204, json!(1)));
     assert_eq!((write(json!("2")), cell(&s, "a", "v")), (204, json!(2)));
     assert_eq!((write(json!(0)), cell(&s, "a", "v")), (204, Value::Null));
+    // Through a cellset: 278 with the reference server's text as it is
+    // (no full stop added).
+    let cs = s.post("ExecuteMDX", json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])" }));
+    assert_eq!(cs.status, 201);
+    let id = cs.body["ID"].as_str().unwrap().to_string();
+    let refused =
+        s.post(&format!("Cellsets('{id}')/tm1.UpdateCells"), json!({ "Updates": [{ "Ordinal": 0, "Value": 8 }] }));
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.body["error"]["code"], "278");
+    assert_eq!(refused.body["error"]["message"], "ValueNotInPickList");
+    assert_eq!(cell(&s, "a", "v"), Value::Null);
 }
 
 /// Elements given to a dynamic subset are added to what it holds, in a

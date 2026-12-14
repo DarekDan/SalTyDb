@@ -722,7 +722,7 @@ mod tests {
         fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
             Ok(true)
         }
-        fn read_cells(&self, _: &str, _: u32, _: &str, _: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+        fn read_cells(&self, _: &str, _: u32, _: &str, _: Places) -> Result<Vec<CellValue>> {
             Ok(Vec::new())
         }
         fn read_cells_in_sandbox(
@@ -730,7 +730,7 @@ mod tests {
             _: &str,
             _: u32,
             _: &str,
-            _: Vec<Vec<ElementId>>,
+            _: Places,
             _: (String, String, u64),
         ) -> Result<Vec<CellValue>> {
             Ok(Vec::new())
@@ -741,8 +741,8 @@ mod tests {
         fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
             self.replica.then_some(0)
         }
-        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
-            Ok(Vec::new())
+        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<LeafCells> {
+            Ok(LeafCells::default())
         }
     }
 
@@ -938,9 +938,9 @@ mod tests {
         let cube = model.cube("X").unwrap();
         // Still not answered: no read of the shard here, nor from another node.
         assert!(!db.serves_reads(cube), "the leader read before the commit was made");
-        assert!(db.read_cells(&model, cube, vec![vec![0, 0]]).is_err());
+        assert!(db.read_cells(&model, cube, Places::one(&[0, 0])).is_err());
         let sandbox = crate::sandbox::Sandbox::new("u", "s");
-        let e = db.read_remote_in_sandbox(cube, vec![vec![0, 0]], &sandbox).unwrap_err().to_string();
+        let e = db.read_remote_in_sandbox(cube, Places::one(&[0, 0]), &sandbox).unwrap_err().to_string();
         assert!(e.contains("not yet finished"), "{e}");
         assert_eq!(commits(), 3, "the commit was not sent again");
         // Answered: made, then read.

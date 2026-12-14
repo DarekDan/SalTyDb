@@ -325,26 +325,26 @@ mod filter_file_tests {
             for at in [8, 16, 23, bytes.len() / 2, bytes.len() - 1] {
                 let mut changed = bytes.clone();
                 changed[at] ^= 0x40;
-                assert!(said(&changed).ends_with("checksum mismatch"), "{n} words, byte {at}");
+                assert!(said(&changed).ends_with("checksum mismatch."), "{n} words, byte {at}");
             }
             let mut changed = bytes.clone();
             changed[0] ^= 1;
-            assert!(said(&changed).ends_with("malformed"));
+            assert!(said(&changed).ends_with("malformed."));
             // Cut short, or with more after it.
-            assert!(said(&bytes[..27]).ends_with("malformed"));
+            assert!(said(&bytes[..27]).ends_with("malformed."));
             if n > 0 {
-                assert!(said(&bytes[..bytes.len() - 1]).ends_with("checksum mismatch"));
-                assert!(said(&bytes[..bytes.len() - 8]).ends_with("checksum mismatch"));
+                assert!(said(&bytes[..bytes.len() - 1]).ends_with("checksum mismatch."));
+                assert!(said(&bytes[..bytes.len() - 8]).ends_with("checksum mismatch."));
             }
             let mut longer = bytes.clone();
             longer.extend([0u8; 3]);
-            assert!(said(&longer).ends_with("checksum mismatch"));
+            assert!(said(&longer).ends_with("checksum mismatch."));
             // A count that is not the file's, under a checksum that holds.
             let mut miscounted = bytes[..bytes.len() - 4].to_vec();
             miscounted[16..24].copy_from_slice(&(n as u64 + 1).to_le_bytes());
             let sum = crc32fast::hash(&miscounted);
             miscounted.extend(sum.to_le_bytes());
-            assert!(said(&miscounted).ends_with("malformed"));
+            assert!(said(&miscounted).ends_with("malformed."));
         }
     }
 }

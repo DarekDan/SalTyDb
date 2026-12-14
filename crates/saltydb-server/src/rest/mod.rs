@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use saltydb_core::dimension::Edge;
+use saltydb_core::error::sentence;
 use saltydb_core::{
     AttrValue, AttributeKind, CellValue, Cube, Database, Dimension, ElementId, ElementType, Error, Model, NameKey, Op,
 };
@@ -781,18 +782,20 @@ impl From<Error> for Reply {
             Error::SpreadConsolidationRule => Reply::error(400, "185", e.to_string()),
             Error::AccessDenied { code, message } => Reply { denied: true, ..Reply::error(400, code, message.clone()) },
             Error::SignInAgain(_) => sign_in_again_reply(e.to_string()),
-            Error::TypeMismatch(m) => Reply::error(400, "143", m.clone()),
+            Error::TypeMismatch(m) => Reply::error(400, "143", sentence(m)),
             Error::WrongArity { .. } => Reply::error(400, "500", e.to_string()),
-            Error::Invalid(m) => Reply::error(400, "278", m.clone()),
+            Error::Invalid(m) => Reply::error(400, "278", sentence(m)),
             Error::MemoryLimit(_) => Reply::error(500, "88", e.to_string()),
             Error::Cancelled => Reply::error(500, "174", e.to_string()),
             Error::LockTimeout(_) | Error::Deadlock(_) => Reply::error(409, "278", e.to_string()),
             // The cluster cannot serve the request now (no leader, a node
             // that stopped answering): the service is unavailable, the
             // request was not wrong and the server is not broken.
-            Error::Cluster { sent, message } => {
-                Reply::error(503, "503", if *sent { message.clone() } else { format!("not sent: {message}") })
-            }
+            Error::Cluster { sent, message } => Reply::error(
+                503,
+                "503",
+                sentence(&if *sent { message.clone() } else { format!("not sent: {message}") }),
+            ),
             Error::Config(_) | Error::Log(_) | Error::Stored(_) | Error::Remote(_) | Error::Io(_) => {
                 Reply::error(500, "500", e.to_string())
             }
@@ -800,8 +803,9 @@ impl From<Error> for Reply {
     }
 }
 
+/// A request refused as malformed (400); the text made a sentence.
 pub(crate) fn bad_request(msg: impl Into<String>) -> Reply {
-    Reply::error(400, "278", msg)
+    Reply::error(400, "278", sentence(&msg.into()))
 }
 
 fn unresolved(name: &str, on: &str) -> Reply {
@@ -1557,7 +1561,7 @@ impl Backend for Sandboxed<'_> {
             let sandbox =
                 base.sandbox(&self.owner, &self.name).ok_or_else(|| Error::not_found("Sandbox", self.name.clone()))?;
             return Ok(db
-                .read_remote_in_sandbox(cube, vec![coords.to_vec()], sandbox)?
+                .read_remote_in_sandbox(cube, saltydb_core::places::Places::one(coords), sandbox)?
                 .pop()
                 .unwrap_or(CellValue::Number(0.0)));
         }

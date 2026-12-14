@@ -55,6 +55,7 @@ use crate::name::{validate_name, NameKey};
 use crate::numa;
 use crate::ops::{CellWrite, LockTarget, Op};
 use crate::placement;
+use crate::places::{LeafCells, Places};
 use crate::store::CellStore;
 use crate::value::CellValue;
 use crate::wal::{LogReader, LogRecord, Wal};
@@ -125,8 +126,7 @@ pub trait Remote: Send + Sync {
         Ok(())
     }
     /// Reads cells of a cube from the leader of its shard.
-    fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Vec<Vec<ElementId>>)
-        -> Result<Vec<CellValue>>;
+    fn read_cells(&self, database: &str, shard: u32, cube: &str, coords: Places) -> Result<Vec<CellValue>>;
     /// Reads cells of a cube as a sandbox (owner, name, and the revision
     /// the asking node saw) shows them, from the leader of its shard.
     fn read_cells_in_sandbox(
@@ -134,7 +134,7 @@ pub trait Remote: Send + Sync {
         database: &str,
         shard: u32,
         cube: &str,
-        coords: Vec<Vec<ElementId>>,
+        coords: Places,
         sandbox: (String, String, u64),
     ) -> Result<Vec<CellValue>> {
         let _ = (database, shard, coords, sandbox);
@@ -156,13 +156,7 @@ pub trait Remote: Send + Sync {
     fn leader_committed(&self, database: &str, shard: u32) -> Option<u64>;
     /// Non-empty stored numeric leaves beneath a cell, from the shard leader
     /// (data spreading).
-    fn leaf_cells(
-        &self,
-        database: &str,
-        shard: u32,
-        cube: &str,
-        under: Vec<ElementId>,
-    ) -> Result<Vec<(Vec<ElementId>, f64)>>;
+    fn leaf_cells(&self, database: &str, shard: u32, cube: &str, under: Vec<ElementId>) -> Result<LeafCells>;
 }
 
 /// Spreading reads through a database: local when this node serves the
@@ -174,7 +168,7 @@ pub struct DatabaseSource<'a> {
 
 impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn value(&self, cube: &Cube, coords: &[ElementId]) -> Result<f64> {
-        let v = self.db.read_cells(self.model, cube, vec![coords.to_vec()])?.pop();
+        let v = self.db.read_cells(self.model, cube, Places::one(coords))?.pop();
         Ok(v.and_then(|v| v.as_number()).unwrap_or(0.0))
     }
 
@@ -182,7 +176,7 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
         match self.db.remote.read().clone() {
             Some(r) if !self.db.serves_reads(cube) => {
                 self.db.refuse_if_unfinished(cube.shard())?;
-                r.leaf_cells(self.db.name(), cube.shard(), cube.name(), under.to_vec())
+                Ok(r.leaf_cells(self.db.name(), cube.shard(), cube.name(), under.to_vec())?.into_pairs())
             }
             _ => crate::spread::stored_leaves(self.model, cube, under),
         }
@@ -196,7 +190,7 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
         if cells.is_empty() {
             return Ok(Vec::new());
         }
-        let read = self.db.read_cells(self.model, cube, cells.iter().map(|c| c.to_vec()).collect())?;
+        let read = self.db.read_cells(self.model, cube, Places::of(cells)?)?;
         if read.len() != cells.len() {
             return Err(Error::Remote("remote read returned the wrong number of values".into()));
         }
@@ -211,7 +205,10 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
         match self.db.remote.read().clone() {
             Some(r) if !self.db.serves_reads(cube) => {
                 self.db.refuse_if_unfinished(cube.shard())?;
-                unders.iter().map(|u| r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())).collect()
+                unders
+                    .iter()
+                    .map(|u| Ok(r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())?.into_pairs()))
+                    .collect()
             }
             _ => crate::spread::stored_leaves_many(self.model, cube, unders),
         }
@@ -259,12 +256,12 @@ impl Database {
 
 impl crate::mdx::CellSource for Database {
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.routed(|| self.read_cells(model, cube, vec![coords.to_vec()]))?
+        self.routed(|| self.read_cells(model, cube, Places::one(coords)))?
             .pop()
             .ok_or_else(|| Error::Remote("remote read returned no value".into()))
     }
 
-    fn read_cells(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+    fn read_cells(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
         let n = coords.len();
         let values = self.routed(|| Database::read_cells(self, model, cube, coords))?;
         if values.len() != n {
@@ -290,7 +287,7 @@ impl crate::mdx::CellSource for Database {
         if self.remote.read().is_none() || self.serves_reads(cube) {
             return self.routed(|| model.read_many(cube, coords));
         }
-        crate::mdx::CellSource::read_cells(self, model, cube, coords.iter().map(|c| c.to_vec()).collect())
+        crate::mdx::CellSource::read_cells(self, model, cube, Places::of(coords)?)
     }
 
     fn is_remote(&self, _model: &Model, cube: &Cube) -> bool {
@@ -300,12 +297,12 @@ impl crate::mdx::CellSource for Database {
 
 impl crate::rules::CellRouter for Database {
     fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.read_cells(model, cube, vec![coords.to_vec()])?
+        self.read_cells(model, cube, Places::one(coords))?
             .pop()
             .ok_or_else(|| Error::Remote("remote read returned no value".into()))
     }
 
-    fn read_many(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+    fn read_many(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
         self.read_cells(model, cube, coords)
     }
 
@@ -2475,11 +2472,11 @@ impl Database {
     /// Reads cells of a cube, from another node when this node does not
     /// serve its reads (see [`Self::serves_reads`]; within a query, the
     /// same place as the query's other reads).
-    pub fn read_cells(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+    pub fn read_cells(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
         let remote = self.remote.read().clone();
         let here = remote.is_none() || self.serves_reads(cube);
         if here {
-            let refs: Vec<&[ElementId]> = coords.iter().map(Vec::as_slice).collect();
+            let refs = coords.refs();
             return model.read_many(cube, &refs);
         }
         self.refuse_if_unfinished(cube.shard())?;
@@ -2493,7 +2490,7 @@ impl Database {
     pub fn read_remote_in_sandbox(
         &self,
         cube: &Cube,
-        coords: Vec<Vec<ElementId>>,
+        coords: Places,
         sandbox: &crate::sandbox::Sandbox,
     ) -> Result<Vec<CellValue>> {
         let Some(remote) = self.remote.read().clone() else {
@@ -3995,7 +3992,7 @@ mod cluster_commit_tests {
         fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
             Ok(true)
         }
-        fn read_cells(&self, _: &str, _: u32, _: &str, _: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+        fn read_cells(&self, _: &str, _: u32, _: &str, _: Places) -> Result<Vec<CellValue>> {
             Ok(Vec::new())
         }
         fn serves_reads(&self, _: &str, _: u32) -> bool {
@@ -4004,8 +4001,8 @@ mod cluster_commit_tests {
         fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
             None
         }
-        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
-            Ok(Vec::new())
+        fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<LeafCells> {
+            Ok(LeafCells::default())
         }
     }
 
@@ -4562,7 +4559,7 @@ mod cluster_commit_tests {
         fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
             self.node.shard_applied_everywhere(d, s, i)
         }
-        fn read_cells(&self, d: &str, s: u32, c: &str, x: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+        fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
             self.node.read_cells(d, s, c, x)
         }
         fn serves_reads(&self, d: &str, s: u32) -> bool {
@@ -4571,7 +4568,7 @@ mod cluster_commit_tests {
         fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
             self.node.leader_committed(d, s)
         }
-        fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<Vec<(Vec<ElementId>, f64)>> {
+        fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
             self.node.leaf_cells(d, s, c, u)
         }
     }

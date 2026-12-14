@@ -370,7 +370,7 @@ fn a_wait_past_the_limit_gives_up() {
     let e = std::thread::spawn(move || other.write_cell("C", &specs(&["a", "v"]), 2.0).unwrap_err().to_string())
         .join()
         .unwrap();
-    assert!(e.contains("timed out") && e.contains("'C'"), "{e}");
+    assert!(e.contains("Timed out") && e.contains("'C'"), "{e}");
     tx.commit().unwrap();
     assert_eq!(num(&db, "C", &["a", "v"]), 1.0);
 }

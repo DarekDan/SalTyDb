@@ -222,7 +222,7 @@ enum Told {
 fn told(s: u16, body: &Value) -> Told {
     match s {
         200..=299 => Told::Made,
-        503 if body["error"]["message"].as_str().is_some_and(|m| m.starts_with("not sent")) => Told::NotSent,
+        503 if body["error"]["message"].as_str().is_some_and(|m| m.starts_with("Not sent:")) => Told::NotSent,
         503 => Told::Unknown,
         _ => Told::Odd,
     }
@@ -3106,9 +3106,10 @@ fn the_node_running_model_changing_runs_killed_in_the_middle() {
     let victim = 2;
     let node = fleet.n(victim);
     let stop = AtomicBool::new(false);
+    let made = AtomicUsize::new(0);
     let mut told = Vec::new();
     std::thread::scope(|sc| {
-        let (node, stop) = (&node, &stop);
+        let (node, stop, made) = (&node, &stop, &made);
         let h = sc.spawn(move || {
             let mut out = Vec::new();
             for i in 1..400 {
@@ -3117,11 +3118,22 @@ fn the_node_running_model_changing_runs_killed_in_the_middle() {
                 }
                 let id = 2000 + i;
                 let (t, b) = node.run_with("Insert", &[("pI", json!(id))]);
+                if t == Told::Made {
+                    made.fetch_add(1, Ordering::Relaxed);
+                }
                 out.push((id, t, b));
             }
             out
         });
-        std::thread::sleep(Duration::from_millis(500));
+        // Cut off once five runs are answered, or after a while if they
+        // never are (the count is checked below). (A fixed 500 ms let two
+        // or fewer through on a loaded machine; the run in flight when the
+        // node is cut off then waits out the consensus and the route, 15
+        // to 30 s, before it is refused.)
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while made.load(Ordering::Relaxed) < 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         fleet.isolate(victim);
         stop.store(true, Ordering::Relaxed);
         told = h.join().unwrap();

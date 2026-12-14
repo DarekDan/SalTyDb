@@ -60,7 +60,7 @@ pub(crate) fn resolve_tuple(model: &Model, cube: &Cube, cell: &Value) -> R<Vec<E
             coords[i] = Some(dims[i].cell_element_or_path(n)?);
         }
     } else {
-        return Err(Reply::error(400, "500", "each cell needs 'Tuple@odata.bind' or 'Tuple'"));
+        return Err(Reply::error(400, "500", "Each cell needs 'Tuple@odata.bind' or 'Tuple'."));
     }
     Ok(coords.into_iter().map(|c| c.expect("all positions filled")).collect())
 }

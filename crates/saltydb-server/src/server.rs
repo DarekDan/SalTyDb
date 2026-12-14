@@ -700,14 +700,14 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
     // without security at all, with whatever a page asks it to send).
     let body = req.into_body();
     if cross_site(&method, &headers, &registry.allowed_origins) {
-        let refused = Reply::error(403, "278", "a request from a page of another site (its Origin) is refused");
+        let refused = Reply::error(403, "278", "A request from a page of another site (its Origin) is refused.");
         return log_response(discarding(body, response_of(refused)).await, &method, &raw_path, &access);
     }
     let response = match percent_decode(&raw_path, false) {
         Err(e) => discarding(body, response_of(Reply::error(400, "278", e.to_string()))).await,
         Ok(path) => match route(&registry, &path) {
             None => {
-                let missing = Reply::error(404, "278", format!("no database or resource at '{raw_path}'"));
+                let missing = Reply::error(404, "278", format!("No database or resource at '{raw_path}'."));
                 discarding(body, response_of(missing)).await
             }
             Some((hosted, resource)) => {
@@ -750,7 +750,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         Err(Receive::TooLarge) => {
                             // (The rest of the body is not read: see `closing`.)
                             return log_response(
-                                closing(response_of(Reply::error(413, "278", "request body too large"))),
+                                closing(response_of(Reply::error(413, "278", "Request body too large."))),
                                 &method,
                                 &raw_path,
                                 &access,
@@ -807,7 +807,13 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                             reply
                         })
                         .await
-                        .unwrap_or_else(|e| Reply::error(500, "500", format!("request failed: {e}")));
+                        .unwrap_or_else(|e| {
+                            Reply::error(
+                                500,
+                                "500",
+                                format!("Request failed: {}", saltydb_core::error::sentence_end(&e.to_string())),
+                            )
+                        });
                         response_with(reply, coding)
                     }
                 };
@@ -906,7 +912,7 @@ async fn receive(body: AxumBody, limit: usize, idle: Option<Duration>) -> Result
 }
 
 fn stalled() -> Reply {
-    Reply::error(408, "278", "the request's body stopped arriving")
+    Reply::error(408, "278", "The request's body stopped arriving.")
 }
 
 /// The body of a request refused before it was read is read and thrown
@@ -971,7 +977,7 @@ async fn authenticate(
     static TURNS: std::sync::LazyLock<Turns> =
         std::sync::LazyLock::new(|| Turns::new(saltydb_core::numa::cores().max(2) * 2, 4096));
     let Some(_turn) = TURNS.enter().await else {
-        let mut busy = Reply::error(503, "503", "too many sign-ins are waiting to be checked");
+        let mut busy = Reply::error(503, "503", "Too many sign-ins are waiting to be checked.");
         busy.headers.push(("Retry-After", "1".into()));
         return crate::auth::Outcome::Denied(busy);
     };
@@ -980,7 +986,13 @@ async fn authenticate(
         crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, &headers, peer)
     })
     .await
-    .unwrap_or_else(|e| crate::auth::Outcome::Denied(Reply::error(500, "500", format!("request failed: {e}"))))
+    .unwrap_or_else(|e| {
+        crate::auth::Outcome::Denied(Reply::error(
+            500,
+            "500",
+            format!("Request failed: {}", saltydb_core::error::sentence_end(&e.to_string())),
+        ))
+    })
 }
 
 /// Turns at work done on the blocking pool, waited for without a thread:
@@ -1686,7 +1698,14 @@ fn keep(reply: Reply) -> Kept {
         Body::Stream(produce) => {
             let mut bytes = Vec::new();
             if let Err(e) = produce(&mut bytes) {
-                return keep(Reply::error(500, "278", format!("the response could not be produced: {e}")));
+                return keep(Reply::error(
+                    500,
+                    "278",
+                    format!(
+                        "The response could not be produced: {}",
+                        saltydb_core::error::sentence_end(&e.to_string())
+                    ),
+                ));
             }
             bytes
         }
@@ -1878,7 +1897,7 @@ impl AsyncJobs {
                 gone = 0;
             }
             if jobs.len() - gone >= self.max {
-                return response_of(Reply::error(503, "278", "too many asynchronous requests"));
+                return response_of(Reply::error(503, "278", "Too many asynchronous requests."));
             }
             let id = self.new_id();
             let user = work.identity.user.clone();

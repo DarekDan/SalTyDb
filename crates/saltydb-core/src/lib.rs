@@ -27,6 +27,7 @@ pub mod ops;
 pub mod par;
 pub mod picklist;
 pub mod placement;
+pub mod places;
 pub mod reservation;
 pub mod rules;
 pub mod sandbox;

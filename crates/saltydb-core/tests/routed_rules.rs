@@ -45,14 +45,14 @@ impl CellRouter for Router {
         model.read_cell(cube, coords)
     }
 
-    fn read_many(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+    fn read_many(&self, model: &Model, cube: &Cube, coords: saltydb_core::places::Places) -> Result<Vec<CellValue>> {
         use std::sync::atomic::Ordering::SeqCst;
         self.trips.fetch_add(1, SeqCst);
         let now = self.under_way.fetch_add(1, SeqCst) + 1;
         self.most_under_way.fetch_max(now, SeqCst);
         // (As long as a round trip to another node takes.)
         std::thread::sleep(std::time::Duration::from_millis(40));
-        let values = coords.iter().map(|c| model.read_cell(cube, c)).collect();
+        let values = coords.rows().map(|c| model.read_cell(cube, c)).collect();
         self.under_way.fetch_sub(1, SeqCst);
         values
     }
@@ -318,7 +318,7 @@ impl CellRouter for Shared {
     fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
         self.0.read(model, cube, coords)
     }
-    fn read_many(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
+    fn read_many(&self, model: &Model, cube: &Cube, coords: saltydb_core::places::Places) -> Result<Vec<CellValue>> {
         self.0.read_many(model, cube, coords)
     }
     fn local(&self, cube: &Cube) -> bool {

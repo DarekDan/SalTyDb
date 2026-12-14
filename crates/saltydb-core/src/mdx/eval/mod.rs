@@ -96,8 +96,8 @@ pub trait CellSource: Sync {
 
     /// Reads many cells at once (one round trip for cells stored on
     /// another node).
-    fn read_cells(&self, model: &Model, cube: &Cube, coords: Vec<Vec<ElementId>>) -> Result<Vec<CellValue>> {
-        coords.iter().map(|c| self.read_cell(model, cube, c)).collect()
+    fn read_cells(&self, model: &Model, cube: &Cube, coords: crate::places::Places) -> Result<Vec<CellValue>> {
+        coords.rows().map(|c| self.read_cell(model, cube, c)).collect()
     }
 
     /// A cell at totals made for the query (see `rules::read_total`), or
@@ -116,7 +116,7 @@ pub trait CellSource: Sync {
     /// [`Self::read_cells`] over borrowed addresses (a source that reads
     /// locally needs no copy of them).
     fn read_cells_ref(&self, model: &Model, cube: &Cube, coords: &[&[ElementId]]) -> Result<Vec<CellValue>> {
-        self.read_cells(model, cube, coords.iter().map(|c| c.to_vec()).collect())
+        self.read_cells(model, cube, crate::places::Places::of(coords)?)
     }
 
     /// Whether the cube's cells are read from another node (worth reading
