@@ -2096,3 +2096,36 @@ fn a_wide_loader_holds_ids_flat_and_keeps_the_later_cell() {
         last = Some(k.to_vec());
     });
 }
+
+/// A wide loader's run holds its cells' places in four bytes only where
+/// they fit: places of a type too small are refused, never cut short (past
+/// 2^32 cells, places in four bytes wrapped and the cells after were lost),
+/// and places of any type make the same run.
+#[test]
+fn a_wide_run_never_cuts_its_places_short() {
+    let n = 300usize;
+    let ids: Vec<ElementId> = (0..n as u32).flat_map(|i| [i % 150 % 7, 1 << 29, i % 150]).collect();
+    let values: Vec<f64> = (0..n).map(|i| i as f64 + 1.0).collect();
+    let wide = wide_run::<usize>(&ids, &values, 3);
+    let four = wide_run::<u32>(&ids, &values, 3);
+    assert_eq!(wide.len(), 150);
+    assert_eq!(four.len(), 150);
+    let cells = |r: &Run| {
+        (0..r.len())
+            .map(|i| {
+                (
+                    match r.key(i) {
+                        Key::Wide(k) => k.to_vec(),
+                        Key::Narrow(_) => unreachable!(),
+                    },
+                    r.values.get(i),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cells(&wide), cells(&four));
+    // The later of two cells of a key.
+    assert!(cells(&wide).iter().any(|(_, v)| *v == 300.0));
+    let cut = std::panic::catch_unwind(|| wide_run::<u8>(&ids, &values, 3));
+    assert!(cut.is_err(), "300 places in a byte");
+}

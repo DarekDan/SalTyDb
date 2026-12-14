@@ -389,6 +389,37 @@ pub(super) fn project<T>(v: &mut Vec<T>, done: usize, more: usize, block: usize)
     v.reserve_exact((ahead + ahead / 16).max(v.len() / 8) + block);
 }
 
+/// The run of a wide loader's cells (`ids`, `arity` a cell, and `values`):
+/// the cells in key order by their places, held as `I` (a later cell of a
+/// key wins), then their ids and values taken in that order. A place that
+/// does not fit `I` panics: it is never cut short.
+pub(super) fn wide_run<I>(ids: &[ElementId], values: &[f64], arity: usize) -> Run
+where
+    I: Copy + Ord + TryFrom<usize> + TryInto<usize>,
+{
+    let at = |i: I| -> usize { i.try_into().ok().expect("a place") };
+    let a = arity.max(1);
+    let key = |i: I| {
+        let i = at(i);
+        &ids[i * a..(i + 1) * a]
+    };
+    let mut order: Vec<I> = (0..values.len()).map(|i| I::try_from(i).ok().expect("a place that fits")).collect();
+    order.sort_by(|&x, &y| key(x).cmp(key(y)).then(x.cmp(&y)));
+    order.dedup_by(|later, earlier| {
+        let same = key(*later) == key(*earlier);
+        if same {
+            *earlier = *later;
+        }
+        same
+    });
+    let mut flat = Vec::with_capacity(order.len() * arity);
+    for &i in &order {
+        flat.extend_from_slice(key(i));
+    }
+    let kept: Vec<f64> = order.iter().map(|&i| values[at(i)]).collect();
+    Run::new(RunKeys::Wide(arity, flat), kept, Vec::new())
+}
+
 pub struct Loader {
     pub(super) store: CellStore,
     /// Narrow cells not yet added to a run (at most `LOAD_CHUNK`).
@@ -645,26 +676,14 @@ impl Loader {
             return self.store;
         }
         let run = {
-            // The cells in key order by their places (a later one of a key
-            // wins), then their ids and values taken in that order.
             let (ids, values) = (std::mem::take(&mut self.wide), std::mem::take(&mut self.wide_values));
-            let arity = self.store.arity.max(1);
-            let key = |i: u32| &ids[i as usize * arity..(i as usize + 1) * arity];
-            let mut order: Vec<u32> = (0..values.len() as u32).collect();
-            order.sort_by(|&a, &b| key(a).cmp(key(b)).then(a.cmp(&b)));
-            order.dedup_by(|later, earlier| {
-                let same = key(*later) == key(*earlier);
-                if same {
-                    *earlier = *later;
-                }
-                same
-            });
-            let mut flat = Vec::with_capacity(order.len() * self.store.arity);
-            for &i in &order {
-                flat.extend_from_slice(key(i));
+            // (Places in four bytes where they fit: past 2^32 cells a place
+            // in four bytes wrapped and the cells after were lost.)
+            if u32::try_from(values.len()).is_ok() {
+                wide_run::<u32>(&ids, &values, self.store.arity)
+            } else {
+                wide_run::<usize>(&ids, &values, self.store.arity)
             }
-            let kept: Vec<f64> = order.iter().map(|&i| values[i as usize]).collect();
-            Run::new(RunKeys::Wide(self.store.arity, flat), kept, Vec::new())
         };
         self.store.numeric += run.len();
         if !run.is_empty() {
