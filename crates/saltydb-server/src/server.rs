@@ -293,6 +293,15 @@ impl Registry {
         self.databases.get(&NameKey::new(name)).map(|h| &h.db)
     }
 
+    /// Moves back when every session's user last gave their credentials, by
+    /// `by` (a test of `Security.ReauthMinutes` that does not wait).
+    #[cfg(feature = "test-support")]
+    pub fn age_sign_ins(&self, by: Duration) {
+        for hosted in self.databases.values() {
+            hosted.sessions.age_proofs(by);
+        }
+    }
+
     pub fn default_db(&self) -> &Arc<Database> {
         &self.databases[&self.default].db
     }

@@ -382,6 +382,61 @@ fn user_active(user: &str) -> bool {
 struct Secured<'a> {
     inner: &'a mut dyn Backend,
     principal: std::rc::Rc<saltydb_core::security::Principal>,
+    /// Whether the request's user gave their credentials lately enough for
+    /// the changes `Security.ReauthMinutes` guards (see `signed_in_lately`).
+    fresh: bool,
+}
+
+/// Whether the request's user gave their credentials lately enough for the
+/// changes and actions `Security.ReauthMinutes` guards: always without the
+/// setting or without security; otherwise when the request sent them, or
+/// its session was opened or sent them again within those minutes.
+pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
+    let Some(security) = db.database().map(|d| d.config().security.clone()) else { return true };
+    if security.reauth_minutes == 0 || security.mode == saltydb_core::SecurityMode::None {
+        return true;
+    }
+    let within = std::time::Duration::from_secs(security.reauth_minutes.saturating_mul(60));
+    match (&svc.sessions, &svc.session) {
+        (Some(sessions), Some(token)) => sessions.proved_within(token, within),
+        _ => false,
+    }
+}
+
+/// The error for a change or an action `Security.ReauthMinutes` guards,
+/// asked for by a session whose user gave their credentials longer ago.
+pub(crate) fn sign_in_again(what: &str) -> Error {
+    Error::SignInAgain(format!(
+        "{what} needs your credentials given lately (Security.ReauthMinutes): send them with the request"
+    ))
+}
+
+/// `401` with a challenge: a client asks its user for the credentials
+/// and sends the request again with them.
+pub(crate) fn sign_in_again_reply(message: String) -> Reply {
+    let mut r = Reply::error(401, "278", message);
+    r.headers.push(("WWW-Authenticate", "Basic realm=\"SalTyDB\", Bearer".to_string()));
+    r
+}
+
+/// The changes `Security.ReauthMinutes` guards: users, groups and their
+/// memberships, application tokens made, and the cells of the control
+/// cubes (rights, memberships, client properties), the attribute cubes
+/// excepted.
+fn needs_fresh_sign_in(op: &Op) -> bool {
+    match op {
+        Op::CreateUser { .. }
+        | Op::UpdateUser { .. }
+        | Op::DeleteUser { .. }
+        | Op::SetUserGroups { .. }
+        | Op::CreateGroup { .. }
+        | Op::DeleteGroup { .. }
+        | Op::CreateApiToken { .. } => true,
+        Op::WriteCells { cube, .. } | Op::SandboxWrite { cube, .. } => {
+            cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX)
+        }
+        _ => false,
+    }
 }
 
 fn denied(code: &'static str, message: &str) -> Error {
@@ -618,6 +673,9 @@ impl Backend for Secured<'_> {
         self.inner.model()
     }
     fn execute(&mut self, ops: Vec<Op>) -> saltydb_core::Result<()> {
+        if !self.fresh && ops.iter().any(needs_fresh_sign_in) {
+            return Err(sign_in_again("A change to users, groups, security or tokens"));
+        }
         let model = self.inner.model();
         check_ops(&model, &self.principal, &ops)?;
         self.inner.execute(ops)
@@ -718,6 +776,7 @@ impl From<Error> for Reply {
             Error::ConsolidationHold(m) => Reply::error(400, "184", m.clone()),
             Error::SpreadConsolidationRule => Reply::error(400, "185", e.to_string()),
             Error::AccessDenied { code, message } => Reply { denied: true, ..Reply::error(400, code, message.clone()) },
+            Error::SignInAgain(_) => sign_in_again_reply(e.to_string()),
             Error::TypeMismatch(m) => Reply::error(400, "143", m.clone()),
             Error::WrongArity { .. } => Reply::error(400, "500", e.to_string()),
             Error::Invalid(m) => Reply::error(400, "278", m.clone()),
@@ -1345,7 +1404,8 @@ fn dispatch_once(db: &mut dyn Backend, svc: &Services, req: &Request) -> Reply {
     let model = db.model();
     let attributes = model.has_attribute_rules().then(|| Attributes { db: db.database().cloned(), model });
     let scope = RequestScope::enter(principal.clone(), svc.sessions.clone(), attributes.clone());
-    let mut secured = Secured { inner: db, principal };
+    let fresh = signed_in_lately(&*db, svc);
+    let mut secured = Secured { inner: db, principal, fresh };
     // The session's own subsets are part of the model the request sees.
     let mine = svc.session_subsets.of(&svc.session_key());
     let run = |b: &mut dyn Backend| match mine.is_empty() {
@@ -2292,6 +2352,10 @@ fn cluster_action(db: &mut dyn Backend, name: &str, call: &Call<'_>) -> R<Reply>
     let allowed = if name == "saltydb.clusterstatus" { p.can_operate() } else { p.admin };
     if !allowed {
         return Err(denied("63", "ObjectSecurityNoAdminRights").into());
+    }
+    // (The cluster's status is read, not changed.)
+    if name != "saltydb.clusterstatus" && !signed_in_lately(&*db, svc) {
+        return Err(sign_in_again("This action").into());
     }
     let body = parse_body(body)?;
     if name == "saltydb.backup" || name == "saltydb.purgedeleted" {

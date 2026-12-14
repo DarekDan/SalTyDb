@@ -4166,3 +4166,86 @@ fn a_page_of_the_latest_changes_is_read_from_the_end_of_the_logs() {
         }
     }
 }
+
+/// With `Security.ReauthMinutes`, a session whose user gave their
+/// credentials longer ago than that changes no user, group, security cell
+/// or token, and takes no backup or configuration change (`401`, a
+/// challenge); the same request with the credentials sent again does. What
+/// is not guarded (a read, a model change) goes on with the cookie alone.
+/// Without the setting an old session may all of it.
+#[test]
+fn sensitive_changes_can_need_credentials_given_lately() {
+    use base64::Engine;
+    let auth = |user: &str, pw: &str| {
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
+    };
+    let admin = auth("Admin", ADMIN_PASSWORD);
+    for minutes in [0, 5] {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let (base, registry) = start_with(dir.path(), |c| {
+            c.security.mode = saltydb_core::SecurityMode::Basic;
+            c.security.reauth_minutes = minutes;
+            c.storage.backup_directory = Some(backups.clone());
+        });
+        let signed_in = http::get(&format!("{base}/Dimensions")).header("Authorization", &admin).call().unwrap();
+        let cookie = signed_in.header("Set-Cookie").expect("a session").split(';').next().unwrap().to_string();
+        let with_session =
+            |method: &str, path: &str, body: Value| send(&base, method, path, &[("Cookie", &cookie)], body);
+        // Just signed in: allowed.
+        let a = with_session("POST", "Users", json!({ "Name": "ana", "Password": "a-long-password" }));
+        assert_eq!(a.status, 201, "{}", a.text);
+        registry.age_sign_ins(std::time::Duration::from_secs(600));
+        let membership = json!({ "Cells": [{ "Tuple@odata.bind": [
+            "Dimensions('}Clients')/Hierarchies('}Clients')/Elements('ana')",
+            "Dimensions('}Groups')/Hierarchies('}Groups')/Elements('DataAdmin')"] }], "Value": "DataAdmin" });
+        let guarded: Vec<(&str, &str, Value)> = vec![
+            ("POST", "Users", json!({ "Name": "bea", "Password": "a-long-password" })),
+            ("PATCH", "Users('ana')", json!({ "Enabled": false })),
+            ("PATCH", "Users('ana')", json!({ "Groups@odata.bind": ["Groups('DataAdmin')"] })),
+            ("POST", "Groups", json!({ "Name": "Auditors" })),
+            ("POST", "Users('ana')/saltydb.CreateApiToken", json!({ "Name": "t" })),
+            ("POST", "Cubes('%7DClientGroups')/tm1.Update", membership.clone()),
+            ("POST", "saltydb.Backup", json!({})),
+            ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
+            ("DELETE", "Users('ana')", Value::Null),
+        ];
+        for (method, path, body) in &guarded {
+            let a = with_session(method, path, body.clone());
+            if minutes == 0 {
+                assert!(a.status < 300, "{method} {path}: {} {}", a.status, a.text);
+            } else {
+                assert!(
+                    a.status == 401 && a.text.contains("ReauthMinutes"),
+                    "{method} {path}: {} {}",
+                    a.status,
+                    a.text
+                );
+            }
+        }
+        if minutes == 0 {
+            continue;
+        }
+        // Nothing of it took.
+        let v = send(&base, "GET", "Users('ana')?$expand=Groups", &[("Authorization", &admin)], Value::Null).json();
+        assert_eq!(v["Enabled"], true, "{v}");
+        assert_eq!(v["Groups"].as_array().map(Vec::len), Some(0), "{v}");
+        // Not guarded: reads and model changes.
+        assert_eq!(with_session("GET", "Dimensions", Value::Null).status, 200);
+        assert_eq!(with_session("POST", "Dimensions", json!({ "Name": "d1" })).status, 201);
+        // The credentials sent again with the request (and the cookie):
+        // allowed, and the session counts as signed in lately from then on.
+        let a = send(
+            &base,
+            "PATCH",
+            "Users('ana')",
+            &[("Cookie", &cookie), ("Authorization", &admin)],
+            json!({ "Enabled": false }),
+        );
+        assert_eq!(a.status, 200, "{}", a.text);
+        let a = with_session("POST", "Cubes('%7DClientGroups')/tm1.Update", membership.clone());
+        assert!(a.status < 300, "{} {}", a.status, a.text);
+        let a = with_session("POST", "saltydb.Backup", json!({}));
+        assert_eq!(a.status, 200, "{}", a.text);
+    }
+}

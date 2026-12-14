@@ -51,6 +51,19 @@ user it was made for (see [Application tokens](#application-tokens)).
   requests share it instead of opening one each, so a client that never keeps the cookie does
   not fill the session list. The session is per token and per user acted as.
 * `GET Sessions` lists sessions by number with `=User,Threads`; the token is never shown.
+* **Re-authentication** (`Security.ReauthMinutes`, off by default): a session whose user gave
+  their credentials longer ago than that many minutes may not create, change or delete users
+  and groups (a user's own password and name included), change memberships, make application
+  tokens, write the cells of control cubes (`}ClientGroups`, `}CubeSecurity`,
+  `}ElementSecurity_*`, `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are
+  not guarded), take a backup or a purge, add, remove or rebalance cluster nodes, or
+  `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
+  same request with the credentials sent again (`Authorization` beside the cookie) is let
+  through and counts as giving them from then on. A session opened by credentials counts as
+  given at its opening; a token sent with every request (an application token, an OAuth token)
+  gives them with each request. Reads and model changes are not guarded, and neither are the changes a process makes when
+  it runs. Clients made for the reference server ask for the password again only when
+  they are told `401`, which is why the setting is opt-in.
 * Passwords are stored as Argon2 hashes. `Password` always reads as `null`. A user changes their own
   password and `FriendlyName` (`PATCH ActiveUser` or their `Users('name')`); whether they are enabled, and
   their groups, are for security administrators.

@@ -75,6 +75,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Added
 
+- Security: `Security.ReauthMinutes` (off by default) asks for the credentials again before a sensitive change: a session whose user gave them longer ago than that may not change users, groups, memberships, security cells or application tokens, take a backup or a purge, change cluster nodes, or change the configuration while the server runs (`401` with a challenge); sent again with the request, they let it through.
 - Security: `Server.TrustedProxies` names the reverse proxies in front of the server (addresses or `address/bits` networks); a request from one of them is taken as from the client its `X-Forwarded-For` names. Wrong passwords then hold off that client, not every user behind the proxy, and the audit log and the access line name the client's address. The header is never read from anyone else.
 - Security: requests refused for their user's rights (a change of the model by a user who may not make it, answered `400` as the reference server answers, or a `403`, an administrator acting as a user it may not act as among them) are written to the audit log with the method and the path (`Refused: POST Groups`), ten a minute for one user and the rest counted. The access line of each request in the event log names its user and the client's address.
 

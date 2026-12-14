@@ -93,6 +93,10 @@ struct Open {
     unconfirmed: std::collections::HashSet<u64>,
     /// When each session was opened (for `Sessions::lifetime`).
     opened: HashMap<u64, Instant>,
+    /// When each session's user last gave their credentials: when it was
+    /// opened, and at each request that sent them again
+    /// (`Security.ReauthMinutes`).
+    proved: HashMap<u64, Instant>,
     /// When idle sessions were last swept out.
     swept: Instant,
 }
@@ -151,6 +155,7 @@ impl Open {
         });
         let map = &self.map;
         self.opened.retain(|sid, _| map.contains_key(sid));
+        self.proved.retain(|sid, _| map.contains_key(sid));
         unconfirmed.retain(|sid| map.contains_key(sid));
         self.by_credential.retain(|_, (sid, _)| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
@@ -186,6 +191,7 @@ impl Sessions {
                 password_at: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
                 opened: HashMap::new(),
+                proved: HashMap::new(),
                 swept: Instant::now(),
             }),
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
@@ -302,6 +308,7 @@ impl Sessions {
         let now = Instant::now();
         open.map.insert(sid, (identity, now));
         open.opened.insert(sid, now);
+        open.proved.insert(sid, now);
         open.unconfirmed.insert(sid);
         token
     }
@@ -326,6 +333,7 @@ impl Sessions {
                         *held = identity.clone();
                     }
                     *last = now;
+                    open.proved.insert(sid, now);
                     return (token, false);
                 }
             }
@@ -334,6 +342,7 @@ impl Sessions {
         let token = self.sign(&identity.user, sid);
         open.map.insert(sid, (identity.clone(), now));
         open.opened.insert(sid, now);
+        open.proved.insert(sid, now);
         open.by_credential.insert(key.to_string(), (sid, token.clone()));
         (token, true)
     }
@@ -375,6 +384,31 @@ impl Sessions {
             if open.map.contains_key(&sid) {
                 open.password_at.insert(sid, password);
             }
+        }
+    }
+
+    /// Notes that a session's user gave their credentials with this request.
+    fn proved(&self, token: &str) {
+        if let Some((sid, _)) = self.decode(token) {
+            let mut open = self.open.lock();
+            if open.map.contains_key(&sid) {
+                open.proved.insert(sid, Instant::now());
+            }
+        }
+    }
+
+    /// Whether a session's user gave their credentials less than `within`
+    /// ago (`Security.ReauthMinutes`).
+    pub fn proved_within(&self, token: &str, within: Duration) -> bool {
+        let Some((sid, _)) = self.decode(token) else { return false };
+        self.open.lock().proved.get(&sid).is_some_and(|at| at.elapsed() < within)
+    }
+
+    /// Moves back when every session's user last gave their credentials.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age_proofs(&self, by: Duration) {
+        for at in self.open.lock().proved.values_mut() {
+            *at = at.checked_sub(by).unwrap_or(*at);
         }
     }
 
@@ -784,7 +818,10 @@ pub fn authenticate(
         Some(identity) => {
             // Reuse the client's session when it is still valid.
             let (new_session, opened) = match session_id(headers).and_then(|id| sessions.get(&id).map(|i| (id, i))) {
-                Some((_, existing)) if existing == identity => (None, false),
+                Some((id, existing)) if existing == identity => {
+                    sessions.proved(&id);
+                    (None, false)
+                }
                 _ if stateless => {
                     // Keyed by the credential and who it acts as (an
                     // administrator's token acts as several users).
@@ -1375,6 +1412,32 @@ mod tests {
         assert!(s.open.lock().map.len() == 1 && s.get(&token).is_none());
         assert!(s.open.lock().map.is_empty(), "the lookup took it out");
         assert!(s.get("not.a.token").is_none());
+    }
+
+    /// A session's user gave their credentials when it was opened, and again
+    /// with each request that sends them; a request with the cookie alone
+    /// does not (`Security.ReauthMinutes`).
+    #[test]
+    fn credentials_given_again_are_noted_and_a_cookie_is_not_them() {
+        let s = sessions(Duration::from_secs(60));
+        let minute = Duration::from_secs(60);
+        let token = s.create(user("ann"));
+        assert!(s.proved_within(&token, minute));
+        s.age_proofs(Duration::from_secs(120));
+        assert!(!s.proved_within(&token, minute));
+        // The cookie alone: still the session, not a proof.
+        assert!(s.get(&token).is_some());
+        assert!(!s.proved_within(&token, minute));
+        s.proved(&token);
+        assert!(s.proved_within(&token, minute));
+        // A credential sent with every request proves itself each time.
+        let (t, _) = s.for_credential("k", &user("bo"));
+        s.age_proofs(Duration::from_secs(120));
+        assert!(!s.proved_within(&t, minute));
+        let (again, opened) = s.for_credential("k", &user("bo"));
+        assert!(!opened && again == t);
+        assert!(s.proved_within(&t, minute));
+        assert!(!s.proved_within("not a token", minute));
     }
 
     #[test]
