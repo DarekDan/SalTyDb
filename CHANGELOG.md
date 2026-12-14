@@ -10,6 +10,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 - Clusters: a large command's pieces are marked as done before the command is applied, not after. A node that stopped between the two came back with the command in its database and its pieces still counted as a command coming: its group built no consensus snapshot (and purged no log) until an entry an hour later dropped them, an idle group never. A node that stops after the mark is given the last piece again and applies the command from the pieces marked. A command whose pieces do not make it up no longer holds snapshots back for an hour either.
 - Clusters: the count of pieces a large command's last piece gives no longer sizes a list before the pieces are looked for (a count of four billion asked for 32 GB at once, and the node stopped where that is not to be had): a last piece whose count is not its command's finds a piece missing.
+- `saltydb.ForgetUser`: an event log file the log's writer removed (`Logging.KeepDays`, as a day begins) while the files were rewritten no longer fails the request with its audit log and annotations already rewritten and a `.rewritten` copy left in the folder, and a file removed while it was read is not put back by its rewritten copy: both are passed over.
 
 ## 0.9.0-beta.24
 

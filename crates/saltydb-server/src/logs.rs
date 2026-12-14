@@ -615,6 +615,24 @@ fn forget_name_in(
     name: &str,
     stand_in: &str,
 ) -> std::io::Result<(usize, Option<PathBuf>)> {
+    let mut files = event_log_files(directory)?;
+    let left = files.pop();
+    Ok((forget_name_in_files(files, name, stand_in, |_| ())?, left))
+}
+
+/// `forget_name_in` for the files listed. The event log's writer removes
+/// the oldest files as a day begins (`Logging.KeepDays`), which may be
+/// while these are rewritten: a file gone since it was listed has nothing
+/// left to replace and is passed over (it failed the request, a copy left
+/// beside where it was), and one gone while it was read is not put back by
+/// its rewritten copy. `before_replacing` is told each file about to be
+/// replaced (the tests: a file removed just then).
+fn forget_name_in_files(
+    files: Vec<PathBuf>,
+    name: &str,
+    stand_in: &str,
+    before_replacing: impl Fn(&std::path::Path),
+) -> std::io::Result<usize> {
     use std::io::{BufRead, Write};
     fn scrub(v: &mut Value, name: &str, stand_in: &str) -> bool {
         match v {
@@ -630,17 +648,20 @@ fn forget_name_in(
             _ => false,
         }
     }
-    let mut files = event_log_files(directory)?;
-    let left = files.pop();
     let mut changed = 0;
     for file in files {
+        let read = match std::fs::File::open(&file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         let made = file.with_extension(format!(
             "{}.rewritten",
             file.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
         ));
         let mut out = std::io::BufWriter::with_capacity(1 << 16, std::fs::File::create(&made)?);
         let before = changed;
-        for line in std::io::BufReader::new(std::fs::File::open(&file)?).split(b'\n') {
+        for line in std::io::BufReader::new(read).split(b'\n') {
             let line = line?;
             let text = String::from_utf8_lossy(&line);
             let new = match serde_json::from_str::<Value>(&text) {
@@ -664,10 +685,16 @@ fn forget_name_in(
         }
         out.sync_all()?;
         drop(out);
+        before_replacing(&file);
+        if !file.exists() {
+            std::fs::remove_file(&made)?;
+            changed = before;
+            continue;
+        }
         // (A file a scanner or a backup agent holds a moment is waited out.)
         saltydb_core::wal::rename_over(&made, &file)?;
     }
-    Ok((changed, left))
+    Ok(changed)
 }
 
 /// `text` with `name` replaced where it stands alone (see
@@ -741,6 +768,37 @@ mod message_tests {
         assert_eq!(read("saltydb-events.ndjson.2026-12-03"), "{\"fields\":{\"user\":\"ann\"}}\n");
         assert_eq!(read("other.txt"), "ann\n");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4, "no file left behind");
+    }
+
+    /// Regression (robustness X15): the event log's writer removes its
+    /// oldest files as a day begins, which may be while ForgetUser rewrites
+    /// them. A file removed after the files were listed failed the request
+    /// (its audit log and annotations already rewritten) and left a copy
+    /// beside where it was; one removed while it was read was put back by
+    /// its rewritten copy. Both are passed over, their lines not counted,
+    /// and the other files are rewritten.
+    #[test]
+    fn an_event_log_removed_while_names_are_replaced_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |day: u32| dir.path().join(format!("saltydb-events.ndjson.2026-12-0{day}"));
+        for day in 1..=4 {
+            std::fs::write(file(day), "{\"fields\":{\"user\":\"ann\"}}\n").unwrap();
+        }
+        let mut files = event_log_files(dir.path()).unwrap();
+        assert_eq!(files.pop(), Some(file(4)));
+        // (The first removed after it was listed, the second as its copy
+        // is about to replace it.)
+        std::fs::remove_file(file(1)).unwrap();
+        let removed = |f: &std::path::Path| {
+            if f == file(2) {
+                std::fs::remove_file(f).unwrap();
+            }
+        };
+        let changed = forget_name_in_files(files, "ann", "erased-1", removed).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(std::fs::read_to_string(file(3)).unwrap(), "{\"fields\":{\"user\":\"erased-1\"}}\n");
+        assert_eq!(event_log_files(dir.path()).unwrap(), [file(3), file(4)], "a removed file is not put back");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no copy left behind");
     }
 
     /// An event log entry's `ID` is its line in the whole log, and only the
