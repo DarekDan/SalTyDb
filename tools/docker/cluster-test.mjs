@@ -1,26 +1,29 @@
 // Tests of a three-node cluster running in containers (compose.yaml):
 // what needs a real network between the nodes and real process failures.
 //
-//   node tools/docker/cluster-test.mjs [--build [--plain]] [--down]
+//   node tools/docker/cluster-test.mjs [--build [--plain]] [--down] [--logs folder] [--require-docker]
 //
-// The script starts the Docker daemon and the cluster when they are not
-// running (daemon.mjs). `--build` rebuilds the image first (after a change
+// The script runs when a Docker engine answers, and starts the cluster
+// when it is not running (daemon.mjs); when no engine answers it says so
+// in one line and exits with status 77, skipped (`--require-docker`: with
+// status 1, failed). `--build` rebuilds the image first (after a change
 // to the sources), profile-guided as a release is (`--plain`: without the
-// profile, a third of the build); `--down` removes the cluster and its data at the end.
-// Each step prints what it measured; the script exits non-zero when a step
-// fails.
+// profile, a third of the build); `--down` removes the cluster and its data at the end;
+// `--logs folder` writes the nodes' logs there when a step failed.
+// Each step prints what it measured; the script exits with status 1 when a
+// step fails. No one is asked anything, and every wait has an end.
 import { execFileSync } from 'node:child_process';
-import { ensureCluster, removeCluster } from './daemon.mjs';
+import { ensureCluster, options, removeCluster, saveLogs } from './daemon.mjs';
 
-const flag = name => { const i = process.argv.indexOf(name); if (i < 0) return false; process.argv.splice(i, 1); return true; };
-const [build, down, plain] = [flag('--build'), flag('--down'), flag('--plain')];
-await ensureCluster({ build, plain });
+const { build, down, plain, required, logs } = options();
+ensureCluster({ build, plain, required });
 
 const nodes = { a: 18081, b: 18082, c: 18083 };
 const container = n => `saltydb-cluster-node-${n}-1`;
 const network = 'saltydb-cluster_cluster';
 const url = (n, path) => `http://127.0.0.1:${nodes[n]}/api/v1/${path}`;
-const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// (No call to Docker waits without end: one that gives no answer fails its step.)
+const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 }).trim();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const now = () => performance.now();
 
@@ -404,5 +407,6 @@ await step('everything stopped and started again: the data is there', async () =
 
 const failed = results.filter(([ok]) => !ok);
 console.log(`\n${results.length - failed.length} of ${results.length} steps passed`);
+if (failed.length && logs) saveLogs(logs);
 if (down) removeCluster();
 process.exit(failed.length ? 1 : 0);

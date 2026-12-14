@@ -1,6 +1,7 @@
 # What guards the code base, run on every push and pull request (it ran
 # only when someone ran it by hand): format, lints, the tests on Windows
-# and Linux, the dependency checks, and the image build.
+# and Linux, the dependency checks, the image build, and the cluster tests
+# on three containers of that image.
 name: ci
 on:
   push:
@@ -59,9 +60,55 @@ jobs:
         with:
           command: check
 
+  # The image, and on it the cluster tests that need a real network between
+  # the nodes and processes that die (docs/testing.md): three containers on
+  # the runner's own Docker engine, with nodes killed, taken off the network,
+  # delayed and dropping packets. One job, so the image is built once.
   image:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        # (With pipefail: a failed script fails its step through `tee`.)
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      # (A plain build: the profile-guided one is the release's.)
-      - run: docker build --build-arg PGO=0 -t saltydb:ci .
+      # What the scripts do without an engine (no Docker needed).
+      - run: node --test tools/docker/daemon.test.mjs
+      - uses: docker/setup-buildx-action@v3
+      # (A plain build: the profile-guided one is the release's. The layers
+      # are kept between runs: a push that changes nothing the image is
+      # built from compiles nothing.)
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: PGO=0
+          tags: saltydb:ci
+          load: true
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max
+      # The same build with `tc` added, under the name compose.yaml runs
+      # (the stage `nettest`; the build above is its cache).
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: nettest
+          build-args: PGO=0
+          tags: saltydb:test
+          load: true
+          cache-from: type=gha,scope=image
+      - run: node tools/docker/cluster-test.mjs --require-docker --logs cluster-logs 2>&1 | tee cluster-test.txt
+        timeout-minutes: 15
+      # Two minutes of random faults, the seed fixed: every fault once.
+      - run: node tools/docker/cluster-chaos.mjs --require-docker --logs cluster-logs 120 1 2>&1 | tee cluster-chaos.txt
+        timeout-minutes: 15
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-logs
+          path: |
+            cluster-test.txt
+            cluster-chaos.txt
+            cluster-logs/
+          if-no-files-found: ignore
+          retention-days: 7

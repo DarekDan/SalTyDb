@@ -109,9 +109,14 @@ that goes silent) runs against three nodes in Docker containers, built from the 
 node tools/docker/cluster-test.mjs --build --down
 ```
 
-The script starts what it needs (`tools/docker/daemon.mjs`): the Docker daemon when it is not
-running (`docker desktop start`, or the systemd service on Linux) and the three containers
-when they are not there. `--build` rebuilds the image first, which a change to the sources
+The script runs when a Docker engine answers (`docker info`), and starts the three containers
+when they are not there (`tools/docker/daemon.mjs`). It starts no engine. When none answers it
+prints one line and ends with exit status 77, skipped (neither 0, passed, nor 1, a step
+failed), so whatever runs it unattended can go on; `--require-docker` makes that a failure
+(status 1), for where the tests must not be passed over. Nothing in a run asks for input and
+every wait has an end: a call to Docker that gives no answer in two minutes fails its step.
+`--logs folder` writes each node's log and the state of the containers into the folder when
+a step failed. `--build` rebuilds the image first, which a change to the sources
 needs, and starts the cluster from empty data (the data another build left may be something
 the new one cannot go on from: a build that stalled its groups left every later run failing,
 whatever its own build, until the data was removed); `--down` removes the containers and
@@ -139,9 +144,17 @@ The script also runs a process that owns cubes for longer than the ownership lea
 nodes' writers are held throughout), and kills a node while its process owns cubes (the
 cubes are free again within the lease).
 
+Every push and pull request runs both scripts on the CI runner's Docker engine (the job
+`image` of `.github/workflows/ci.yml`): the image is built once, plain, with its layers kept
+between runs, then `cluster-test.mjs` and two minutes of `cluster-chaos.mjs` on seed 1 (every
+fault once) run against three containers of it, with `--require-docker`. A failed run uploads
+the scripts' output and the nodes' logs as the artifact `cluster-logs`.
+`node --test tools/docker/daemon.test.mjs` checks what the scripts do without an engine; it
+needs none.
+
 ### Random faults with invariants
 
-`tools/docker/cluster-chaos.mjs [--build] [--down] [seconds] [seed] [fault]` keeps six clients writing,
+`tools/docker/cluster-chaos.mjs [--build] [--down] [--logs folder] [--require-docker] [seconds] [seed] [fault]` keeps six clients writing,
 incrementing and reading through all three nodes while faults are applied at random: a node
 killed, a node frozen (`docker pause`: its connections stay open and nothing answers), a node
 dropping every packet, a node taken off the network, two nodes killed at once (no majority),
