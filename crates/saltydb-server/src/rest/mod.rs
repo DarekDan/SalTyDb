@@ -397,7 +397,12 @@ struct Secured<'a> {
 /// setting or without security; otherwise when the request sent them, or
 /// its session was opened or sent them again within those minutes.
 pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
-    let Some(security) = db.database().map(|d| d.config().security.clone()) else { return true };
+    db.database().is_none_or(|d| signed_in_lately_to(d, svc))
+}
+
+/// [`signed_in_lately`], for a database.
+pub(crate) fn signed_in_lately_to(db: &Database, svc: &Services) -> bool {
+    let security = db.config().security.clone();
     if security.reauth_minutes == 0 || security.mode == saltydb_core::SecurityMode::None {
         return true;
     }
@@ -411,9 +416,7 @@ pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
 /// The error for a change or an action `Security.ReauthMinutes` guards,
 /// asked for by a session whose user gave their credentials longer ago.
 pub(crate) fn sign_in_again(what: &str) -> Error {
-    Error::SignInAgain(format!(
-        "{what} needs your credentials given lately (Security.ReauthMinutes): send them with the request"
-    ))
+    Error::sign_in_again(what)
 }
 
 /// `401` with a challenge: a client asks its user for the credentials
@@ -425,10 +428,10 @@ pub(crate) fn sign_in_again_reply(message: String) -> Reply {
 }
 
 /// The changes `Security.ReauthMinutes` guards: users, groups and their
-/// memberships, application tokens made, and the cells of the control
-/// cubes (rights, memberships, client properties), the attribute cubes
-/// excepted.
-fn needs_fresh_sign_in(op: &Op) -> bool {
+/// memberships (the elements of `}Clients` and `}Groups` included),
+/// application tokens made, and the cells of the control cubes (rights,
+/// memberships, client properties), the attribute cubes excepted.
+pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
     match op {
         Op::CreateUser { .. }
         | Op::UpdateUser { .. }
@@ -442,7 +445,23 @@ fn needs_fresh_sign_in(op: &Op) -> bool {
         | Op::SandboxWrite { cube, .. }
         | Op::IncrementCells { cube, .. }
         | Op::ClearCube { cube }
-        | Op::SetRules { cube, .. } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        | Op::SetRules { cube, .. }
+        // (Deleted, a control cube's rights and memberships go as a clear
+        // takes them.)
+        | Op::DeleteCube { name: cube } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        // (The elements of `}Clients` and `}Groups` are the users and the
+        // groups: one deleted takes the user's or the group's memberships
+        // with it, as `DeleteGroup` does.)
+        Op::DeleteDimension { name: dimension }
+        | Op::DeleteHierarchy { dimension, .. }
+        | Op::AddElement { dimension, .. }
+        | Op::DeleteElement { dimension, .. }
+        | Op::DetachElement { dimension, .. }
+        | Op::ReleaseElements { dimension }
+        | Op::ReplaceHierarchy { dimension, .. } => {
+            use saltydb_core::security::{CLIENTS, GROUPS};
+            [CLIENTS, GROUPS].iter().any(|d| d.eq_ignore_ascii_case(dimension))
+        }
         Op::Addressed { op, .. } => needs_fresh_sign_in(op),
         _ => false,
     }

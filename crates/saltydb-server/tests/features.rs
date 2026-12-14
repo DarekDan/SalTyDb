@@ -4170,7 +4170,8 @@ fn a_page_of_the_latest_changes_is_read_from_the_end_of_the_logs() {
 /// With `Security.ReauthMinutes`, a session whose user gave their
 /// credentials longer ago than that changes no user, group, security cell
 /// or token, and takes no backup or configuration change (`401`, a
-/// challenge); the same request with the credentials sent again does. What
+/// challenge), nor deletes a control cube; the same request with the
+/// credentials sent again does. What
 /// is not guarded (a read, a model change) goes on with the cookie alone.
 /// Without the setting an old session may all of it.
 #[test]
@@ -4210,6 +4211,10 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             ("POST", "saltydb.Backup", json!({})),
             ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
             ("DELETE", "Users('ana')", Value::Null),
+            // (A group's element deleted: the group goes with its memberships.)
+            ("DELETE", "Dimensions('%7DGroups')/Hierarchies('%7DGroups')/Elements('DataAdmin')", Value::Null),
+            // (A control cube deleted: its memberships go as a clear takes them.)
+            ("DELETE", "Cubes('%7DClientGroups')", Value::Null),
         ];
         for (method, path, body) in &guarded {
             let a = with_session(method, path, body.clone());
@@ -4227,6 +4232,28 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         if minutes == 0 {
             continue;
         }
+        // A process run for the session changes no user, group or right
+        // either, however it is told (a client added at the procedure's
+        // end, a membership cell): the run fails and is rolled back. One
+        // that changes the model only runs.
+        for prolog in [
+            "AddClient('cara');",
+            "CellPutS('DataAdmin', '}ClientGroups', 'ana', 'DataAdmin');",
+            "AssignClientToGroup('ana', 'DataAdmin');",
+            "DimensionElementDelete('}Groups', 'DataAdmin');",
+        ] {
+            let a =
+                with_session("POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));
+            assert!(a.status == 401 && a.text.contains("ReauthMinutes"), "{prolog}: {} {}", a.status, a.text);
+        }
+        let a = with_session(
+            "POST",
+            "ExecuteProcessWithReturn",
+            json!({ "Process": { "PrologProcedure": "DimensionCreate('d0');" } }),
+        );
+        assert!(a.status < 300 && !a.text.contains("Aborted"), "{} {}", a.status, a.text);
+        assert_eq!(send(&base, "GET", "Users('cara')", &[("Authorization", &admin)], Value::Null).status, 404);
+        assert_eq!(send(&base, "GET", "Groups('DataAdmin')", &[("Authorization", &admin)], Value::Null).status, 200);
         // Nothing of it took.
         let v = send(&base, "GET", "Users('ana')?$expand=Groups", &[("Authorization", &admin)], Value::Null).json();
         assert_eq!(v["Enabled"], true, "{v}");
@@ -4248,6 +4275,13 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         assert!(a.status < 300, "{} {}", a.status, a.text);
         let a = with_session("POST", "saltydb.Backup", json!({}));
         assert_eq!(a.status, 200, "{}", a.text);
+        let a = with_session(
+            "POST",
+            "ExecuteProcessWithReturn",
+            json!({ "Process": { "PrologProcedure": "AddClient('cara');" } }),
+        );
+        assert!(a.status < 300, "{} {}", a.status, a.text);
+        assert_eq!(send(&base, "GET", "Users('cara')", &[("Authorization", &admin)], Value::Null).status, 200);
     }
 }
 

@@ -1126,6 +1126,11 @@ fn local_file(ids: Option<&std::collections::HashMap<u64, u64>>, file: u64) -> R
 /// run files of its own (other names again, under its own ids).
 const SNAPSHOT_MAGIC: &[u8; 8] = b"SDSNAP1\0";
 const SNAPSHOT_HEAD: u64 = 24;
+/// The longest list of parts a snapshot's head may give (17 bytes a part:
+/// about four million parts). The head is read from another node's stream
+/// and the list is held while it arrives: a length past this is refused,
+/// not made room for (up to 4 GiB).
+const MOST_LISTED: u64 = 64 << 20;
 
 /// What a snapshot's manifest says of it.
 pub(crate) struct SnapshotLayout {
@@ -1156,6 +1161,9 @@ pub fn snapshot_stream_manifest(head: &[u8]) -> Option<(u64, u64)> {
     }
     let image = u64::from_le_bytes(head[8..16].try_into().unwrap());
     let list = u64::from(u32::from_le_bytes(head[16..20].try_into().unwrap()));
+    if list > MOST_LISTED {
+        return None;
+    }
     let at = SNAPSHOT_HEAD.checked_add(image)?;
     Some((at, at.checked_add(list)?))
 }
@@ -1254,6 +1262,9 @@ pub(crate) fn snapshot_layout(path: &Path) -> Result<Option<SnapshotLayout>> {
     }
     let image = u64::from_le_bytes(head[8..16].try_into().unwrap());
     let len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
+    if len as u64 > MOST_LISTED {
+        return Err(bad("its list of parts is longer than any snapshot's"));
+    }
     let at = SNAPSHOT_HEAD.checked_add(image).ok_or_else(|| bad("malformed"))?;
     f.seek(SeekFrom::Start(at))?;
     let mut trailer = vec![0u8; len];
@@ -1845,6 +1856,32 @@ fn sync_dir(_dir: &Path) {}
 #[cfg(test)]
 mod numbers_tests {
     use super::*;
+
+    /// A snapshot head whose list of parts is longer than any snapshot's
+    /// (its checksum right) is not taken as one: neither as a stream
+    /// arrives from another node nor as a received manifest is read, no
+    /// room is made for the list it gives.
+    #[test]
+    fn a_snapshot_head_giving_a_huge_list_is_refused() {
+        let head = |list: u32| {
+            let mut head = Vec::with_capacity(SNAPSHOT_HEAD as usize);
+            head.extend_from_slice(SNAPSHOT_MAGIC);
+            put_u64(&mut head, 100);
+            put_u32(&mut head, list);
+            let crc = crc32fast::hash(&head);
+            put_u32(&mut head, crc);
+            head
+        };
+        assert_eq!(snapshot_stream_manifest(&head(40)), Some((124, 164)));
+        assert_eq!(snapshot_stream_manifest(&head(u32::MAX)), None);
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("manifest");
+        let mut bytes = head(u32::MAX);
+        bytes.resize(200, 0);
+        fs::write(&manifest, &bytes).unwrap();
+        let refused = snapshot_layout(&manifest).err().expect("refused").to_string();
+        assert!(refused.contains("longer than any snapshot"), "{refused}");
+    }
 
     /// An image writes each element order once: the layout of a second
     /// cube with the same order refers to the table written (memory audit

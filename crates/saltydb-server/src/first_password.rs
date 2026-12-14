@@ -238,6 +238,16 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     if meta.permissions().readonly() {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file is read-only"));
     }
+    // Nor one the server may not write, though its folder lets the server
+    // put another file in its place (another owner's file, or one whose
+    // owner's write is taken away): replaced, it was the server's own from
+    // then on, which the server could change at will.
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("the server may not write the file: {e}")))?,
+    );
     let beside = beside(&path);
     let _ = std::fs::remove_file(&beside);
     let written = (|| {
@@ -508,6 +518,32 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         writable.set_readonly(false);
         std::fs::set_permissions(&path, writable).unwrap();
+    }
+
+    /// A file whose own permissions keep the server from writing it, in a
+    /// folder the server writes, is not replaced either (a rename in the
+    /// folder took its place and the server owned the file from then on):
+    /// the start is refused and the file stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_server_may_not_write_is_not_replaced_through_its_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let before = basic(&format!(r#""AdminPassword": "{PASSWORD}""#));
+        let path = file(dir.path(), &before);
+        // (The owner reads it only; the group writes: not read-only.)
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o420)).unwrap();
+        assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            // (Run by a user every file is writable to: nothing to see.)
+            return;
+        }
+        let refused = hash_in_file(&path).unwrap_err().to_string();
+        assert!(refused.contains("may not write the file"), "{refused}");
+        assert!(!refused.contains(PASSWORD), "{refused}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// The file written again has the permissions of the one it replaces.

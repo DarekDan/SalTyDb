@@ -59,6 +59,7 @@ fn env(dir: &std::path::Path) -> ti::Env {
         allow_commands: true,
         commands_inherit_environment: true,
         files_anywhere: true,
+        refuse: None,
     }
 }
 

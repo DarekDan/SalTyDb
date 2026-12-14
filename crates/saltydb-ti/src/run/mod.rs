@@ -152,6 +152,11 @@ pub struct Env {
     /// Whether the file functions and file data sources may name files
     /// outside `file_root` (see [`Env::resolve`]).
     pub files_anywhere: bool,
+    /// The changes the run may not make (`Security.ReauthMinutes`: run for
+    /// a session whose user gave their credentials longer ago, the run
+    /// changes no user, group or right). One asked for fails the run,
+    /// rolled back.
+    pub refuse: Option<fn(&Op) -> bool>,
 }
 
 impl Env {
@@ -169,6 +174,7 @@ impl Env {
             allow_commands: true,
             commands_inherit_environment: true,
             files_anywhere: true,
+            refuse: None,
         }
     }
 
@@ -381,9 +387,16 @@ fn execute_top(
         tasks: Vec::new(),
         commits: 0,
     };
+    if let Some(which) = env.refuse {
+        run.tx.refuse(which);
+    }
     extensions::in_transaction(run.tx.id());
     let outcome = as_user(env, || run.process(process, args));
     let Run { mut tx, child_logs, temporaries, drill, commits, .. } = run;
+    // (However the run took the refusal: a minor error, or none at all for
+    // the clients and groups added at a procedure's end.)
+    let outcome =
+        if tx.refused() { Err(Error::sign_in_again("A change to users, groups, security or tokens")) } else { outcome };
     // The temporary objects of a run that committed before its end are
     // in the database: they go even when what came after is rolled back.
     let let_go = |tx: Transaction<'_>, temporaries: Vec<Temporary>| {

@@ -958,6 +958,16 @@ impl Cluster {
     }
 
     fn connect(&self, peer: &Peer) -> Result<Wire> {
+        // (Checked at each connection, not only at the start and in
+        // `add_node`: a member the catalog saved, added while another node
+        // allowed it or before this one's configuration took
+        // `AllowUnencrypted` away, is not spoken to in clear either.)
+        if !self.config.may_speak_to(&peer.address) {
+            return Err(Error::invalid(format!(
+                "Node {} ({}) is reached from other machines and the cluster has no Cluster.Tls: nothing is sent to it in clear (give every node Cluster.Tls, or set Cluster.AllowUnencrypted on every node).",
+                peer.id, peer.address
+            )));
+        }
         let down = peer.down_until.lock().is_some_and(|until| Instant::now() < until);
         let timeout = if down { PROBE_TIMEOUT } else { CONNECT_TIMEOUT };
         let opened = peer

@@ -195,6 +195,7 @@ fn processes(dir: &std::path::Path) {
         allow_commands: true,
         commands_inherit_environment: true,
         files_anywhere: true,
+        refuse: None,
     };
     let n = sized(300_000, 3_000);
     for (label, body) in [

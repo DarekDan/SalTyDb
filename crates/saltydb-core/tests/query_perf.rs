@@ -1439,6 +1439,7 @@ fn process_loops() {
         allow_commands: true,
         commands_inherit_environment: true,
         files_anywhere: true,
+        refuse: None,
     };
     // A process called for every iteration: twenty lines of its own.
     let mut helper = ti::Process::new("Helper");
@@ -1934,6 +1935,7 @@ fn process_builds_a_dimension() {
             allow_commands: true,
             commands_inherit_environment: true,
             files_anywhere: true,
+            refuse: None,
         };
         let mut p = saltydb_ti::Process::new("Build");
         p.prolog = format!(
@@ -3633,6 +3635,7 @@ fn slice_rollforward_in_a_process() {
         allow_commands: false,
         commands_inherit_environment: true,
         files_anywhere: false,
+        refuse: None,
     };
     let expected: f64 = (0..ITEMS * DAYS).map(|n| (n % 97 + 1) as f64).sum();
     let total = |period: &str| {
@@ -3737,6 +3740,7 @@ fn spread_and_view_extract_of_a_slice() {
         allow_commands: false,
         commands_inherit_environment: true,
         files_anywhere: false,
+        refuse: None,
     };
     let run = |p: &ti::Process| {
         let t = std::time::Instant::now();
@@ -4335,6 +4339,7 @@ fn process_env(dir: &std::path::Path) -> saltydb_ti::Env {
         allow_commands: false,
         commands_inherit_environment: true,
         files_anywhere: false,
+        refuse: None,
     }
 }
 
