@@ -397,7 +397,8 @@ fn group_binds(body: &Value) -> R<Option<Vec<String>>> {
     Ok(Some(out))
 }
 
-/// Native view and MDX view type casts in a path (their names in `compat`).
+/// Native view and MDX view type casts in a path (a segment `compat` takes
+/// its qualifier off).
 pub(super) fn view_type_cast(seg: &str) -> Option<&'static str> {
     match crate::compat::unqualify(seg)?.as_str() {
         "nativeview" => Some("NativeView"),

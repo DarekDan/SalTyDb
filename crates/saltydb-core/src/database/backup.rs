@@ -271,31 +271,24 @@ fn check_target(dir: &Path, to: &Path) -> Result<()> {
     let full = |p: &Path| -> PathBuf {
         let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
         // (The folder and the folders above it may not exist yet: the real
-        // path of the nearest that does, and the rest after it, `..` taken
-        // back. On Windows a real path is written `\\?\` first: one not
-        // made real does not compare with it.)
-        let mut base = p.as_path();
-        let mut rest = Vec::new();
-        let real = loop {
-            if let Ok(real) = base.canonicalize() {
-                break real;
-            }
-            match (base.parent(), base.file_name()) {
-                (Some(up), Some(name)) => {
-                    rest.push(name.to_os_string());
-                    base = up;
-                }
-                _ => return p,
-            }
+        // path of the longest start of it that does, and the rest after it,
+        // each `..` taking a folder back. On Windows a real path is written
+        // `\\?\` first: one not made real does not compare with it.)
+        let parts: Vec<std::path::Component> = p.components().collect();
+        let Some((real, kept)) = (0..=parts.len()).rev().find_map(|n| {
+            let start: PathBuf = parts[..n].iter().collect();
+            (n > 0).then(|| start.canonicalize().ok()).flatten().map(|real| (real, n))
+        }) else {
+            return p.clone();
         };
         let mut out = real;
-        for name in rest.iter().rev() {
-            match Path::new(name).components().next() {
-                Some(std::path::Component::ParentDir) => {
+        for &part in &parts[kept..] {
+            match part {
+                std::path::Component::ParentDir => {
                     out.pop();
                 }
-                Some(std::path::Component::CurDir) => {}
-                _ => out.push(name),
+                std::path::Component::CurDir => {}
+                other => out.push(other),
             }
         }
         out
