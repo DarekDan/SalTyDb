@@ -663,7 +663,8 @@ fn forget_name_in(
         }
         out.sync_all()?;
         drop(out);
-        std::fs::rename(&made, &file)?;
+        // (A file a scanner or a backup agent holds a moment is waited out.)
+        saltydb_core::wal::rename_over(&made, &file)?;
     }
     Ok((changed, left))
 }
@@ -682,6 +683,34 @@ fn replace_text(text: &str, name: &str, stand_in: &str) -> Option<String> {
 #[cfg(test)]
 mod message_tests {
     use super::*;
+
+    /// A file of the event log another program holds for a moment is
+    /// rewritten once it is let go, not refused.
+    #[test]
+    fn a_name_is_replaced_in_an_event_log_held_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("saltydb-events.ndjson.2026-12-01");
+        std::fs::write(&file, "{\"fields\":{\"user\":\"ann\"}}\n").unwrap();
+        std::fs::write(dir.path().join("saltydb-events.ndjson.2026-12-02"), "").unwrap();
+        // (Held a moment without leave to replace it, as a scanner or a
+        // backup agent holds a file on Windows; elsewhere a held file is
+        // replaced at once.)
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap()
+        };
+        #[cfg(not(windows))]
+        let held = std::fs::File::open(&file).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let (changed, _) = forget_name_in(dir.path(), "ann", "erased-1").unwrap();
+        holder.join().unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"fields\":{\"user\":\"erased-1\"}}\n");
+    }
 
     /// A name is replaced in every file of the event log but the one being
     /// written, in a line's text values (a field, the message) or in a line

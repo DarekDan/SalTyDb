@@ -74,9 +74,10 @@ fn blob_root(db: &Database) -> PathBuf {
     cfg.processes.file_directory.clone().unwrap_or_else(|| cfg.storage.data_directory.clone())
 }
 
-/// An upload received into `received` becomes the document's file.
+/// An upload received into `received` becomes the document's file (one
+/// a reader holds a moment is waited out).
 fn put_in_place(received: &Path, path: &Path) -> R<()> {
-    std::fs::rename(received, path).map_err(|e| Reply::error(500, "500", e.to_string()))
+    saltydb_core::wal::rename_over(received, path).map_err(|e| Reply::error(500, "500", e.to_string()))
 }
 
 fn document_json(id: &str, meta: &std::fs::Metadata) -> Value {
@@ -231,5 +232,37 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             }
         }
         _ => Err(Reply::error(405, "278", format!("This resource does not take {method} requests."))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An upload takes the place of a document another program holds for a
+    /// moment (a reader, a scanner) once it is let go, not refused.
+    #[test]
+    fn an_upload_replaces_a_document_held_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (received, path) = (dir.path().join(".upload.part"), dir.path().join("report.txt"));
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&received, b"new").unwrap();
+        // (Held a moment without leave to replace it, as a scanner or a
+        // backup agent holds a file on Windows; elsewhere a held file is
+        // replaced at once.)
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap()
+        };
+        #[cfg(not(windows))]
+        let held = std::fs::File::open(&path).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        assert!(put_in_place(&received, &path).is_ok());
+        holder.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 }
