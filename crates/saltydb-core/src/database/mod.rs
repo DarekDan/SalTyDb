@@ -168,8 +168,8 @@ pub struct DatabaseSource<'a> {
 
 impl crate::spread::SpreadSource for DatabaseSource<'_> {
     fn value(&self, cube: &Cube, coords: &[ElementId]) -> Result<f64> {
-        let v = self.db.read_cells(self.model, cube, Places::one(coords))?.pop();
-        Ok(v.and_then(|v| v.as_number()).unwrap_or(0.0))
+        let v = self.db.read_one(self.model, cube, coords)?;
+        Ok(v.as_number().unwrap_or(0.0))
     }
 
     fn leaves(&self, cube: &Cube, under: &[ElementId]) -> Result<Vec<(Vec<ElementId>, f64)>> {
@@ -256,9 +256,7 @@ impl Database {
 
 impl crate::mdx::CellSource for Database {
     fn read_cell(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.routed(|| self.read_cells(model, cube, Places::one(coords)))?
-            .pop()
-            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
+        self.routed(|| self.read_one(model, cube, coords))
     }
 
     fn read_cells(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
@@ -297,9 +295,7 @@ impl crate::mdx::CellSource for Database {
 
 impl crate::rules::CellRouter for Database {
     fn read(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        self.read_cells(model, cube, Places::one(coords))?
-            .pop()
-            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
+        self.read_one(model, cube, coords)
     }
 
     fn read_many(&self, model: &Model, cube: &Cube, coords: Places) -> Result<Vec<CellValue>> {
@@ -1263,6 +1259,22 @@ impl Database {
         self.refuse_if_unfinished(cube.shard())?;
         self.remote_reads.fetch_add(1, Ordering::Relaxed);
         remote.expect("checked").read_cells(self.name(), cube.shard(), cube.name(), coords)
+    }
+
+    /// [`Self::read_cells`] of one cell. (Read here, as the one cell it is:
+    /// a block of places and a list of them borrowed were made for it, two
+    /// of the three allocations a cell an MDX query or a spreading reads
+    /// alone; the list of the one value read is still made.)
+    pub fn read_one(&self, model: &Model, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
+        if self.remote.read().is_none() || self.serves_reads(cube) {
+            return model
+                .read_many(cube, std::slice::from_ref(&coords))?
+                .pop()
+                .ok_or_else(|| Error::Remote("remote read returned no value".into()));
+        }
+        self.read_cells(model, cube, Places::one(coords))?
+            .pop()
+            .ok_or_else(|| Error::Remote("remote read returned no value".into()))
     }
 
     /// Reads cells of a cube this node does not serve as a sandbox shows

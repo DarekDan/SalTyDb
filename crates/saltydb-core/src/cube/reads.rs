@@ -37,10 +37,33 @@ impl Cube {
     /// text: 0 or the empty text where nothing is stored. Under the cube's
     /// commit lock, what a write about to be applied replaces.
     pub fn stored_now(&self, coords: &[ElementId], text: bool) -> CellValue {
+        #[cfg(test)]
+        STORED_NOW_READS.with(|n| n.set(n.get() + 1));
         match text {
             true => CellValue::String(self.with_view(None, |v| v.get_text(coords).to_string())),
             false => CellValue::Number(self.with_view(None, |v| v.get_number(coords))),
         }
+    }
+
+    /// [`Self::stored_now`] of the cells of an overlay, numbers then texts
+    /// (as `Overlay::numbers` and `Overlay::texts` give them), the cells'
+    /// lock taken once for each `STORED_NOW_PART` of them.
+    pub(crate) fn stored_now_of(&self, cells: &crate::store::Overlay) -> (Vec<f64>, Vec<String>) {
+        #[cfg(test)]
+        STORED_NOW_READS.with(|n| n.set(n.get() + cells.len() as u64));
+        let mut numbers = Vec::with_capacity(cells.len());
+        let mut keys = cells.numbers().map(|(k, _)| k).peekable();
+        while keys.peek().is_some() {
+            self.with_view(None, |v| numbers.extend(keys.by_ref().take(STORED_NOW_PART).map(|k| v.get_number(k))));
+        }
+        let mut texts = Vec::new();
+        let mut keys = cells.texts().map(|(k, _)| k).peekable();
+        while keys.peek().is_some() {
+            self.with_view(None, |v| {
+                texts.extend(keys.by_ref().take(STORED_NOW_PART).map(|k| v.get_text(k).to_string()))
+            });
+        }
+        (numbers, texts)
     }
 
     pub fn read(&self, dims: &[Arc<Dimension>], coords: &[ElementId], model_generation: u64) -> CellValue {

@@ -115,6 +115,17 @@ pub struct Cube {
     kept_cost_ns: AtomicU64,
 }
 
+/// Cells read under one hold of a cube's cells' lock by
+/// [`Cube::stored_now_of`] (a writer of the store waits for no more).
+const STORED_NOW_PART: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Cells this thread read with `Cube::stored_now` and
+    /// `Cube::stored_now_of` (the tests: how often each is read).
+    pub(crate) static STORED_NOW_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     /// The time reads inside the read under way on this thread have taken
     /// (see [`Charging`]).

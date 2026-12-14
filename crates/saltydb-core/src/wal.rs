@@ -855,13 +855,7 @@ impl Wal {
                 self.bytes_since_checkpoint.fetch_add(len, Ordering::Relaxed);
                 self.flushed_lsn.store(last, Ordering::Release);
                 self.written_lsn.store(last, Ordering::SeqCst);
-                // (The writer about to sync waits for this one: see
-                // `gather`.)
-                let until = self.gather_until.load(Ordering::SeqCst);
-                if until != 0 && last >= until {
-                    let _held = self.gather_lock.lock();
-                    self.gathered.notify_one();
-                }
+                self.wake_gatherer(last);
                 Ok(())
             }
             Err(e) => {
@@ -874,6 +868,16 @@ impl Wal {
                 self.epoch.fetch_add(1, Ordering::AcqRel);
                 Err(e)
             }
+        }
+    }
+
+    /// Wakes the writer about to sync when it waits for records up to
+    /// `last` at most (see `gather`), `written_lsn` stored before.
+    fn wake_gatherer(&self, last: u64) {
+        let until = self.gather_until.load(Ordering::SeqCst);
+        if until != 0 && last >= until {
+            let _held = self.gather_lock.lock();
+            self.gathered.notify_one();
         }
     }
 
@@ -926,8 +930,11 @@ impl Wal {
         self.roll(&mut segment, next)?;
         let mut inner = self.inner.lock();
         inner.next_lsn = next;
-        self.written_lsn.store(next - 1, Ordering::Relaxed);
         self.flushed_lsn.store(next - 1, Ordering::Release);
+        self.written_lsn.store(next - 1, Ordering::SeqCst);
+        // (A writer about to sync that waits for records the restart moved
+        // the log past slept out its whole wait.)
+        self.wake_gatherer(next - 1);
         Ok(())
     }
 
@@ -1483,6 +1490,28 @@ mod tests {
         assert_eq!(wal.wait_written(3, 2, std::time::Duration::from_millis(30)), 0);
         assert!(began.elapsed() >= std::time::Duration::from_millis(30));
         assert_eq!(wal.gather_until.load(Ordering::SeqCst), 0);
+    }
+
+    /// A restart of the log past the records a writer about to sync waits
+    /// for wakes it (it slept out its whole wait).
+    #[test]
+    fn a_sync_waiting_for_writers_is_woken_by_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), 1, SyncMode::Always, 16 * 1024).unwrap();
+        let long = std::time::Duration::from_secs(20);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                let began = std::time::Instant::now();
+                (wal.wait_written(0, 3, long), began.elapsed())
+            });
+            while wal.gather_until.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            wal.restart_at(11).unwrap();
+            let (written, took) = waiting.join().unwrap();
+            assert_eq!(written, 10);
+            assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        });
     }
 
     /// Writers share the writes to the file. Where one fails, every record

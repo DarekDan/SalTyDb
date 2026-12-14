@@ -23,7 +23,9 @@ All data lives in memory. Durability comes from **transaction logs** plus period
   them in its log record (a record is encoded whole, and read back whole on replay) but in a file
   beside the log, in frames of 262,144 cells,
   `cells-<transaction>.spill`, written and synced before the record that names it is
-  appended. Recovery applies the file where the record stands; a checkpoint that covers the
+  appended, and before the commit takes the database's gate and its cubes' commit locks (other
+  writers and readers go on meanwhile); with `Engine.LogOldValues` the old values go into each
+  frame beside the cells, so that file is written under the locks. Recovery applies the file where the record stands; a checkpoint that covers the
   record removes the file, and a file no record names (its transaction never committed) is
   removed when the database opens. A file a record names that is missing or damaged stops
   the database from opening, as a damaged log segment before the last does.
