@@ -2067,3 +2067,32 @@ fn a_run_loaded_from_frames_keeps_no_room() {
         assert_eq!(t.get_number(&cell(i)), (i % 97 + 1) as f64);
     }
 }
+
+/// A loader of a store whose keys are not packed (ids past 128 bits
+/// together) holds the cells' ids one after another, not a boxed key a
+/// cell (memory audit 27), and makes one run of them in key order, a later
+/// cell of a key winning.
+#[test]
+fn a_wide_loader_holds_ids_flat_and_keeps_the_later_cell() {
+    let caps = [1usize << 30; 5];
+    let mut l = CellStore::loader(5, &caps);
+    let key = |i: u32| [i % 7, 1 << 29, i, 3, i / 3];
+    for i in (0..3000u32).rev() {
+        l.push_number(&key(i), f64::from(i) + 0.5);
+    }
+    l.push_number(&key(17), 99.0);
+    l.push_number(&key(2999), 98.0);
+    assert_eq!((l.wide.len(), l.wide_values.len()), (3002 * 5, 3002));
+    let s = l.finish();
+    assert!(!s.is_narrow());
+    assert_eq!(s.run_lengths(), vec![3000]);
+    assert_eq!(s.numeric_len(), 3000);
+    assert_eq!(s.get_number(&key(17)), 99.0);
+    assert_eq!(s.get_number(&key(2999)), 98.0);
+    assert_eq!(s.get_number(&key(5)), 5.5);
+    let mut last: Option<Vec<ElementId>> = None;
+    s.for_each_number(|k, _| {
+        assert!(last.as_deref().is_none_or(|l| l < k), "in key order");
+        last = Some(k.to_vec());
+    });
+}

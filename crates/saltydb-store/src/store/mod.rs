@@ -586,6 +586,7 @@ impl CellStore {
             builder: None,
             built: Vec::new(),
             wide: Vec::new(),
+            wide_values: Vec::new(),
             misfits: Vec::new(),
             loaded: Vec::new(),
             loaded_live: None,

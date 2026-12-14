@@ -396,7 +396,11 @@ pub struct Loader {
     /// The run being built, and runs finished before it (oldest first).
     pub(super) builder: Option<RunBuilder>,
     pub(super) built: Vec<Run>,
-    pub(super) wide: Vec<(Box<[ElementId]>, f64)>,
+    /// Cells of a store without packed keys: their ids one after another,
+    /// and their values (a boxed key a cell, 16 bytes beside it and an
+    /// allocation of its own: memory audit 27).
+    pub(super) wide: Vec<ElementId>,
+    pub(super) wide_values: Vec<f64>,
     /// Cells outside the layout (written normally at the end).
     pub(super) misfits: Vec<(Box<[ElementId]>, f64)>,
     /// Runs loaded from frames (oldest first), and the store's live cell
@@ -530,7 +534,10 @@ impl Loader {
                 }
             }
             Some(_) => self.misfits.push((coords.into(), value)),
-            None => self.wide.push((coords.into(), value)),
+            None => {
+                self.wide.extend_from_slice(coords);
+                self.wide_values.push(value);
+            }
         }
     }
 
@@ -638,20 +645,26 @@ impl Loader {
             return self.store;
         }
         let run = {
-            let mut v = std::mem::take(&mut self.wide);
-            v.sort_by(|a, b| a.0.cmp(&b.0));
-            v.dedup_by(|later, earlier| {
-                let same = later.0 == earlier.0;
+            // The cells in key order by their places (a later one of a key
+            // wins), then their ids and values taken in that order.
+            let (ids, values) = (std::mem::take(&mut self.wide), std::mem::take(&mut self.wide_values));
+            let arity = self.store.arity.max(1);
+            let key = |i: u32| &ids[i as usize * arity..(i as usize + 1) * arity];
+            let mut order: Vec<u32> = (0..values.len() as u32).collect();
+            order.sort_by(|&a, &b| key(a).cmp(key(b)).then(a.cmp(&b)));
+            order.dedup_by(|later, earlier| {
+                let same = key(*later) == key(*earlier);
                 if same {
-                    earlier.1 = later.1;
+                    *earlier = *later;
                 }
                 same
             });
-            let mut flat = Vec::with_capacity(v.len() * self.store.arity);
-            for (k, _) in &v {
-                flat.extend_from_slice(k);
+            let mut flat = Vec::with_capacity(order.len() * self.store.arity);
+            for &i in &order {
+                flat.extend_from_slice(key(i));
             }
-            Run::new(RunKeys::Wide(self.store.arity, flat), v.iter().map(|(_, x)| *x).collect(), Vec::new())
+            let kept: Vec<f64> = order.iter().map(|&i| values[i as usize]).collect();
+            Run::new(RunKeys::Wide(self.store.arity, flat), kept, Vec::new())
         };
         self.store.numeric += run.len();
         if !run.is_empty() {
