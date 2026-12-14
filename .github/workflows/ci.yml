@@ -43,6 +43,11 @@ jobs:
       - run: rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal && rustup default ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --no-fail-fast
+      # The release pipeline on a Linux host (releases are cut on Windows):
+      # the server the tests built packaged, verified and started, nothing
+      # built in release mode, tagged or published (a few seconds).
+      - if: runner.os == 'Linux'
+        run: cargo build -p saltydb-server --locked && pwsh tools/release.ps1 -DryRun -BinDir target/debug -Out target/release-check
 
   # What Cargo.toml declares as the Rust version is the one the jobs use.
   declared:

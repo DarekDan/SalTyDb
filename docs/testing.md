@@ -43,6 +43,11 @@ wsl.exe -d Ubuntu-24.04 -- bash tools/linux/test.sh
 
 Linux builds need `build-essential` and a Rust toolchain (TLS is rustls: no OpenSSL).
 
+Releases are cut on Windows. The CI's Linux job checks the release pipeline's Linux paths on
+every push: `pwsh tools/release.ps1 -DryRun -BinDir target/debug` packages the server its
+tests built, verifies the archive, starts the packaged server and checksums it; nothing is
+built in release mode, tagged, pushed or published.
+
 ## Work counters
 
 `crates/saltydb-core/tests/work_counters.rs` runs a few small rule models (below every size
