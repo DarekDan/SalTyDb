@@ -58,9 +58,9 @@ user it was made for (see [Application tokens](#application-tokens)).
 * **Re-authentication** (`Security.ReauthMinutes`, off by default): a session whose user gave
   their credentials longer ago than that many minutes may not create, change or delete users
   and groups (a user's own password and name included), change memberships, make application
-  tokens, write the cells or the rules of control cubes or delete one (`}ClientGroups`, `}CubeSecurity`,
-  `}ElementSecurity_*`, `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are
-  not guarded), take a backup or a purge, add, remove or rebalance cluster nodes, or
+  tokens, change the elements of `}Clients` or `}Groups`, write the cells or the rules of
+  control cubes or delete one (`}ClientGroups`, `}CubeSecurity`, `}ElementSecurity_*`,
+  `}CellSecurity_*`, `}ClientProperties` and the like; attribute cubes are not guarded), take a backup or a purge, add, remove or rebalance cluster nodes, or
   `PATCH ActiveConfiguration`. It is answered `401` with a `WWW-Authenticate` challenge; the
   same request with the credentials sent again (`Authorization` beside the cookie) is let
   through and counts as giving them from then on. A session opened by credentials counts as

@@ -4211,6 +4211,8 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             ("POST", "saltydb.Backup", json!({})),
             ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
             ("DELETE", "Users('ana')", Value::Null),
+            // (A group's element deleted: the group goes with its memberships.)
+            ("DELETE", "Dimensions('%7DGroups')/Hierarchies('%7DGroups')/Elements('DataAdmin')", Value::Null),
             // (A control cube deleted: its memberships go as a clear takes them.)
             ("DELETE", "Cubes('%7DClientGroups')", Value::Null),
         ];
@@ -4238,6 +4240,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             "AddClient('cara');",
             "CellPutS('DataAdmin', '}ClientGroups', 'ana', 'DataAdmin');",
             "AssignClientToGroup('ana', 'DataAdmin');",
+            "DimensionElementDelete('}Groups', 'DataAdmin');",
         ] {
             let a =
                 with_session("POST", "ExecuteProcessWithReturn", json!({ "Process": { "PrologProcedure": prolog } }));
@@ -4250,6 +4253,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         );
         assert!(a.status < 300 && !a.text.contains("Aborted"), "{} {}", a.status, a.text);
         assert_eq!(send(&base, "GET", "Users('cara')", &[("Authorization", &admin)], Value::Null).status, 404);
+        assert_eq!(send(&base, "GET", "Groups('DataAdmin')", &[("Authorization", &admin)], Value::Null).status, 200);
         // Nothing of it took.
         let v = send(&base, "GET", "Users('ana')?$expand=Groups", &[("Authorization", &admin)], Value::Null).json();
         assert_eq!(v["Enabled"], true, "{v}");

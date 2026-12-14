@@ -424,9 +424,9 @@ pub(crate) fn sign_in_again_reply(message: String) -> Reply {
 }
 
 /// The changes `Security.ReauthMinutes` guards: users, groups and their
-/// memberships, application tokens made, and the cells of the control
-/// cubes (rights, memberships, client properties), the attribute cubes
-/// excepted.
+/// memberships (the elements of `}Clients` and `}Groups` included),
+/// application tokens made, and the cells of the control cubes (rights,
+/// memberships, client properties), the attribute cubes excepted.
 pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
     match op {
         Op::CreateUser { .. }
@@ -445,6 +445,19 @@ pub(crate) fn needs_fresh_sign_in(op: &Op) -> bool {
         // (Deleted, a control cube's rights and memberships go as a clear
         // takes them.)
         | Op::DeleteCube { name: cube } => cube.starts_with('}') && !cube.starts_with(ATTRIBUTES_PREFIX),
+        // (The elements of `}Clients` and `}Groups` are the users and the
+        // groups: one deleted takes the user's or the group's memberships
+        // with it, as `DeleteGroup` does.)
+        Op::DeleteDimension { name: dimension }
+        | Op::DeleteHierarchy { dimension, .. }
+        | Op::AddElement { dimension, .. }
+        | Op::DeleteElement { dimension, .. }
+        | Op::DetachElement { dimension, .. }
+        | Op::ReleaseElements { dimension }
+        | Op::ReplaceHierarchy { dimension, .. } => {
+            use saltydb_core::security::{CLIENTS, GROUPS};
+            [CLIENTS, GROUPS].iter().any(|d| d.eq_ignore_ascii_case(dimension))
+        }
         Op::Addressed { op, .. } => needs_fresh_sign_in(op),
         _ => false,
     }
