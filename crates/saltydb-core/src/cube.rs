@@ -794,10 +794,12 @@ impl Cube {
     /// Passes the cube from owner `from` to `to`, for `lease`, if `from`
     /// owns it still (its lease not run out): a transaction that commits
     /// and goes on, owning the cube at the leader of its shard on another
-    /// node.
+    /// node. Passed already (the request made again, its answer lost):
+    /// kept for `to`.
     pub(crate) fn pass_owner(&self, from: u64, to: u64, lease: Option<std::time::Duration>) -> bool {
         let mut owner = self.owner.lock();
-        if from == 0 || Self::live_owner(&owner) != from {
+        let live = Self::live_owner(&owner);
+        if from == 0 || to == 0 || (live != from && live != to) {
             return false;
         }
         *owner = (to, lease.map(|l| std::time::Instant::now() + l));

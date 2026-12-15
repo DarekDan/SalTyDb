@@ -978,14 +978,15 @@ impl Remote for Led {
 /// A transaction that took a cube while its node led the cube's shard
 /// keeps it after another node has come to lead the shard: its node
 /// renews the ownership the new leader took up. (Nothing renewed it: the
-/// new leader held it for one lease, a second as configured here, and then
+/// new leader held it for what it was told was left of the lease, and then
 /// let another writer take the cube while the transaction still read and
-/// wrote it.)
+/// wrote it.) One round of renewals is made here, with leases of a minute:
+/// the database's own rounds come every five seconds.
 #[test]
 fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     let dir = tempfile::tempdir().unwrap();
     let db = region_with(dir.path(), true, |c| {
-        c.engine.lock_lease_seconds = 1;
+        c.engine.lock_lease_seconds = 60;
         c.engine.lock_wait_seconds = 1;
     });
     let led = Led::of(&db, true);
@@ -993,12 +994,14 @@ fn a_cube_taken_by_the_leader_stays_owned_once_another_node_leads() {
     let id = t.id();
     t.lock_cube("Sales").unwrap();
     assert_eq!(owner_of(&db, "Sales"), Some(id));
-    // Another node leads the shard, and took the ownership up for a lease.
+    // Another node leads the shard, and took the ownership up for what
+    // was left of its lease.
     led.leads.store(false, Ordering::Release);
     let c = db.model().cube("Sales").unwrap().clone();
     c.release_owner(id);
-    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 1_000)], ended: vec![] });
-    std::thread::sleep(Duration::from_millis(2_500));
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 300)], ended: vec![] });
+    db.renew_leases();
+    std::thread::sleep(Duration::from_millis(500));
     let mut other = db.begin();
     let taken = other.lock_cube("Sales");
     assert!(
@@ -1094,4 +1097,24 @@ fn a_cube_taken_by_the_leader_passes_to_the_heir_at_the_node_that_leads_since() 
     assert_eq!(owner_of(&db, "Sales"), Some(heir));
     drop(t);
     assert_eq!(owner_of(&db, "Sales"), None);
+}
+
+/// A cube passed on at the leader of its shard, asked again (the answer
+/// to the first was lost, and the request is made again): passed, and
+/// kept for the heir. (Refused, the transaction that went on did not know
+/// it owned the cube there and renewed nothing, and every writer of the
+/// cube waited out the lease.) Not passed for a transaction that never
+/// owned it.
+#[test]
+fn a_cube_passed_on_twice_stays_with_the_heir() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let c = db.model().cube("Sales").unwrap().clone();
+    let lease = Duration::from_secs(15);
+    db.own_cube(&c, 7, Duration::from_secs(1), Some(lease)).unwrap();
+    db.transfer_cube(&c, 7, 8, lease).unwrap();
+    db.transfer_cube(&c, 7, 8, lease).unwrap();
+    assert_eq!(owner_of(&db, "Sales"), Some(8));
+    assert!(db.transfer_cube(&c, 9, 10, lease).is_err());
+    assert_eq!(owner_of(&db, "Sales"), Some(8));
 }

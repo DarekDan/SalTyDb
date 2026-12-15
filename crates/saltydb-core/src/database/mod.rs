@@ -2400,23 +2400,7 @@ fn spawn_lease_renewal(db: Weak<Database>) {
             return;
         }
         let lease = Duration::from_secs(db.config.engine.lock_lease_seconds.max(1));
-        let mut owned = db.owned_elsewhere.lock().clone();
-        let here = db.owned_here.lock().clone();
-        if let Some(r) = db.remote.read().clone().filter(|_| !owned.is_empty() || !here.is_empty()) {
-            owned.extend(here.into_iter().filter(|(_, _, shard)| !r.leads_shard(db.name(), *shard)));
-            // (Another owner by now, or no leader: nothing to renew.) A
-            // few at a time: each renewal is a round trip to the cube's
-            // leader, and a transaction over many cubes of other nodes must
-            // have them all renewed well within a lease.
-            for some in owned.chunks(8) {
-                std::thread::scope(|s| {
-                    for (tx, cube, shard) in some {
-                        let (r, db) = (&r, &db);
-                        s.spawn(move || db.renew_at_leader(&**r, *tx, cube, *shard, lease));
-                    }
-                });
-            }
-        }
+        db.renew_leases();
         let pause = (lease / 5).clamp(Duration::from_millis(200), Duration::from_secs(5));
         drop(db);
         std::thread::sleep(pause);

@@ -140,6 +140,29 @@ impl Database {
         }
     }
 
+    /// One round of `spawn_lease_renewal`: renews the cubes this node's
+    /// transactions own at the leaders of their shards, and those taken in
+    /// this node's copy of a shard another node leads by now.
+    pub(super) fn renew_leases(&self) {
+        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
+        let mut owned = self.owned_elsewhere.lock().clone();
+        let here = self.owned_here.lock().clone();
+        let Some(r) = self.remote.read().clone().filter(|_| !owned.is_empty() || !here.is_empty()) else { return };
+        owned.extend(here.into_iter().filter(|(_, _, shard)| !r.leads_shard(self.name(), *shard)));
+        // (Another owner by now, or no leader: nothing to renew.) A few at
+        // a time: each renewal is a round trip to the cube's leader, and a
+        // transaction over many cubes of other nodes must have them all
+        // renewed well within a lease.
+        for some in owned.chunks(8) {
+            std::thread::scope(|s| {
+                for (tx, cube, shard) in some {
+                    let r = &r;
+                    s.spawn(move || self.renew_at_leader(&**r, *tx, cube, *shard, lease));
+                }
+            });
+        }
+    }
+
     /// Renews the lease of a cube a transaction of this node owns at the
     /// leader of the cube's shard (see `spawn_lease_renewal`), if it owns
     /// it there still. Not taken again where the leader has no owner for it
