@@ -2176,6 +2176,10 @@ impl Remote for Cluster {
         Ok(())
     }
 
+    fn leads_shard(&self, database: &str, shard: u32) -> bool {
+        self.raft(database, Some(shard)).is_some_and(|raft| self.is_leader(&raft))
+    }
+
     fn serves_reads(&self, database: &str, shard: u32) -> bool {
         let group = Some(shard);
         let Some(raft) = self.raft(database, group) else { return false };

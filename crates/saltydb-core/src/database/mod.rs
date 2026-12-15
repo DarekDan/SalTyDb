@@ -144,6 +144,12 @@ pub trait Remote: Send + Sync {
     }
     /// Whether this node serves reads of a shard (it leads the shard group).
     fn serves_reads(&self, database: &str, shard: u32) -> bool;
+    /// Whether this node leads a shard group as far as it knows, at once
+    /// (`serves_reads` also waits a moment for a majority to acknowledge
+    /// the leader).
+    fn leads_shard(&self, database: &str, shard: u32) -> bool {
+        self.serves_reads(database, shard)
+    }
     /// Brings this node's catalog as far as its leader's (a moment at
     /// most): a run's cells a shard refused for a model change this node
     /// had yet to apply are resolved again on it.

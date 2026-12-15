@@ -656,10 +656,12 @@ fn a_run_on_a_node_behind_the_catalog_drops_the_cells_another_node_changed() {
 
 /// The leader of shard 0 on another node, as the node a transaction runs
 /// on sees it: the owner it has for the cube, and the cubes it was told
-/// are given up. `leads`: whether this node leads the shard itself.
+/// are given up. `leads`: whether this node leads the shard itself;
+/// `lapsed`: whether its lease for reads has run out meanwhile.
 struct Elsewhere {
     node: OneNode,
     leads: AtomicBool,
+    lapsed: AtomicBool,
     owner: parking_lot::Mutex<u64>,
     given_up: parking_lot::Mutex<Vec<(String, u64)>>,
 }
@@ -669,6 +671,7 @@ impl Elsewhere {
         let elsewhere = Arc::new(Elsewhere {
             node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(db)) },
             leads: AtomicBool::new(leads),
+            lapsed: AtomicBool::new(false),
             owner: parking_lot::Mutex::new(0),
             given_up: parking_lot::Mutex::new(Vec::new()),
         });
@@ -713,6 +716,9 @@ impl Remote for Elsewhere {
         self.node.read_cells(d, s, c, x)
     }
     fn serves_reads(&self, _: &str, _: u32) -> bool {
+        self.leads.load(Ordering::Acquire) && !self.lapsed.load(Ordering::Acquire)
+    }
+    fn leads_shard(&self, _: &str, _: u32) -> bool {
         self.leads.load(Ordering::Acquire)
     }
     fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
@@ -857,4 +863,25 @@ fn ended_transactions_are_forgotten_without_a_change_of_leader() {
     db.ended_elsewhere.lock().push_back((long_ago, 1));
     db.owner_ended(2);
     assert_eq!(db.ended_elsewhere.lock().iter().map(|(_, tx)| *tx).collect::<Vec<_>>(), vec![2]);
+}
+
+/// A transaction that took a cube on the node that leads the cube's shard,
+/// and ends while the node still leads it with its lease for reads run
+/// out (a heartbeat late under load), tells no other node: the cube was
+/// given up where it is owned. (Asked whether the node serves reads, the
+/// end of every such transaction waited up to 600 ms a cube for a majority
+/// to acknowledge the leader, and then sent the node itself the cube's
+/// release.)
+#[test]
+fn a_cube_given_up_by_the_leader_with_its_read_lease_run_out_is_told_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let elsewhere = Elsewhere::of(&db, true);
+    let mut t = db.begin();
+    t.lock_cube("Sales").unwrap();
+    elsewhere.lapsed.store(true, Ordering::Release);
+    drop(t);
+    assert_eq!(owner_of(&db, "Sales"), None);
+    assert_eq!(*elsewhere.given_up.lock(), vec![]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners::default());
 }

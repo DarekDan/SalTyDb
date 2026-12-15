@@ -1569,7 +1569,7 @@ impl Drop for Transaction<'_> {
             let model = self.db.model();
             for c in released {
                 let data = c.attribute_dimension().is_none() && !c.name().starts_with('}');
-                if data && model.cube(c.name()).is_ok() && !r.serves_reads(self.db.name(), c.shard()) {
+                if data && model.cube(c.name()).is_ok() && !r.leads_shard(self.db.name(), c.shard()) {
                     told = true;
                     let _ = r.unlock_cube(self.db.name(), c.shard(), c.name(), self.id);
                 }
