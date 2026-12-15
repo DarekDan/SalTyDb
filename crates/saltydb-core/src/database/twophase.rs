@@ -369,13 +369,20 @@ impl Database {
                 }
             }
         }
-        // Aborted with exactly the shards that said they prepared (one
-        // that failed is left to its leader, which follows the decision).
+        // Aborted at every shard a prepare was sent to: one whose answer was
+        // lost may have prepared all the same (its leader stopped with the
+        // entry taken by a majority), and the decision names it so that its
+        // next leader finds it and finishes it. (Named only where it said it
+        // had prepared, a prepare whose answer was lost was held at its shard
+        // until the resolver came to it, every owner of its cubes waiting;
+        // and with every answer lost, no abort was recorded at all.) An abort
+        // where nothing was prepared does nothing.
         let prepared: Vec<u32> = answers.iter().filter(|(_, a)| a.is_ok()).map(|(shard, _)| *shard).collect();
+        let unsure: Vec<u32> = answers.iter().filter(|(_, a)| a.is_err()).map(|(shard, _)| *shard).collect();
         let prepared_at: BTreeMap<u32, u64> =
             answers.iter().filter_map(|(shard, a)| a.as_ref().ok().map(|r| (*shard, r.lsn))).collect();
         if let Some((_, Err(e))) = answers.into_iter().find(|(_, a)| a.is_err()) {
-            self.abort_two_phase(&*remote, &txid, &prepared);
+            self.abort_two_phase(&remote, &txid, &prepared, &unsure);
             return Err(e);
         }
         let mut decide = catalog;
@@ -395,7 +402,7 @@ impl Database {
             Err(e) => {
                 let unknown = matches!(e, Error::Cluster { sent: true, .. });
                 let committed = (unknown && self.decision_within(&txid, DECISION_READ_BACK) == Some(true))
-                    || self.abort_two_phase(&*remote, &txid, &prepared);
+                    || self.abort_two_phase(&remote, &txid, &prepared, &[]);
                 if !committed {
                     return Err(e);
                 }
@@ -450,26 +457,46 @@ impl Database {
         }
     }
 
-    /// Records an abort decision, then drops the prepared writes. Without a
-    /// recorded decision the shards are left to their leaders. `true` when
-    /// the transaction turns out to be committed: the abort was refused
-    /// because the decision to commit stands.
-    fn abort_two_phase(&self, remote: &dyn Remote, txid: &str, prepared: &[u32]) -> bool {
-        if prepared.is_empty() {
+    /// Records an abort decision naming the shards that `prepared` and those
+    /// whose prepare may have been taken without an answer (`unsure`), then
+    /// drops the prepared writes at all of them: at `prepared` before this
+    /// returns, at `unsure` from a thread of its own (their leader may be
+    /// gone, and the next one is a while coming: the failed transaction is
+    /// not held up for it; the decision names them, and their next leader
+    /// finishes them if this does not get there). Without a recorded
+    /// decision the shards are left to their leaders. `true` when the
+    /// transaction turns out to be committed: the abort was refused because
+    /// the decision to commit stands.
+    fn abort_two_phase(&self, remote: &Arc<dyn Remote>, txid: &str, prepared: &[u32], unsure: &[u32]) -> bool {
+        let mut named: Vec<u32> = prepared.iter().chain(unsure).copied().collect();
+        named.sort_unstable();
+        named.dedup();
+        if named.is_empty() {
             return false;
         }
-        match remote.execute(
-            self.name(),
-            None,
-            vec![Op::DecideTx { txid: txid.into(), commit: false, shards: prepared.to_vec() }],
-        ) {
+        match remote.execute(self.name(), None, vec![Op::DecideTx { txid: txid.into(), commit: false, shards: named }])
+        {
             Ok(_) => {
-                for shard in prepared {
-                    let _ = remote.execute(
-                        self.name(),
-                        Some(*shard),
-                        vec![Op::AbortTx { txid: txid.into(), shard: *shard }],
-                    );
+                for &shard in prepared {
+                    let op = vec![Op::AbortTx { txid: txid.into(), shard }];
+                    if let Err(e) = remote.execute(self.name(), Some(shard), op) {
+                        tracing::info!(%txid, shard, error = %e, "two-phase commit: abort left to the shard's leader");
+                    }
+                }
+                let later: Vec<u32> = unsure.iter().filter(|s| !prepared.contains(s)).copied().collect();
+                if !later.is_empty() {
+                    let (remote, db, id) = (remote.clone(), self.name().to_string(), txid.to_string());
+                    let started = std::thread::Builder::new().name("saltydb-abort-unsure".into()).spawn(move || {
+                        for shard in later {
+                            let op = vec![Op::AbortTx { txid: id.clone(), shard }];
+                            if let Err(e) = remote.execute(&db, Some(shard), op) {
+                                tracing::info!(txid = %id, shard, error = %e, "two-phase commit: abort left to the shard's leader");
+                            }
+                        }
+                    });
+                    if let Err(e) = started {
+                        tracing::warn!(%txid, error = %e, "two-phase commit: abort left to the shards' leaders");
+                    }
                 }
                 false
             }
@@ -661,6 +688,9 @@ mod tests {
         /// A shard whose leader refuses the prepare (another transaction
         /// owns a cube it writes).
         refuse: Option<u32>,
+        /// Shards whose prepare is taken and its answer lost (the leader
+        /// stopped with the entry taken by a majority).
+        lost: Vec<u32>,
         /// The transactions the shards' writes were sent for.
         holders: Mutex<Vec<u64>>,
     }
@@ -675,6 +705,10 @@ mod tests {
                 Op::AbortTx { .. } => "abort shard",
                 _ => "other",
             };
+            if what == "prepare" && shard.is_some_and(|s| self.lost.contains(&s)) {
+                self.seen.lock().push("prepare lost".into());
+                return Err(Error::Cluster { sent: true, message: "raft stopped".into() });
+            }
             if what == "prepare" && shard.is_some() && shard == self.refuse {
                 self.seen.lock().push("refused".into());
                 return Err(Error::LockTimeout("Sales".into()));
@@ -768,6 +802,7 @@ mod tests {
             shard_lsns: (1, Mutex::new(Some(1))),
             replica: false,
             refuse: None,
+            lost: Vec::new(),
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
@@ -800,8 +835,9 @@ mod tests {
     /// The shards of a two-phase transaction prepare for the transaction
     /// that commits (each leader holds the writes to the cubes' owners), and
     /// one that refuses fails the commit: no decision to commit is made, the
-    /// abort names the shard that prepared, which drops it, and nothing is
-    /// sent to the one that refused. (The prepares were sent for nobody: a
+    /// abort names both shards (the refusal is an answer like any other
+    /// failed one: an abort where nothing was prepared does nothing), and
+    /// both are sent it. (The prepares were sent for nobody: a
     /// commit over several groups wrote cubes other transactions owned.)
     #[test]
     fn a_shard_that_refuses_its_prepare_aborts_the_transaction_at_the_others() {
@@ -814,6 +850,7 @@ mod tests {
             shard_lsns: (1, Mutex::new(Some(1))),
             replica: false,
             refuse: Some(1),
+            lost: Vec::new(),
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
@@ -823,11 +860,115 @@ mod tests {
         let failed = db.run_two_phase(Vec::new(), shards);
         assert!(matches!(failed, Err(Error::LockTimeout(_))), "{failed:?}");
         assert_eq!(*remote.holders.lock(), [9, 9], "a prepare was sent for no transaction");
-        let mut seen = remote.seen.lock().clone();
-        seen.sort();
-        assert_eq!(seen, ["abort", "abort shard", "prepare", "refused"]);
+        let seen = aborts_sent(&remote, 2);
+        assert_eq!(seen, ["abort", "abort shard", "abort shard", "prepare", "refused"]);
         assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false]);
-        assert_eq!(db.model().awaiting.values().cloned().collect::<Vec<_>>(), [vec![0u32]]);
+        assert_eq!(db.model().awaiting.values().cloned().collect::<Vec<_>>(), [vec![0u32, 1]]);
+    }
+
+    /// What `remote` was sent, sorted, once `aborts` aborts reached shards
+    /// (some are sent from a thread of their own).
+    fn aborts_sent(remote: &AnswerLost, aborts: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut seen = remote.seen.lock().clone();
+            if seen.iter().filter(|s| *s == "abort shard").count() >= aborts || std::time::Instant::now() >= deadline {
+                seen.sort();
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A two-phase transaction whose prepare at a shard got no answer (the
+    /// shard's leader stopped with the entry taken by a majority) is aborted
+    /// at that shard too: the decision names it, so its next leader finds
+    /// the decision for what it holds prepared, and it is sent the abort.
+    /// With every prepare's answer lost, the abort is recorded all the same.
+    /// (Named only where it said it had prepared, the shard whose answer was
+    /// lost held the writes prepared until its resolver came to them, every
+    /// owner of the cubes waiting; with every answer lost, no decision was
+    /// recorded, and they were held until the abort that comes after half a
+    /// minute.)
+    #[test]
+    fn a_prepare_whose_answer_was_lost_is_aborted_at_its_shard_too() {
+        for lost in [vec![1u32], vec![0, 1]] {
+            let (_dir, db, _) = with_answers_lost("Lost", true);
+            let remote = Arc::new(AnswerLost {
+                db: Mutex::new(Arc::downgrade(&db)),
+                made: true,
+                seen: Mutex::new(Vec::new()),
+                shard_lsns: (1, Mutex::new(Some(1))),
+                replica: false,
+                refuse: None,
+                lost: lost.clone(),
+                holders: Mutex::new(Vec::new()),
+                commit_takes: Duration::ZERO,
+            });
+            db.set_remote(remote.clone());
+            let failed = db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]));
+            assert!(matches!(failed, Err(Error::Cluster { sent: true, .. })), "{lost:?}: {failed:?}");
+            assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false], "{lost:?}");
+            assert_eq!(db.model().awaiting.values().cloned().collect::<Vec<_>>(), [vec![0u32, 1]], "{lost:?}");
+            let seen = aborts_sent(&remote, 2);
+            assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{lost:?}: {seen:?}");
+            assert!(!seen.iter().any(|s| s == "commit" || s == "decide"), "{lost:?}: {seen:?}");
+        }
+    }
+
+    /// An abort at a shard that never prepared the transaction, and one sent
+    /// again after the shard dropped it, do nothing: the shard's leader
+    /// takes them (the decision is an abort), and its copy applies them with
+    /// nothing prepared and its cells as they were.
+    #[test]
+    fn an_abort_where_nothing_is_prepared_and_an_abort_sent_again_do_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = DatabaseConfig::in_dir("Again", dir.path());
+        c.storage.sync_mode = SyncMode::Never;
+        let db = Database::open(c).unwrap();
+        let mut ops = Vec::new();
+        for name in ["A", "B"] {
+            ops.push(Op::CreateDimension { name: name.into() });
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: "e".into(),
+                element_type: crate::ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateCube { name: "X".into(), dimensions: vec!["A".into(), "B".into()] });
+        db.execute(ops).unwrap();
+        db.execute(vec![Op::WriteCells {
+            cube: "X".into(),
+            cells: vec![CellWrite { coords: vec![0, 0], value: CellValue::Number(2.0) }],
+        }])
+        .unwrap();
+        let shard = db.model().cube("X").unwrap().shard();
+        let cell = || db.read_cell("X", &["e".into(), "e".into()]).unwrap();
+        let txid = new_txid(db.name());
+        db.execute(vec![Op::DecideTx { txid: txid.clone(), commit: false, shards: vec![shard] }]).unwrap();
+        let abort = Op::AbortTx { txid: txid.clone(), shard };
+        db.prepare_tx_op(&abort).unwrap();
+        let mut next = db.applied_lsn(Some(shard)) + 1;
+        db.apply_shard_tx(shard, next, 0, std::slice::from_ref(&abort)).unwrap().unwrap();
+        assert_eq!((db.prepared_transactions(), cell()), (0, CellValue::Number(2.0)), "nothing prepared");
+        // Prepared, aborted, and aborted again.
+        let model = db.model();
+        let writes = vec![named(
+            &model,
+            "X",
+            &[CellWrite { coords: vec![0, 0], value: CellValue::Number(9.0) }],
+            false,
+        )
+        .unwrap()];
+        next += 1;
+        db.apply_shard_tx(shard, next, 0, &[Op::PrepareTx { txid: txid.clone(), shard, writes }]).unwrap().unwrap();
+        assert_eq!(db.prepared_transactions(), 1);
+        for _ in 0..2 {
+            next += 1;
+            db.apply_shard_tx(shard, next, 0, std::slice::from_ref(&abort)).unwrap().unwrap();
+            assert_eq!((db.prepared_transactions(), cell()), (0, CellValue::Number(2.0)), "aborted again");
+        }
     }
 
     /// A coordinator's reads of a shard its two-phase transaction wrote wait
@@ -864,6 +1005,7 @@ mod tests {
                 shard_lsns: (900, Mutex::new(answered.then_some(1000))),
                 replica: true,
                 refuse: None,
+                lost: Vec::new(),
                 holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
@@ -917,6 +1059,7 @@ mod tests {
                 shard_lsns: (1, Mutex::new(None)),
                 replica: true,
                 refuse: None,
+                lost: Vec::new(),
                 holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
@@ -978,6 +1121,7 @@ mod tests {
             shard_lsns: (900, Mutex::new(None)),
             replica: false,
             refuse: None,
+            lost: Vec::new(),
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
@@ -1035,6 +1179,7 @@ mod tests {
             shard_lsns: (900, Mutex::new(None)),
             replica: false,
             refuse: None,
+            lost: Vec::new(),
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::from_millis(500),
         });
