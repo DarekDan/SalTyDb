@@ -662,3 +662,85 @@ fn a_first_frame_is_small() {
     assert!(refused.is_err_and(|e| e.to_string().contains("frame too large")));
     drop(sender.join().unwrap());
 }
+
+/// A cluster of one node that leads its catalog and its shard, with a
+/// cube `K` on the shard.
+fn one_node_with_a_cube(dir: &std::path::Path) -> (Arc<crate::server::Registry>, Arc<Cluster>, Arc<Database>) {
+    use saltydb_core::{ElementType, Op};
+    let data = dir.join("p").to_string_lossy().replace('\\', "/");
+    let cfg = crate::config::Config::from_json(&format!(
+        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"0123456789abcdef","Shards":1,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+    ))
+    .unwrap();
+    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+    let cluster = registry.cluster().unwrap().clone();
+    let db = registry.get("P").unwrap().clone();
+    // (As the peer service does when it starts.)
+    *cluster.registry.lock() = Arc::downgrade(&registry);
+    for group in [None, Some(0)] {
+        start_group(&cluster, &db, group, true).unwrap();
+    }
+    wait_for(|| [None, Some(0)].iter().all(|g| cluster.raft("P", *g).is_some_and(|raft| cluster.is_leader(&raft))));
+    let element = |dimension: &str| Op::AddElement {
+        dimension: dimension.into(),
+        hierarchy: String::new(),
+        name: "x".into(),
+        element_type: ElementType::Numeric,
+    };
+    db.execute(vec![Op::CreateDimension { name: "D".into() }, element("D")]).unwrap();
+    db.execute(vec![Op::CreateDimension { name: "M".into() }, element("M")]).unwrap();
+    db.execute(vec![Op::CreateCube { name: "K".into(), dimensions: vec!["D".into(), "M".into()] }]).unwrap();
+    assert_eq!(db.model().cube("K").unwrap().shard(), 0);
+    (registry, cluster, db)
+}
+
+/// A cube given up at a node that has come to lead the cube's shard and
+/// has yet to take up what the leaders before it granted is given up once
+/// that is done: the ownership was taken up afterwards, from the node that
+/// had granted it, and held for the rest of its lease (fifteen seconds as
+/// configured), with every writer of the cube waiting for a transaction
+/// that had ended. (Here the taking up is under way when the cube is given
+/// up, and takes the ownership up as another node tells it.)
+#[test]
+fn a_cube_given_up_at_a_new_leader_is_given_up_once_it_has_taken_the_ownerships_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, db) = one_node_with_a_cube(dir.path());
+    let key = ("P".to_string(), 0);
+    let term = cluster.raft("P", Some(0)).unwrap().metrics().borrow_watched().current_term;
+    cluster.settled.lock().remove(&key);
+    let one = cluster.settling.lock().entry(key.clone()).or_default().clone();
+    let taking_up = one.lock();
+    std::thread::scope(|s| {
+        let given_up = s.spawn(|| cluster.unlock_local(&db, "K", 5).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(300));
+        db.adopt_owners(0, &[("K".to_string(), 5, 13_000)]);
+        cluster.settled.lock().insert(key.clone(), term);
+        drop(taking_up);
+        given_up.join().unwrap().unwrap();
+    });
+    assert_eq!(db.owners_of_shard(0), vec![]);
+    drop(registry);
+}
+
+/// A node that comes to lead a shard takes up what its transactions own
+/// at the shard's leader, not what its own copy of the shard has owned
+/// (that is held there already): a transaction that let go of its cube
+/// while the other nodes were asked got it back for a lease (fifteen
+/// seconds as configured), and every writer of the cube waited for a
+/// transaction that had ended.
+#[test]
+fn a_cube_let_go_while_a_new_leader_asks_the_other_nodes_stays_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, cluster, db) = one_node_with_a_cube(dir.path());
+    let c = db.model().cube("K").unwrap().clone();
+    db.own_cube(&c, 5, Duration::ZERO, None).unwrap();
+    assert_eq!(db.owners_of_shard(0), vec![("K".to_string(), 5, 15_000)]);
+    cluster.take_up_owners(&db, 0, || {
+        db.release_cube(&c, 5);
+        Vec::new()
+    });
+    assert_eq!(db.owners_of_shard(0), vec![]);
+    drop(registry);
+}

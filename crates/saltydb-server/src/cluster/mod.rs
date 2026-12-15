@@ -1767,8 +1767,51 @@ impl Cluster {
         if !self.is_leader(&raft) {
             return Ok(Routed::NotLeader(self.raft_leader(&raft)));
         }
+        // What the shard's leaders before this one granted is taken up
+        // first, as before a grant: an ownership given up here before that
+        // was taken up afterwards, from the node that had granted it, and
+        // held for the rest of its lease (every writer of the cube waited
+        // for a transaction that had ended).
+        let _ = self.settle_owners(db.name(), c.shard());
         db.release_cube(c, holder);
         Ok(Routed::Done(()))
+    }
+
+    /// Takes up the cube ownerships of a shard this node has come to lead:
+    /// what its own transactions own at the shard's leader, as it is before
+    /// the other nodes are asked (one that ends meanwhile gives its cube up
+    /// here once this is done: see `unlock_local`), and what the others
+    /// tell (`asked`).
+    fn take_up_owners(&self, db: &Database, shard: u32, asked: impl FnOnce() -> Vec<(String, u64, u64)>) {
+        let mut owners = db.owned_at_leader(shard);
+        owners.extend(asked());
+        db.adopt_owners(shard, &owners);
+    }
+
+    /// The cube ownerships of a shard the other nodes know of (see
+    /// `settle_owners`).
+    fn ask_owners(&self, database: &str, shard: u32) -> Vec<(String, u64, u64)> {
+        let others: Vec<String> = {
+            let m = self.membership.read();
+            m.nodes.iter().filter(|n| n.id != self.me).map(|n| n.name.clone()).collect()
+        };
+        let msg = Msg::ShardOwners { db: database.into(), shard };
+        let down = |node: &String| {
+            let peer = self.peers.read().get(node).cloned();
+            peer.is_some_and(|p| p.down_until.lock().is_some_and(|until| Instant::now() < until))
+        };
+        let ask = |node: &String| match down(node) {
+            true => Vec::new(),
+            false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
+                Ok(Msg::Owners(owners)) => owners,
+                _ => Vec::new(),
+            },
+        };
+        let asked: Vec<Vec<(String, u64, u64)>> = std::thread::scope(|s| {
+            let asking: Vec<_> = others.iter().map(|n| s.spawn(|| ask(n))).collect();
+            asking.into_iter().map(|a| a.join().unwrap_or_default()).collect()
+        });
+        asked.into_iter().flatten().collect()
     }
 
     fn database(&self, registry: &Weak<Registry>, name: &str) -> Result<Arc<Database>> {
@@ -2125,29 +2168,7 @@ impl Remote for Cluster {
             return Ok(());
         }
         let db = self.database(&self.registry_hint(), database)?;
-        let others: Vec<String> = {
-            let m = self.membership.read();
-            m.nodes.iter().filter(|n| n.id != self.me).map(|n| n.name.clone()).collect()
-        };
-        let msg = Msg::ShardOwners { db: database.into(), shard };
-        let down = |node: &String| {
-            let peer = self.peers.read().get(node).cloned();
-            peer.is_some_and(|p| p.down_until.lock().is_some_and(|until| Instant::now() < until))
-        };
-        let ask = |node: &String| match down(node) {
-            true => Vec::new(),
-            false => match self.call(node, &msg, true, Wait::For(CATALOG_ASK)) {
-                Ok(Msg::Owners(owners)) => owners,
-                _ => Vec::new(),
-            },
-        };
-        let mut owners = db.owners_of_shard(shard);
-        let asked: Vec<Vec<(String, u64, u64)>> = std::thread::scope(|s| {
-            let asking: Vec<_> = others.iter().map(|n| s.spawn(|| ask(n))).collect();
-            asking.into_iter().map(|a| a.join().unwrap_or_default()).collect()
-        });
-        owners.extend(asked.into_iter().flatten());
-        db.adopt_owners(shard, &owners);
+        self.take_up_owners(&db, shard, || self.ask_owners(database, shard));
         self.settled.lock().insert(key, term);
         Ok(())
     }

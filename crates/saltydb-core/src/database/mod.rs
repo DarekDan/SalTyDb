@@ -410,6 +410,9 @@ pub struct Database {
     /// transactions running here (transaction, cube, shard): their leases
     /// are renewed while the transactions live (`spawn_lease_renewal`).
     owned_elsewhere: Mutex<Vec<(u64, String, u32)>>,
+    /// Transactions of this node that owned cubes at the leaders of their
+    /// shards and have ended, with when (see `ended_owners`).
+    ended_elsewhere: Mutex<std::collections::VecDeque<(Instant, u64)>>,
     /// Round trips made to read cells from other nodes.
     remote_reads: AtomicU64,
 }
@@ -789,6 +792,7 @@ impl Database {
             waits,
             broken: std::sync::OnceLock::new(),
             owned_elsewhere: Mutex::new(Vec::new()),
+            ended_elsewhere: Mutex::new(std::collections::VecDeque::new()),
             remote_reads: AtomicU64::new(0),
         });
         spawn_maintenance(Arc::downgrade(&db));
@@ -1135,36 +1139,99 @@ impl Database {
     /// how much longer: those its transactions own at the shard's leader
     /// (renewed for a lease at a time), and those owned in its own copy (as
     /// the shard's leader, or once its leader, it granted them). Asked by a
-    /// new leader of the shard (see [`Remote::settle_owners`]).
+    /// new leader of the shard (see [`Remote::settle_owners`]). With them,
+    /// the transactions of this node that have ended (no cube named, no
+    /// time left: see [`Self::adopt_owners`]).
     pub fn owners_of_shard(&self, shard: u32) -> Vec<(String, u64, u64)> {
         let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
         let ms = |d: Duration| d.as_millis().min(u128::from(u64::MAX)) as u64;
-        let mut out: Vec<(String, u64, u64)> = self
-            .owned_elsewhere
-            .lock()
-            .iter()
-            .filter(|(_, _, s)| *s == shard)
-            .map(|(tx, cube, _)| (cube.clone(), *tx, ms(lease)))
-            .collect();
+        let mut out = self.owned_at_leader(shard);
         for c in self.model().cubes().filter(|c| c.shard() == shard) {
             if let Some((tx, left)) = c.owner_lease() {
                 out.push((c.name().to_string(), tx, ms(left.unwrap_or(lease).min(lease))));
             }
         }
+        out.extend(self.ended_owners().into_iter().map(|tx| (String::new(), tx, 0)));
         out
+    }
+
+    /// The cubes of a shard this node's transactions own at the shard's
+    /// leader, each for a lease from now (they are renewed several times a
+    /// lease): what a node that has come to lead the shard takes up of its
+    /// own. Not what its own copy has owned: that is held there already,
+    /// and an owner that let go of its cube while the other nodes were
+    /// asked got it back for a lease (every writer of the cube then waited
+    /// for a transaction that had ended).
+    pub fn owned_at_leader(&self, shard: u32) -> Vec<(String, u64, u64)> {
+        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1)).as_millis();
+        let lease = lease.min(u128::from(u64::MAX)) as u64;
+        let owned = self.owned_elsewhere.lock();
+        owned.iter().filter(|(_, _, s)| *s == shard).map(|(tx, cube, _)| (cube.clone(), *tx, lease)).collect()
+    }
+
+    /// A transaction of this node that owned cubes at the leaders of their
+    /// shards has ended (see [`Self::ended_owners`]).
+    pub(super) fn owner_ended(&self, tx: u64) {
+        self.ended_elsewhere.lock().push_back((Instant::now(), tx));
+    }
+
+    /// The transactions of this node that owned cubes at the leaders of
+    /// their shards and ended within the last two leases. An owner gives
+    /// its cube up at the shard's leader only: a node that led the shard
+    /// before still has the ownership in its copy until the lease runs
+    /// out, and tells it to the next node that comes to lead. Told with it
+    /// that the transaction has ended, that leader does not take it up
+    /// (see [`Self::adopt_owners`]). No ownership of an ended transaction
+    /// outlasts a lease, so none is left once these are forgotten.
+    fn ended_owners(&self) -> Vec<u64> {
+        let keep = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1)) * 2;
+        let mut ended = self.ended_elsewhere.lock();
+        while ended.front().is_some_and(|(at, _)| at.elapsed() > keep) {
+            ended.pop_front();
+        }
+        ended.iter().map(|(_, tx)| *tx).collect()
     }
 
     /// Takes up ownerships of cubes of a shard that another leader of it
     /// granted (see [`Self::owners_of_shard`]): each owner holds its cube
     /// for what is left of its lease, unless the cube has an owner here.
+    /// Not those of a transaction that has ended (told by its node with no
+    /// time left, or one of this node's own): they are not taken up, and
+    /// let go where this node's copy has them from when it led the shard
+    /// before. (Taken up, they were held for the rest of their leases, and
+    /// every writer of the cube waited for a transaction that had ended.)
     pub fn adopt_owners(&self, shard: u32, owners: &[(String, u64, u64)]) {
         let model = self.model();
+        let mut ended: rustc_hash::FxHashSet<u64> =
+            owners.iter().filter(|(_, _, ms)| *ms == 0).map(|(_, tx, _)| *tx).collect();
+        ended.extend(self.ended_owners());
+        if !ended.is_empty() {
+            for c in model.cubes().filter(|c| c.shard() == shard) {
+                if let Some((tx, _)) = c.owner_lease().filter(|(tx, _)| ended.contains(tx)) {
+                    c.release_owner(tx);
+                }
+            }
+        }
         for (cube, tx, ms) in owners {
             if let Ok(c) = model.cube(cube) {
-                if c.shard() == shard && *ms > 0 {
+                if c.shard() == shard && *ms > 0 && !ended.contains(tx) {
                     c.adopt_owner(*tx, Duration::from_millis(*ms));
                 }
             }
+        }
+    }
+
+    /// Renews the lease of a cube a transaction of this node owns at the
+    /// leader of the cube's shard (see `spawn_lease_renewal`): taken again
+    /// where the leader has no owner for it (a new leader that was not told
+    /// of it).
+    fn renew_at_leader(&self, remote: &dyn Remote, tx: u64, cube: &str, shard: u32, lease: Duration) {
+        let _ = remote.lock_cube(self.name(), shard, cube, tx, Duration::ZERO, lease);
+        // The transaction ended meanwhile: it gave the cube up before this
+        // took it again, and no one gave it up after that (every writer of
+        // the cube then waited for the lease to run out).
+        if !self.owned_elsewhere.lock().iter().any(|(t, c, _)| *t == tx && c == cube) {
+            let _ = remote.unlock_cube(self.name(), shard, cube, tx);
         }
     }
 
@@ -2419,10 +2486,8 @@ fn spawn_lease_renewal(db: Weak<Database>) {
             for some in owned.chunks(8) {
                 std::thread::scope(|s| {
                     for (tx, cube, shard) in some {
-                        let (r, name) = (&r, db.name());
-                        s.spawn(move || {
-                            let _ = r.lock_cube(name, *shard, cube, *tx, Duration::ZERO, lease);
-                        });
+                        let (r, db) = (&r, &db);
+                        s.spawn(move || db.renew_at_leader(&**r, *tx, cube, *shard, lease));
                     }
                 });
             }

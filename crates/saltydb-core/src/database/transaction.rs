@@ -1548,11 +1548,36 @@ impl Transaction<'_> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
+        let mut released = Vec::new();
         for c in self.owned.drain(..) {
             match self.heir {
                 Some(heir) if self.locked.contains(&NameKey::new(c.name())) => c.transfer_owner(self.id, heir),
-                _ => c.release_owner(self.id),
+                _ => {
+                    c.release_owner(self.id);
+                    released.push(c);
+                }
             }
+        }
+        // A cube owned here as the leader of its shard, on a node that
+        // leads the shard no longer: the new leader took the ownership up
+        // (see `Remote::settle_owners`) and is told that it has ended. (Not
+        // told, it held the cube for a lease, and every writer of the cube
+        // waited for a transaction that had ended.)
+        let mut told = false;
+        let remote = if released.is_empty() { None } else { self.db.remote.read().clone() };
+        if let Some(r) = remote {
+            let model = self.db.model();
+            for c in released {
+                let data = c.attribute_dimension().is_none() && !c.name().starts_with('}');
+                if data && model.cube(c.name()).is_ok() && !r.serves_reads(self.db.name(), c.shard()) {
+                    told = true;
+                    let _ = r.unlock_cube(self.db.name(), c.shard(), c.name(), self.id);
+                }
+            }
+        }
+        // (A transaction that goes on under this number is not ended.)
+        if (told || !self.owned_remote.is_empty()) && self.heir.is_none() {
+            self.db.owner_ended(self.id);
         }
         if !self.named.is_empty() {
             let (locks, released) = &self.db.named_locks;
