@@ -214,7 +214,17 @@ cubes that exceed one machine.
   asks every other node which cubes of the shard it knows to be owned (the old leader, if it is
   up, what it granted; every node, what its own transactions own there) and takes them up for
   what is left of their leases, so the next writer waits for the owner as it did at the old
-  leader. This is done as soon as the node leads; a grant or write that comes first waits for it.
+  leader. This is done as soon as the node leads; a grant, a write or a cube given up
+  that comes first waits for it.
+  An owner gives its cube up at the shard's leader only, so a node that led the shard before
+  may still have the ownership in its copy: with what it knows owned, each node tells which of
+  its transactions have ended (for two leases), and the new leader takes none of those up and
+  lets go of the ones its own copy has. Only a transaction's own node tells that it has ended,
+  in a list of its own: an ownership told with no time left may be of a transaction that lives
+  on. A transaction that took a cube on the node that led
+  the shard, and ends when another node leads it, gives the cube up at that node. (A leader
+  that held the cube of an ended transaction kept every writer of the cube waiting for the
+  rest of the lease.)
   A node that does not answer within 2 s, or that the new leader could not reach a moment
   before, is not waited for: what its transactions own lapses then, as it does when such a node
   is cut off from the leader for longer than a lease.

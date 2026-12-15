@@ -144,6 +144,12 @@ pub trait Remote: Send + Sync {
     }
     /// Whether this node serves reads of a shard (it leads the shard group).
     fn serves_reads(&self, database: &str, shard: u32) -> bool;
+    /// Whether this node leads a shard group as far as it knows, at once
+    /// (`serves_reads` also waits a moment for a majority to acknowledge
+    /// the leader).
+    fn leads_shard(&self, database: &str, shard: u32) -> bool {
+        self.serves_reads(database, shard)
+    }
     /// Brings this node's catalog as far as its leader's (a moment at
     /// most): a run's cells a shard refused for a model change this node
     /// had yet to apply are resolved again on it.
@@ -358,6 +364,8 @@ impl ReadPin {
 mod apply;
 mod changes;
 mod moves;
+mod owners;
+pub use owners::ShardOwners;
 mod shards;
 mod snapshots;
 pub use shards::*;
@@ -412,6 +420,9 @@ pub struct Database {
     /// transactions running here (transaction, cube, shard): their leases
     /// are renewed while the transactions live (`spawn_lease_renewal`).
     owned_elsewhere: Mutex<Vec<(u64, String, u32)>>,
+    /// Transactions of this node that owned cubes at the leaders of their
+    /// shards and have ended, with when (see `ended_owners`).
+    ended_elsewhere: Mutex<std::collections::VecDeque<(Instant, u64)>>,
     /// Round trips made to read cells from other nodes.
     remote_reads: AtomicU64,
 }
@@ -791,6 +802,7 @@ impl Database {
             waits,
             broken: std::sync::OnceLock::new(),
             owned_elsewhere: Mutex::new(Vec::new()),
+            ended_elsewhere: Mutex::new(std::collections::VecDeque::new()),
             remote_reads: AtomicU64::new(0),
         });
         spawn_maintenance(Arc::downgrade(&db));
@@ -1131,66 +1143,6 @@ impl Database {
             }
         }
         Ok((ShardWrite { catalog_lsn: self.wal.last_lsn(), incarnations }, accepted))
-    }
-
-    /// The cubes of a shard this node knows to be owned, by whom and for
-    /// how much longer: those its transactions own at the shard's leader
-    /// (renewed for a lease at a time), and those owned in its own copy (as
-    /// the shard's leader, or once its leader, it granted them). Asked by a
-    /// new leader of the shard (see [`Remote::settle_owners`]).
-    pub fn owners_of_shard(&self, shard: u32) -> Vec<(String, u64, u64)> {
-        let lease = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1));
-        let ms = |d: Duration| d.as_millis().min(u128::from(u64::MAX)) as u64;
-        let mut out: Vec<(String, u64, u64)> = self
-            .owned_elsewhere
-            .lock()
-            .iter()
-            .filter(|(_, _, s)| *s == shard)
-            .map(|(tx, cube, _)| (cube.clone(), *tx, ms(lease)))
-            .collect();
-        for c in self.model().cubes().filter(|c| c.shard() == shard) {
-            if let Some((tx, left)) = c.owner_lease() {
-                out.push((c.name().to_string(), tx, ms(left.unwrap_or(lease).min(lease))));
-            }
-        }
-        out
-    }
-
-    /// Takes up ownerships of cubes of a shard that another leader of it
-    /// granted (see [`Self::owners_of_shard`]): each owner holds its cube
-    /// for what is left of its lease, unless the cube has an owner here.
-    pub fn adopt_owners(&self, shard: u32, owners: &[(String, u64, u64)]) {
-        let model = self.model();
-        for (cube, tx, ms) in owners {
-            if let Ok(c) = model.cube(cube) {
-                if c.shard() == shard && *ms > 0 {
-                    c.adopt_owner(*tx, Duration::from_millis(*ms));
-                }
-            }
-        }
-    }
-
-    /// Makes transaction `holder` (on another node) the owner of a cube here,
-    /// the leader of its shard (see [`Remote::lock_cube`]).
-    pub fn own_cube(&self, cube: &Cube, holder: u64, wait: Duration, lease: Option<Duration>) -> Result<()> {
-        cube.acquire_owner(holder, wait, lease)
-    }
-
-    /// Keeps a cube for the transaction that owns it here (see
-    /// [`Remote::renew_cube`]).
-    pub fn renew_cube(&self, cube: &Cube, holder: u64, lease: Duration) -> Result<()> {
-        match cube.renew_owner(holder, Some(lease)) {
-            true => Ok(()),
-            false => Err(Error::invalid(format!(
-                "cube '{}' is no longer held for the work that asks to keep it",
-                cube.name()
-            ))),
-        }
-    }
-
-    /// Gives up the ownership of a cube taken with [`Self::own_cube`].
-    pub fn release_cube(&self, cube: &Cube, holder: u64) {
-        cube.release_owner(holder);
     }
 
     /// Reads answered by a replica of a shard on this node (not its leader).
@@ -2421,10 +2373,8 @@ fn spawn_lease_renewal(db: Weak<Database>) {
             for some in owned.chunks(8) {
                 std::thread::scope(|s| {
                     for (tx, cube, shard) in some {
-                        let (r, name) = (&r, db.name());
-                        s.spawn(move || {
-                            let _ = r.lock_cube(name, *shard, cube, *tx, Duration::ZERO, lease);
-                        });
+                        let (r, db) = (&r, &db);
+                        s.spawn(move || db.renew_at_leader(&**r, *tx, cube, *shard, lease));
                     }
                 });
             }

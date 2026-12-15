@@ -131,8 +131,8 @@ pub use config::{
 };
 pub use cube::{CellKind, Cube};
 pub use database::{
-    CubeMove, Database, DatabaseSource, LoggedChange, ReadPin, Remote, RemoteExecuted, ShardInfo, ShardWrite,
-    Transaction, WritesAccepted, MOVING_PREFIX,
+    CubeMove, Database, DatabaseSource, LoggedChange, ReadPin, Remote, RemoteExecuted, ShardInfo, ShardOwners,
+    ShardWrite, Transaction, WritesAccepted, MOVING_PREFIX,
 };
 pub use dimension::{AttrValue, AttributeKind, Dimension, ElementId, ElementType, Hierarchy};
 pub use error::{Error, Result};

@@ -653,3 +653,235 @@ fn a_run_on_a_node_behind_the_catalog_drops_the_cells_another_node_changed() {
     assert_eq!(units(&db, "South"), 7.0);
     assert_eq!(units(&db, "North"), 0.0, "the cell of the leaf made a consolidation was written");
 }
+
+/// The leader of shard 0 on another node, as the node a transaction runs
+/// on sees it: the owner it has for the cube, and the cubes it was told
+/// are given up. `leads`: whether this node leads the shard itself;
+/// `lapsed`: whether its lease for reads has run out meanwhile.
+struct Elsewhere {
+    node: OneNode,
+    leads: AtomicBool,
+    lapsed: AtomicBool,
+    owner: parking_lot::Mutex<u64>,
+    given_up: parking_lot::Mutex<Vec<(String, u64)>>,
+}
+
+impl Elsewhere {
+    fn of(db: &Arc<Database>, leads: bool) -> Arc<Elsewhere> {
+        let elsewhere = Arc::new(Elsewhere {
+            node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(db)) },
+            leads: AtomicBool::new(leads),
+            lapsed: AtomicBool::new(false),
+            owner: parking_lot::Mutex::new(0),
+            given_up: parking_lot::Mutex::new(Vec::new()),
+        });
+        db.set_remote(elsewhere.clone());
+        elsewhere
+    }
+}
+
+impl Remote for Elsewhere {
+    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+        self.node.execute(database, shard, ops)
+    }
+    fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, _: Duration, _: Duration) -> Result<u64> {
+        let mut owner = self.owner.lock();
+        if *owner != 0 && *owner != holder {
+            return Err(Error::LockTimeout(cube.to_string()));
+        }
+        *owner = holder;
+        Ok(0)
+    }
+    fn unlock_cube(&self, _: &str, _: u32, cube: &str, holder: u64) -> Result<()> {
+        let mut owner = self.owner.lock();
+        if *owner == holder {
+            *owner = 0;
+        }
+        self.given_up.lock().push((cube.to_string(), holder));
+        Ok(())
+    }
+    fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
+        self.node.renew_cube(d, s, c, h, l)
+    }
+    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
+        self.node.cube_cells(d, s, c, a, b)
+    }
+    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
+        self.node.cube_cell_count(d, s, c)
+    }
+    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
+        self.node.shard_applied_everywhere(d, s, i)
+    }
+    fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
+        self.node.read_cells(d, s, c, x)
+    }
+    fn serves_reads(&self, _: &str, _: u32) -> bool {
+        self.leads.load(Ordering::Acquire) && !self.lapsed.load(Ordering::Acquire)
+    }
+    fn leads_shard(&self, _: &str, _: u32) -> bool {
+        self.leads.load(Ordering::Acquire)
+    }
+    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
+        self.node.leader_committed(d, s)
+    }
+    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
+        self.node.leaf_cells(d, s, c, u)
+    }
+}
+
+fn owner_of(db: &Database, cube: &str) -> Option<u64> {
+    db.model().cube(cube).unwrap().owner_lease().map(|(tx, _)| tx)
+}
+
+/// A node that comes to lead a shard does not take up the ownership of a
+/// transaction that has ended, told by a node that led the shard before
+/// and was not told that the cube was given up (an owner gives its cube up
+/// at the shard's leader only), and lets go of one its own copy has from
+/// when it led the shard itself: the owner's node tells that the
+/// transaction has ended. (Taken up, it was held for the rest of its
+/// lease, fifteen seconds as configured, with every writer of the cube
+/// waiting; so were the runs of a process on a cluster a node of which was
+/// started again and again.) An ownership no node tells ended is taken up
+/// as before.
+#[test]
+fn a_new_leader_does_not_take_up_the_cubes_of_transactions_that_have_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let lease = Duration::from_secs(15);
+    // Told by a leader of before, and ended as its node tells.
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), 77, 13_000)], ended: vec![77] });
+    assert_eq!(owner_of(&db, "Sales"), None);
+    // In this node's own copy, from when it led the shard before.
+    let c = db.model().cube("Sales").unwrap().clone();
+    db.own_cube(&c, 78, Duration::ZERO, Some(lease)).unwrap();
+    db.adopt_owners(0, &ShardOwners { owned: vec![], ended: vec![78] });
+    assert_eq!(owner_of(&db, "Sales"), None);
+    // (One no node tells ended.)
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), 79, 13_000)], ended: vec![77] });
+    assert_eq!(owner_of(&db, "Sales"), Some(79));
+    db.release_cube(&c, 79);
+
+    // A transaction of this node that owned the cube at the shard's leader
+    // is told ended to a node that asks, once it has: by its number, with
+    // no cube and no time left.
+    let elsewhere = Elsewhere::of(&db, false);
+    let mut t = db.begin();
+    let id = t.id();
+    t.lock_cube("Sales").unwrap();
+    assert_eq!(*elsewhere.owner.lock(), id);
+    assert_eq!(db.owners_of_shard(0), ShardOwners { owned: vec![("Sales".to_string(), id, 15_000)], ended: vec![] });
+    drop(t);
+    assert_eq!(*elsewhere.owner.lock(), 0);
+    assert_eq!(db.owners_of_shard(0), ShardOwners { owned: vec![], ended: vec![id] });
+    // Its own ended transactions are not taken up by this node either.
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 13_000)], ended: vec![] });
+    assert_eq!(owner_of(&db, "Sales"), None);
+}
+
+/// The renewal of a cube's lease at the leader of its shard takes the
+/// cube again where the leader has no owner for it. One that reaches the
+/// leader after its transaction has ended and given the cube up gives it
+/// up again: the cube stayed owned by the ended transaction for a lease,
+/// with every writer of it waiting.
+#[test]
+fn a_renewal_after_its_transaction_ended_gives_the_cube_up_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let elsewhere = Elsewhere::of(&db, false);
+    let lease = Duration::from_secs(15);
+    // (A transaction that still owns the cube keeps it.)
+    let mut t = db.begin();
+    let id = t.id();
+    t.lock_cube("Sales").unwrap();
+    db.renew_at_leader(&*elsewhere, id, "Sales", 0, lease);
+    assert_eq!(*elsewhere.owner.lock(), id);
+    drop(t);
+    assert_eq!(*elsewhere.owner.lock(), 0);
+    // The renewal that was on its way when the transaction ended.
+    db.renew_at_leader(&*elsewhere, id, "Sales", 0, lease);
+    assert_eq!(*elsewhere.owner.lock(), 0);
+}
+
+/// A transaction that took a cube on the node that led the cube's shard,
+/// and ends when another node leads it: the new leader took the ownership
+/// up when it came to lead, and is told that the cube is given up (it held
+/// it for a lease, with every writer of the cube waiting for a transaction
+/// that had ended). While the node leads, nobody else is told.
+#[test]
+fn a_cube_taken_by_the_leader_is_given_up_at_the_node_that_leads_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let elsewhere = Elsewhere::of(&db, true);
+    let mut t = db.begin();
+    t.lock_cube("Sales").unwrap();
+    drop(t);
+    assert_eq!(*elsewhere.given_up.lock(), vec![]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners::default());
+
+    let mut t = db.begin();
+    let id = t.id();
+    t.lock_cube("Sales").unwrap();
+    assert_eq!(owner_of(&db, "Sales"), Some(id));
+    elsewhere.leads.store(false, Ordering::Release);
+    drop(t);
+    assert_eq!(owner_of(&db, "Sales"), None);
+    assert_eq!(*elsewhere.given_up.lock(), vec![("Sales".to_string(), id)]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners { owned: vec![], ended: vec![id] });
+}
+
+/// Only a transaction's own node tells that it has ended. An ownership a
+/// node that led the shard before tells with no time left (its lease runs
+/// out within the millisecond) is not taken for an ended transaction: the
+/// transaction may live on, owning its cubes at the shard's leader. (Taken
+/// for ended, this node let go of the cube its own copy held for the
+/// transaction and did not take up what the transaction's node told owned:
+/// another writer got the cube while the transaction still wrote it.)
+#[test]
+fn an_ownership_told_with_no_time_left_is_not_taken_for_an_ended_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let c = db.model().cube("Sales").unwrap().clone();
+    db.own_cube(&c, 77, Duration::ZERO, Some(Duration::from_secs(15))).unwrap();
+    let told = ShardOwners { owned: vec![("Sales".into(), 77, 0), ("Sales".into(), 77, 15_000)], ended: vec![] };
+    db.adopt_owners(0, &told);
+    assert_eq!(owner_of(&db, "Sales"), Some(77), "the cube of a transaction that lives on was let go");
+    db.release_cube(&c, 77);
+    db.adopt_owners(0, &told);
+    assert_eq!(owner_of(&db, "Sales"), Some(77), "what its node told owned was not taken up");
+}
+
+/// The ended transactions a node tells are forgotten after two leases also
+/// where no node comes to lead a shard: they were forgotten only then, and
+/// a node that ran transactions for days without a change of leader kept
+/// every one of them.
+#[test]
+fn ended_transactions_are_forgotten_without_a_change_of_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    // (Two leases of fifteen seconds, and a second, ago.)
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(31)) else { return };
+    db.ended_elsewhere.lock().push_back((long_ago, 1));
+    db.owner_ended(2);
+    assert_eq!(db.ended_elsewhere.lock().iter().map(|(_, tx)| *tx).collect::<Vec<_>>(), vec![2]);
+}
+
+/// A transaction that took a cube on the node that leads the cube's shard,
+/// and ends while the node still leads it with its lease for reads run
+/// out (a heartbeat late under load), tells no other node: the cube was
+/// given up where it is owned. (Asked whether the node serves reads, the
+/// end of every such transaction waited up to 600 ms a cube for a majority
+/// to acknowledge the leader, and then sent the node itself the cube's
+/// release.)
+#[test]
+fn a_cube_given_up_by_the_leader_with_its_read_lease_run_out_is_told_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let elsewhere = Elsewhere::of(&db, true);
+    let mut t = db.begin();
+    t.lock_cube("Sales").unwrap();
+    elsewhere.lapsed.store(true, Ordering::Release);
+    drop(t);
+    assert_eq!(owner_of(&db, "Sales"), None);
+    assert_eq!(*elsewhere.given_up.lock(), vec![]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners::default());
+}
