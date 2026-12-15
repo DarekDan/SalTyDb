@@ -607,6 +607,7 @@ pub struct AddressedElement {
     pub id: ElementId,
     pub name: String,
     pub element_type: ElementType,
+    #[serde(deserialize_with = "crate::stored::required")]
     pub hierarchy: Option<String>,
 }
 
@@ -752,9 +753,9 @@ pub enum Op {
     ReplaceHierarchy {
         dimension: String,
         hierarchy: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::stored::required")]
         elements: Option<Vec<(String, ElementType)>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::stored::required")]
         edges: Option<Vec<HierarchyEdge>>,
     },
     /// Public subset: `expression` (dynamic) or `elements` (static).
@@ -762,6 +763,7 @@ pub enum Op {
         dimension: String,
         hierarchy: String,
         name: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         expression: Option<String>,
         elements: Vec<String>,
     },
@@ -780,7 +782,7 @@ pub enum Op {
         hierarchy: String,
         name: String,
         elements: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::stored::required")]
         at: Option<usize>,
     },
     /// Takes elements out of a public static subset (every time each is
@@ -794,8 +796,9 @@ pub enum Op {
         dimension: String,
         hierarchy: String,
         name: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         elements: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::stored::required")]
         at: Option<usize>,
     },
     /// Makes a public subset a list of every element of its hierarchy as
@@ -828,6 +831,7 @@ pub enum Op {
         hierarchy: String,
         element: String,
         attribute: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         value: Option<AttrValue>,
     },
     CreateCube {
@@ -840,19 +844,25 @@ pub enum Op {
     /// Sets (or with `None` removes) the rules of a cube.
     SetRules {
         cube: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         rules: Option<String>,
     },
     /// Creates a user (and the security control objects on first use).
     CreateUser {
         name: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         friendly_name: Option<String>,
+        #[serde(deserialize_with = "crate::stored::required")]
         password_hash: Option<String>,
         enabled: bool,
     },
     UpdateUser {
         name: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         friendly_name: Option<String>,
+        #[serde(deserialize_with = "crate::stored::required")]
         password_hash: Option<String>,
+        #[serde(deserialize_with = "crate::stored::required")]
         enabled: Option<bool>,
         /// With a new password: how many of the passwords before it the
         /// user keeps (as hashes, newest first; `Security.PasswordHistory`
@@ -906,7 +916,7 @@ pub enum Op {
     DiscardSandbox {
         owner: String,
         name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::stored::required")]
         at_revision: Option<u64>,
     },
     /// Sets the users a sandbox is shared with.
@@ -948,6 +958,7 @@ pub enum Op {
         dimension: String,
         hierarchy: String,
         name: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         expression: Option<String>,
         elements: Vec<String>,
     },
@@ -971,6 +982,7 @@ pub enum Op {
         dimension: String,
         hierarchy: String,
         name: String,
+        #[serde(deserialize_with = "crate::stored::required")]
         elements: Option<Vec<String>>,
     },
     /// Changes a user's data spreading holds on a cube.
@@ -1053,6 +1065,7 @@ pub enum Op {
     /// Locks an object for `owner`, or unlocks it (`None`).
     SetLock {
         target: LockTarget,
+        #[serde(deserialize_with = "crate::stored::required")]
         owner: Option<String>,
     },
     WriteCells {

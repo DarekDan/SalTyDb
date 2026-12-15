@@ -39,7 +39,7 @@ use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"SDTXLOG\0";
 /// The one version read: a log of another is refused.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const HEADER_LEN: u64 = 12;
 const MAX_RECORD: u32 = 1 << 30;
 
@@ -54,7 +54,7 @@ pub struct LogRecord {
     pub catalog_lsn: u64,
     /// Who made the change (the user the writing thread acted for); none
     /// for changes made by no user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub user: Option<String>,
     /// Where the operations of a record are not all one user's (the
     /// writes of several users in one entry of a shard's log): whose they
@@ -67,7 +67,7 @@ pub struct LogRecord {
     /// written aside, see `Wal::append_encoded_aside`: writes into
     /// sandboxes are not waited for). Recovery leaves the record out only
     /// when that one is missing. `None`: `catalog_lsn`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub depends: Option<u64>,
 }
 
@@ -125,10 +125,10 @@ struct LogRecordRef<'a, O: Serialize + ?Sized> {
     timestamp_us: u64,
     ops: &'a O,
     catalog_lsn: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<&'a str>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     users: &'a [(u32, Option<String>)],
+    depends: Option<u64>,
 }
 
 /// A text string as CBOR writes it.
@@ -484,9 +484,12 @@ impl Wal {
     fn take_with(&self, ops: &EncodedOps, catalog_lsn: u64, depends: u64, aside: bool) -> Result<Taken> {
         let user = crate::audit::acting();
         let depends = (depends < catalog_lsn).then_some(depends);
-        // The record as a map of its four or five fields, in their order (as
-        // `LogRecordRef` is written), the operations as they were encoded.
-        // What does not depend on the record's place is made before the lock.
+        // The record as a map of its six fields, in their order (as
+        // `LogRecordRef` is written without `users`), the operations as
+        // they were encoded: a user or a dependency there is none of is
+        // written too, as null. What does not depend on the record's place
+        // is made before the lock.
+        const NULL: u8 = 0xF6;
         let field = |name: &str, value: Option<u64>, out: &mut Vec<u8>| {
             out.push(0x60 | name.len() as u8);
             out.extend(name.as_bytes());
@@ -494,20 +497,22 @@ impl Wal {
                 cbor_uint(out, v);
             }
         };
-        let mut tail = Vec::with_capacity(48);
+        let mut tail = Vec::with_capacity(64);
         field("catalog_lsn", Some(catalog_lsn), &mut tail);
-        if let Some(u) = &user {
-            field("user", None, &mut tail);
-            cbor_text(&mut tail, u);
+        field("user", None, &mut tail);
+        match &user {
+            Some(u) => cbor_text(&mut tail, u),
+            None => tail.push(NULL),
         }
-        if let Some(d) = depends {
-            field("depends", Some(d), &mut tail);
+        field("depends", depends, &mut tail);
+        if depends.is_none() {
+            tail.push(NULL);
         }
         let mut head = Vec::with_capacity(64);
         // (The time is the record's place in the log: read under the lock.)
         let inner = self.inner.lock();
         let lsn = inner.next_lsn;
-        head.push(0xA4 + u8::from(user.is_some()) + u8::from(depends.is_some()));
+        head.push(0xA6);
         field("lsn", Some(lsn), &mut head);
         field("timestamp_us", Some(now_us()), &mut head);
         field("ops", None, &mut head);
@@ -654,6 +659,7 @@ impl Wal {
                     false => None,
                 },
                 users: &record.users,
+                depends: record.depends,
             };
             self.write_record(inner, &r)?
         };
@@ -2023,5 +2029,58 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lsns, (5..=10).collect::<Vec<_>>());
+    }
+    /// A record says its user and what it depends on also where there is
+    /// neither (as null), written from operations encoded ahead or whole;
+    /// a log with a record that lacks either is refused, not read as if
+    /// the record said none.
+    #[test]
+    fn a_log_whose_record_lacks_its_user_or_dependency_is_refused() {
+        for (field, lacking) in [("user", 0), ("user", 1), ("depends", 0), ("depends", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = Wal::open(dir.path(), 1, SyncMode::Always, 1 << 20).unwrap();
+            wal.append(&[op("a")]).unwrap();
+            let whole = LogRecord {
+                lsn: 2,
+                timestamp_us: 5,
+                ops: vec![op("b")],
+                catalog_lsn: 0,
+                user: None,
+                users: Vec::new(),
+                depends: None,
+            };
+            wal.append_record(&whole).unwrap();
+            drop(wal);
+            assert_eq!(replay(dir.path(), 0, |_| Ok(())).unwrap(), 2);
+            let files: Vec<PathBuf> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).collect();
+            let [file] = &files[..] else { panic!("one segment: {files:?}") };
+            let bytes = fs::read(file).unwrap();
+            let mut out = bytes[..HEADER_LEN as usize].to_vec();
+            let (mut at, mut records) = (HEADER_LEN as usize, 0);
+            while at < bytes.len() {
+                let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                let mut record: ciborium::Value = ciborium::from_reader(&bytes[at + 8..at + 8 + len]).unwrap();
+                let ciborium::Value::Map(fields) = &mut record else { panic!("a map") };
+                let names: Vec<&str> = fields.iter().map(|(k, _)| k.as_text().unwrap()).collect();
+                assert_eq!(names, ["lsn", "timestamp_us", "ops", "catalog_lsn", "user", "depends"]);
+                if records == lacking {
+                    fields.retain(|(k, _)| k.as_text() != Some(field));
+                }
+                let mut payload = Vec::new();
+                ciborium::into_writer(&record, &mut payload).unwrap();
+                out.extend((payload.len() as u32).to_le_bytes());
+                out.extend(crc32fast::hash(&payload).to_le_bytes());
+                out.extend(payload);
+                at += 8 + len;
+                records += 1;
+            }
+            assert_eq!(records, 2);
+            fs::write(file, out).unwrap();
+            let refused = replay(dir.path(), 0, |_| Ok(())).unwrap_err().to_string();
+            assert!(
+                refused.contains(&format!("missing field `{field}`")),
+                "record {lacking} without {field}: {refused}"
+            );
+        }
     }
 }

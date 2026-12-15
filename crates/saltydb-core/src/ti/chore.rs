@@ -33,15 +33,15 @@ pub struct Chore {
 /// by others stay).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChorePatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub start_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub dst_sensitive: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub active: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub multiple_commit: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub frequency_secs: Option<u64>,
     /// Appended to the chore's tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

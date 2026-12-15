@@ -24,7 +24,9 @@ pub struct Annotation {
     pub creator: String,
     /// Milliseconds since the Unix epoch.
     pub created_ms: u64,
+    #[serde(deserialize_with = "crate::stored::required")]
     pub updated_by: Option<String>,
+    #[serde(deserialize_with = "crate::stored::required")]
     pub updated_ms: Option<u64>,
     /// Further properties a client stored with the annotation: name and
     /// JSON value.

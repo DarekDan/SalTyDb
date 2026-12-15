@@ -81,6 +81,7 @@ pub struct ElementEntry {
     pub name: std::sync::Arc<str>,
     pub etype: ElementType,
     /// Owning hierarchy for consolidated elements; `None` for shared leaves.
+    #[serde(deserialize_with = "crate::stored::required")]
     pub hierarchy: Option<Owner>,
     pub alive: bool,
 }
@@ -656,6 +657,7 @@ impl Clone for Hierarchy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subset {
     pub name: String,
+    #[serde(deserialize_with = "crate::stored::required")]
     pub expression: Option<String>,
     pub elements: Vec<String>,
 }
@@ -1979,9 +1981,18 @@ fn in_pieces<T>(items: impl Iterator<Item = T>, mut emit: impl FnMut(Vec<T>) -> 
 /// attribute values (by the attribute's place among `Start`'s).
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum DimensionPiece {
-    Start { name: String, attributes: Vec<AttributeDef> },
+    Start {
+        name: String,
+        attributes: Vec<AttributeDef>,
+    },
     Elements(Vec<ElementEntry>),
-    Hierarchy { name: String, subsets: Vec<Subset>, level_names: Vec<String>, default_member: Option<String> },
+    Hierarchy {
+        name: String,
+        subsets: Vec<Subset>,
+        level_names: Vec<String>,
+        #[serde(deserialize_with = "crate::stored::required")]
+        default_member: Option<String>,
+    },
     Members(Vec<ElementId>),
     Edges(Vec<(ElementId, ElementId, f64)>),
     AttrValues(u32, Vec<(ElementId, AttrValue)>),

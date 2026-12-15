@@ -36,6 +36,7 @@ pub mod secrets;
 pub mod security;
 pub(crate) mod slice;
 pub mod spread;
+pub mod stored;
 pub(crate) mod striped;
 pub use saltydb_store::store;
 pub mod ti;
