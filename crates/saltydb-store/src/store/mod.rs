@@ -579,6 +579,14 @@ impl CellStore {
         }
     }
 
+    /// How many cells [`Self::for_each_layer_number`] visits.
+    pub fn layer_numbers(&self) -> usize {
+        match (&self.codec, &*self.buffer) {
+            (Some(_), Keys::Narrow(m)) => m.len(),
+            _ => 0,
+        }
+    }
+
     pub fn loader(arity: usize, initial_caps: &[usize]) -> Loader {
         Loader {
             store: CellStore::new(arity, initial_caps),
@@ -592,6 +600,7 @@ impl CellStore {
             loaded_live: None,
             loaded_filter: None,
             layout: None,
+            expected: 0,
         }
     }
 

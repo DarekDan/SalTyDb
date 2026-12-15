@@ -1143,7 +1143,7 @@ impl<'a> Evaluator<'a> {
                             // where elements are hidden from the user.)
                             let n =
                                 if self.secured { out.len() } else { limit.map_or(out.len(), |l| l.min(out.len())) };
-                            let out = out[..n].to_vec();
+                            let out = out[..n].iter().map(|&i| set[i as usize].clone()).collect();
                             return Ok(V::Set(self.secure(out, limit)));
                         }
                     }
@@ -1167,6 +1167,8 @@ impl<'a> Evaluator<'a> {
                     }
                     let pred = args[1].clone();
                     let mut out = Vec::new();
+                    // (Where in the set the tuples that pass are: what is kept.)
+                    let mut passed: Vec<u32> = Vec::new();
                     // (Cells are read ahead for as many tuples as the limit
                     // may need, four times as many each time it was not
                     // enough.)
@@ -1185,13 +1187,14 @@ impl<'a> Evaluator<'a> {
                         if cond.is_none() {
                             self.prefetch_for(part, ctx, |me, c| me.eval_scalar(&pred, c).map(|_| ()))?;
                         }
-                        for t in part {
+                        for (i, t) in part.iter().enumerate() {
                             if upto.is_some_and(|l| out.len() >= l) {
                                 break;
                             }
                             let c = self.apply_tuple(ctx, t);
                             if Self::truthy(&self.eval_scalar(&args[1], &c)?) {
                                 out.push(t.clone());
+                                passed.push((at + i) as u32);
                             }
                         }
                         at += part.len();
@@ -1200,7 +1203,7 @@ impl<'a> Evaluator<'a> {
                     if let (Some(k), Some(l), None) = (firsts, upto, &self.collecting) {
                         self.limited.insert(k, (set.clone(), Arc::new(out.clone()), out.len() < l));
                     }
-                    self.keep_set(key.map(|k| (k, set.clone())), &out);
+                    self.keep_set(key.map(|k| (k, set.clone())), &passed);
                     return Ok(V::Set(self.secure(out, limit)));
                 }
                 // (Under a limit the set is asked for as far as is needed:
@@ -1347,17 +1350,21 @@ impl<'a> Evaluator<'a> {
                 let tag = 10 + u8::from(desc) * 2 + u8::from(hierarchical);
                 let (key, set) = match self.kept_set(&args[0], Some(&args[1]), tag, ctx, limit)? {
                     Kept::Done(out) => return Ok(V::Set(self.secure(out, limit))),
-                    Kept::Compute(key, set) => (key, set),
-                    Kept::Not => (None, self.eval_set(&args[0], ctx, None)?),
+                    // (A set held elsewhere is ordered where it is: its
+                    // tuples' places are, and the tuples asked for copied.
+                    // A copy of the whole set was made first, a vector a
+                    // tuple, and another of the result to keep it.)
+                    Kept::Compute(key, set) => (key, SetRead::Shared(set)),
+                    Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                 };
                 let key_expr = args[1].clone();
                 if member_condition(&key_expr).is_none() {
                     self.prefetch_for(&set, ctx, |me, c| me.eval_scalar(&key_expr, c).map(|_| ()))?;
                 }
-                let mut keyed = Vec::with_capacity(set.len());
-                for t in set {
-                    let c = self.apply_tuple(ctx, &t);
-                    keyed.push((self.eval_scalar(&args[1], &c)?, t));
+                let mut values = Vec::with_capacity(set.len());
+                for t in set.iter() {
+                    let c = self.apply_tuple(ctx, t);
+                    values.push(self.eval_scalar(&args[1], &c)?);
                 }
                 let cmp = |a: &V, b: &V| {
                     let o = compare(a, b, false).unwrap_or(std::cmp::Ordering::Equal);
@@ -1367,14 +1374,18 @@ impl<'a> Evaluator<'a> {
                         o
                     }
                 };
-                let out = if hierarchical {
-                    self.order_hierarchically(keyed, &key_expr, ctx, desc)?
+                let places = if hierarchical {
+                    self.order_hierarchically(&set, values, &key_expr, ctx, desc)?
                 } else {
-                    keyed.sort_by(|(a, _), (b, _)| cmp(a, b));
-                    keyed.into_iter().map(|(_, t)| t).collect()
+                    let mut places: Vec<u32> = (0..set.len() as u32).collect();
+                    places.sort_by(|a, b| cmp(&values[*a as usize], &values[*b as usize]));
+                    places
                 };
-                self.keep_set(key, &out);
-                V::Set(self.secure(out, limit))
+                self.keep_set(key, &places);
+                // (All of them where elements are hidden from the user:
+                // they go before the limit counts.)
+                let upto = if self.secured { places.len() } else { limit.unwrap_or(places.len()) };
+                V::Set(self.secure(placed(set, &places, upto), limit))
             }
             Func::Topcount | Func::Bottomcount => {
                 need(2)?;
@@ -1384,7 +1395,10 @@ impl<'a> Evaluator<'a> {
                 // (the reference server; they were ordered by the cell
                 // each stands at).
                 if args.len() == 2 {
-                    let mut out = self.eval_set(&args[0], ctx, None)?;
+                    // (The top: no more of the set than its first n is
+                    // asked for, unless elements may be hidden in it.)
+                    let ask = (lname == "topcount" && !self.secured).then_some(n);
+                    let mut out = self.eval_set(&args[0], ctx, ask)?;
                     if lname == "bottomcount" {
                         out.reverse();
                     }
@@ -1399,32 +1413,43 @@ impl<'a> Evaluator<'a> {
                             out.truncate(n);
                             return Ok(V::Set(self.secure(out, limit)));
                         }
-                        Kept::Compute(key, set) => (key, set),
-                        Kept::Not => (None, self.eval_set(&args[0], ctx, None)?),
+                        Kept::Compute(key, set) => (key, SetRead::Shared(set)),
+                        Kept::Not => (None, SetRead::Own(self.eval_set(&args[0], ctx, None)?)),
                     };
                 let value_expr = args.get(2).cloned();
                 self.prefetch_for(&set, ctx, |me, c| match &value_expr {
                     Some(e) => me.eval_scalar(e, c).map(|_| ()),
                     None => me.cell(c).map(|_| ()),
                 })?;
-                let mut keyed = Vec::with_capacity(set.len());
-                for t in set {
-                    let c = self.apply_tuple(ctx, &t);
+                let mut values = Vec::with_capacity(set.len());
+                for t in set.iter() {
+                    let c = self.apply_tuple(ctx, t);
                     let v = match args.get(2) {
                         Some(e) => self.eval_scalar(e, &c)?,
                         None => self.cell(&c)?,
                     };
-                    keyed.push((Self::num(&v), t));
+                    values.push(Self::num(&v));
                 }
-                if lname == "topcount" {
-                    keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
-                } else {
-                    keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                // The tuples' places in order of their values, equal ones
+                // as they stand in the set. (The tuples were sorted, a
+                // copy of a set held elsewhere, and the result copied again
+                // to keep it.)
+                let top = lname == "topcount";
+                let by = |a: &u32, b: &u32| {
+                    let (x, y) = (values[*a as usize], values[*b as usize]);
+                    (if top { y.total_cmp(&x) } else { x.total_cmp(&y) }).then(a.cmp(b))
+                };
+                let mut places: Vec<u32> = (0..set.len() as u32).collect();
+                if key.is_none() && n < places.len() {
+                    // Not kept: the first n are found and ordered, not all.
+                    if n > 0 {
+                        places.select_nth_unstable_by(n - 1, by);
+                    }
+                    places.truncate(n);
                 }
-                let mut out: Vec<Tuple> = keyed.into_iter().map(|(_, t)| t).collect();
-                self.keep_set(key, &out);
-                out.truncate(n);
-                V::Set(self.secure(out, limit))
+                places.sort_unstable_by(by);
+                self.keep_set(key, &places);
+                V::Set(self.secure(placed(set, &places, n), limit))
             }
             Func::Hierarchize => {
                 need(1)?;
