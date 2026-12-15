@@ -1387,3 +1387,40 @@ fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
     assert_eq!((north("Sales"), north("Costs")), (11.0, 1.0));
     assert_eq!(db.prepared_transactions(), 0);
 }
+
+/// A transaction that comes to own a cube with another transaction's
+/// writes to it left prepared, the catalog's decision on them made and
+/// not sent to the shard (their coordinator lost the shard's answer, its
+/// leader stopped), finishes them as decided and goes on at once: it reads
+/// the committed writes, and not the aborted ones. (It waited for the
+/// shard's leader to finish them after five seconds, or gave up first:
+/// under runs that restart a node, every run that wrote the cube took five
+/// seconds.)
+#[test]
+fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
+    for commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 2);
+        let north = {
+            let t = db.begin();
+            at(&t, "Sales", &["North", "Units"])
+        };
+        let txid = db
+            .prepare_without_decision("Sales", &[CellWrite { coords: north.clone(), value: CellValue::Number(3.0) }])
+            .unwrap();
+        let shards = if commit { vec![0] } else { Vec::new() };
+        db.execute(vec![Op::DecideTx { txid: txid.clone(), commit, shards }]).unwrap();
+        assert_eq!(db.prepared_transactions(), 1);
+        let began = std::time::Instant::now();
+        let mut t = db.begin();
+        t.lock_cube("Sales").unwrap();
+        assert!(began.elapsed() < Duration::from_millis(1500), "{commit}: owned after {:?}", began.elapsed());
+        assert_eq!(db.prepared_transactions(), 0, "{commit}");
+        let c = t.model().cube("Sales").unwrap().clone();
+        let read = t.read_cell(&c, &north).unwrap().as_number().unwrap_or(0.0);
+        assert_eq!(read, if commit { 3.0 } else { 0.0 }, "{commit}");
+        t.write_one("Sales", north, CellValue::Number(read + 1.0), false).unwrap();
+        t.commit().unwrap();
+        assert_eq!(units(&db, "North"), if commit { 4.0 } else { 1.0 }, "{commit}");
+    }
+}

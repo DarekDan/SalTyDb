@@ -4,11 +4,16 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Database, Model, Remote, WritesAccepted, MOVED};
+use super::{Database, Model, Op, Remote, WritesAccepted, MOVED};
 use crate::cube::Cube;
 use crate::error::{Error, Result};
 use crate::name::NameKey;
 use std::sync::Arc;
+
+/// How long a cube's new owner waits for decided two-phase writes to it
+/// before it finishes them itself (see [`Database::own_settled`]): their
+/// coordinator sends the decision at once, and is given the time to.
+const FINISH_DECIDED_AFTER: Duration = Duration::from_millis(250);
 
 /// What a node knows of the cube ownerships of a shard, as it tells a new
 /// leader of the shard (see [`Database::owners_of_shard`]).
@@ -251,6 +256,13 @@ impl Database {
     /// owner read the cube without them, their commit put them in, and the
     /// owner's write on what it had read took them out again.) Not had in
     /// time: given up again, and refused with `LockTimeout`.
+    ///
+    /// Those the catalog has decided and that stay prepared a moment on are
+    /// finished from here, as the decision says (see
+    /// [`Self::finish_decided`]): their coordinator lost the shard's answer
+    /// (its leader stopped), and the shard's leader finishes them on its own
+    /// only once they are five seconds old. (Waited for, every transaction
+    /// that came to own the cube meanwhile took that long, or gave up.)
     pub(super) fn own_settled(
         &self,
         cube: &Cube,
@@ -266,6 +278,7 @@ impl Database {
             return Ok(());
         }
         let _waiting = crate::cancel::waiting_for(|| format!("the prepared writes to cube '{}'", cube.name()));
+        let mut finish_at = Instant::now() + FINISH_DECIDED_AFTER;
         while self.has_prepared_writes(cube.name()) {
             let cancelled = crate::cancel::check();
             if cancelled.is_err() || Instant::now() >= deadline {
@@ -273,9 +286,59 @@ impl Database {
                 cancelled?;
                 return Err(Error::LockTimeout(cube.name().to_string()));
             }
+            if Instant::now() >= finish_at {
+                self.finish_decided(cube.name());
+                finish_at = Instant::now() + FINISH_DECIDED_AFTER;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
+    }
+
+    /// Sends the decision on each two-phase transaction with writes to cube
+    /// `name` prepared here that the catalog has decided to the leader of
+    /// its shard (`CommitTx` or `AbortTx`; one already finished does
+    /// nothing). Those without a decision are left to their coordinator and
+    /// the resolver. Sent from a thread of its own, one at a time per
+    /// transaction: the owner's wait stays bounded by its own deadline
+    /// however long the shard's leader takes to answer.
+    fn finish_decided(&self, name: &str) {
+        /// The transactions being finished (database, transaction, shard).
+        static FINISHING: parking_lot::Mutex<Vec<(String, String, u32)>> = parking_lot::Mutex::new(Vec::new());
+        let Some(remote) = self.remote.read().clone() else { return };
+        let key = NameKey::new(name);
+        let model = self.model();
+        for ((txid, _), p) in model.prepared.iter() {
+            if !p.writes.iter().any(|w| NameKey::new(&w.cube) == key) {
+                continue;
+            }
+            let op = match model.decisions.get(txid) {
+                Some(true) => Op::CommitTx { txid: txid.clone(), shard: p.shard },
+                Some(false) => Op::AbortTx { txid: txid.clone(), shard: p.shard },
+                None => continue,
+            };
+            let at = (self.name().to_string(), txid.clone(), p.shard);
+            {
+                let mut finishing = FINISHING.lock();
+                if finishing.contains(&at) {
+                    continue;
+                }
+                finishing.push(at.clone());
+            }
+            tracing::info!(%txid, shard = p.shard, ?op, cube = name, "two-phase commit: finishing a decided transaction for a cube's owner");
+            let remote = remote.clone();
+            let send = at.clone();
+            let started = std::thread::Builder::new().name("saltydb-finish-decided".into()).spawn(move || {
+                let (db, txid, shard) = &send;
+                if let Err(e) = remote.execute(db, Some(*shard), vec![op]) {
+                    tracing::warn!(%txid, error = %e, "two-phase commit: cannot finish yet");
+                }
+                FINISHING.lock().retain(|f| f != &send);
+            });
+            if started.is_err() {
+                FINISHING.lock().retain(|f| f != &at);
+            }
+        }
     }
 
     /// Whether a two-phase transaction's writes to cube `name` are prepared
