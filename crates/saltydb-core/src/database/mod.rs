@@ -715,13 +715,13 @@ impl Database {
                         }
                         past_the_end += 1;
                     }
-                    replay_record(&mut model, &r, cache_limit, &shards, &dir, &mut spills)?;
+                    replay_record(&mut model, r, cache_limit, &shards, &dir, &mut spills)?;
                     replayed += 1;
                 }
             }
             match next {
                 Some(c) => {
-                    replay_record(&mut model, &c, cache_limit, &shards, &dir, &mut spills)?;
+                    replay_record(&mut model, c, cache_limit, &shards, &dir, &mut spills)?;
                     replayed += 1;
                 }
                 None => break,
@@ -1605,23 +1605,18 @@ impl Database {
         out.into_iter().map(|(_, op, _)| op).collect()
     }
 
-    fn execute_cells(&self, ops: Vec<Op>) -> Result<u64> {
+    fn execute_cells(&self, mut ops: Vec<Op>) -> Result<u64> {
         let deadline = std::time::Instant::now() + Duration::from_secs(self.config.engine.lock_wait_seconds.max(1));
+        let given = gives_cells(&ops, self.config.engine.log_old_values);
         loop {
             let gate = crate::cancel::read(&self.gate, || "the database's model changes to end".into());
             self.refuse_if_broken()?;
             let model = self.model();
-            let mut batches: Vec<((Arc<Cube>, Writes), bool)> = Vec::with_capacity(ops.len());
-            for op in &ops {
-                if let Some((cube, cells)) = op.cell_writes() {
-                    batches.push((validate_writes(&model, cube, cells, op.adds())?, op.adds()));
-                }
-            }
             // Before the locks: the record encoded (a small write's too: it
             // was encoded under the cubes' locks and the log's), a large
             // write's numbers sorted into their run (the writers of a cube
             // do this at once).
-            let mut encoded = Wal::encode_ops(&ops)?;
+            let (batches, mut encoded) = validated_and_encoded(&model, &mut ops, given)?;
             let mut prepared: Vec<Option<crate::store::PreparedRun>> = batches
                 .iter()
                 .map(|((cube, writes), add)| if *add { None } else { cube.prepare_writes(writes) })
@@ -1638,6 +1633,9 @@ impl Database {
                 // any lock (its commit needs the gate), then validate again.
                 drop(locks);
                 drop(gate);
+                if given {
+                    ops = encoded.decode()?;
+                }
                 owned.wait_released(deadline)?;
                 continue;
             }

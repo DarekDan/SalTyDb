@@ -128,29 +128,36 @@ async fn a_body_that_stops_arriving_ends_its_request() {
     let idle = Some(Duration::from_millis(50));
     // (Nobody's share: nothing is counted.)
     let free = &mut Arc::new(bodies::BodyBudget::new(0, 0)).hold("db", "", false);
-    let whole = receive(body(&["{\"a\":", "1", "}"], true), 64, idle, free).await;
+    let whole = receive(body(&["{\"a\":", "1", "}"], true), None, 64, idle, free).await;
     assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"));
-    let one = receive(body(&["{}"], true), 64, idle, free).await;
+    let one = receive(body(&["{}"], true), None, 64, idle, free).await;
     assert!(matches!(&one, Ok(b) if &b[..] == b"{}"));
-    assert!(matches!(receive(body(&[], true), 64, idle, free).await, Ok(b) if b.is_empty()));
-    assert!(matches!(receive(body(&["{\"a\":"], false), 64, idle, free).await, Err(Receive::Stalled)));
-    assert!(matches!(receive(body(&["0123456789", "0123456789"], true), 16, idle, free).await, Err(Receive::TooLarge)));
-    // With no wait set for a stalled body, the same: whole, or too large.
-    let whole = receive(body(&["{\"a\":", "1", "}"], true), 64, None, free).await;
-    assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"));
-    assert!(matches!(receive(body(&["0123456789", "0123456789"], true), 16, None, free).await, Err(Receive::TooLarge)));
+    assert!(matches!(receive(body(&[], true), None, 64, idle, free).await, Ok(b) if b.is_empty()));
+    assert!(matches!(receive(body(&["{\"a\":"], false), None, 64, idle, free).await, Err(Receive::Stalled)));
+    let long = receive(body(&["0123456789", "0123456789"], true), None, 16, idle, free).await;
+    assert!(matches!(long, Err(Receive::TooLarge)));
+    // The length a request states is room made, not a bound: the body is
+    // what came, with or without idle time to wait, whatever was stated.
+    for idle in [idle, None] {
+        for stated in [None, Some(7), Some(2), Some(1 << 40)] {
+            let whole = receive(body(&["{\"a\":", "1", "}"], true), stated, 64, idle, free).await;
+            assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"), "{stated:?}");
+        }
+        let long = receive(body(&["0123456789", "0123456789"], true), Some(20), 16, idle, free).await;
+        assert!(matches!(long, Err(Receive::TooLarge)));
+    }
     // A body that passes its user's share as it arrives is refused there
     // (security M7), and holds nothing of the share afterwards.
     let piece: &'static str = "x".repeat(400 << 10).leak();
     let budget = Arc::new(bodies::BodyBudget::new(1, 1 << 20));
     let mut first = budget.hold("db", "bo", true);
-    let taken = receive(body(&[piece, piece], true), 1 << 20, idle, &mut first).await;
+    let taken = receive(body(&[piece, piece], true), None, 1 << 20, idle, &mut first).await;
     assert!(matches!(&taken, Ok(b) if b.len() == 800 << 10));
     let mut second = budget.hold("db", "bo", true);
-    let refused = receive(body(&[piece, piece], true), 1 << 20, idle, &mut second).await;
+    let refused = receive(body(&[piece, piece], true), None, 1 << 20, idle, &mut second).await;
     assert!(matches!(refused, Err(Receive::OverBudget)));
     drop((taken, first));
-    let again = receive(body(&[piece, piece], true), 1 << 20, idle, &mut second).await;
+    let again = receive(body(&[piece, piece], true), None, 1 << 20, idle, &mut second).await;
     assert!(again.is_ok());
     // An upload, likewise.
     let dir = tempfile::tempdir().unwrap();
@@ -159,4 +166,72 @@ async fn a_body_that_stops_arriving_ends_its_request() {
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     receive_into(body(&["all ", "of it"], true), &file, idle).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "all of it");
+}
+
+/// The room made for a body from the length its request states counts
+/// against its user's share before it is made: a request that states more
+/// than the share has left gets room for what came only, and the room made
+/// is what is held until the request ends (not only the bytes that came).
+#[tokio::test]
+async fn the_room_made_for_a_stated_length_counts_against_the_share_first() {
+    let kib = 1 << 10;
+    let quarter: &'static str = "x".repeat(256 * kib).leak();
+    let budget = Arc::new(bodies::BodyBudget::new(2, 1 << 20));
+    // The length stated is made whole at the second piece, and held whole
+    // (the body said 1 MiB and sent half of it).
+    let mut hold = budget.hold("db", "bo", true);
+    let half = receive(body(&[quarter, quarter], true), Some(1 << 20), 1 << 20, None, &mut hold).await;
+    assert!(matches!(&half, Ok(b) if b.len() == 512 * kib));
+    assert_eq!(budget.held_by("db", "bo"), 1 << 20);
+    drop((half, hold));
+    assert_eq!(budget.held_by("db", "bo"), 0);
+    // With 1.5 MiB of the user's 2 MiB held by another body, the 1 MiB
+    // stated does not fit: room for what came only, which does.
+    let mut other = budget.hold("db", "bo", true);
+    assert!(other.grow_to(1536 * kib));
+    let mut hold = budget.hold("db", "bo", true);
+    let half = receive(body(&[quarter, quarter], true), Some(1 << 20), 1 << 20, None, &mut hold).await;
+    assert!(matches!(&half, Ok(b) if b.len() == 512 * kib));
+    assert_eq!(budget.held_by("db", "bo"), 2048 * kib);
+    drop(hold);
+    // What came past the share is refused, the room or not.
+    let mut hold = budget.hold("db", "bo", true);
+    let three = receive(body(&[quarter, quarter, quarter], true), Some(1 << 20), 1 << 20, None, &mut hold).await;
+    assert!(matches!(three, Err(Receive::OverBudget)));
+    drop((hold, other));
+    assert_eq!(budget.held_by("db", "bo"), 0);
+}
+
+/// The room made for a body that comes in pieces is the length its request
+/// states, made once (no more than the largest body), or, past or without
+/// one, twice what it held: the block a body is put together in ends as
+/// long as the body, and holds no more than the body on the way when its
+/// length is stated.
+#[test]
+fn the_room_made_for_a_body_is_its_stated_length_made_once() {
+    let largest = 64 << 20;
+    for stated in [None, Some(largest), Some(9_000_000), Some(1 << 40), Some(10)] {
+        for piece in [7usize, 1000, 16 << 10, 400 << 10] {
+            let (mut came, mut room, mut most, mut made_times) = (piece, piece, piece, 0);
+            while came < stated.unwrap_or(20 << 20).min(largest) {
+                came += piece;
+                if came > room {
+                    let made = room_for(came, room, stated, largest);
+                    assert!(made >= came && made <= largest.max(came), "{stated:?} {piece} {came} {made}");
+                    match stated {
+                        Some(s) if s >= came && came <= largest => assert_eq!(made, s.min(largest), "{piece} {came}"),
+                        _ => assert!(made <= 2 * came, "{stated:?} {piece} {came} {made}"),
+                    }
+                    // (The piece kept as it came is let go once copied.)
+                    most = most.max(made + if made_times == 0 { piece } else { room });
+                    room = made;
+                    made_times += 1;
+                }
+            }
+            if let Some(stated) = stated.filter(|&s| s <= largest && s > piece && s % piece == 0) {
+                assert_eq!((room, made_times), (stated, 1), "{piece}");
+                assert!(most <= stated + piece, "{piece} {most}");
+            }
+        }
+    }
 }

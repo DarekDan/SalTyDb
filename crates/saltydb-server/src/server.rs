@@ -727,6 +727,8 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
         }
         _ => query,
     };
+    // (What the request says its body is long: see `receive`.)
+    let body_length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     // A page of another site may not change anything here in its visitor's
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
@@ -778,7 +780,9 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         }
                         (axum::body::Bytes::new(), Some(upload))
                     }
-                    None => match receive(body, registry.max_request_bytes, registry.body_idle, &mut held).await {
+                    None => match receive(body, body_length, registry.max_request_bytes, registry.body_idle, &mut held)
+                        .await
+                    {
                         Ok(b) => (b, None),
                         Err(Receive::OverBudget) => {
                             // (The rest of the body is not read: see `closing`.)
@@ -931,8 +935,12 @@ enum Receive {
 
 /// A request's body, whole, of `limit` bytes at most, counted against
 /// what its user's bodies may hold together as it arrives (`held`).
+/// `length` is how long the request says it is: a body that comes in
+/// several pieces is put together in a block of that size, made once
+/// (see `room_for`).
 async fn receive(
     body: AxumBody,
+    length: Option<usize>,
     limit: usize,
     idle: Option<Duration>,
     held: &mut bodies::BodyHold,
@@ -953,21 +961,49 @@ async fn receive(
         if total > limit {
             return Err(Receive::TooLarge);
         }
-        if !held.grow_to(total) {
-            return Err(Receive::OverBudget);
-        }
         // (Most bodies arrive in one piece, which is kept as it came.)
-        match first.take() {
-            None if all.is_empty() => first = Some(data),
-            held => {
-                if let Some(f) = held {
-                    all.extend_from_slice(&f);
-                }
-                all.extend_from_slice(&data);
+        if first.is_none() && all.is_empty() {
+            if !held.grow_to(total) {
+                return Err(Receive::OverBudget);
             }
+            first = Some(data);
+            continue;
         }
+        if total > all.capacity() {
+            // The room made counts against the user's share before it is
+            // made (not only the bytes come): failing that, room for what
+            // has come, no more.
+            let room = room_for(total, all.capacity(), length, limit);
+            let room = if held.grow_to(room) {
+                room
+            } else if held.grow_to(total) {
+                total
+            } else {
+                return Err(Receive::OverBudget);
+            };
+            all.reserve_exact(room - all.len());
+        }
+        if let Some(f) = first.take() {
+            all.extend_from_slice(&f);
+        }
+        all.extend_from_slice(&data);
     }
     Ok(first.unwrap_or_else(|| all.into()))
+}
+
+/// The room a body put together from pieces is given when `needed` bytes
+/// of it have come and the block holds `had`: the length the request
+/// states (`length`, no more than `limit`), made once, or, without one
+/// (or past it), twice as much as before. (Grown by doubling, the block was
+/// up to twice the body, and was held so until the request was answered.)
+/// The room made counts against its user's share before it is made (see
+/// `receive`): a request that states a long body and sends little holds
+/// its user's share as if it had sent it all.
+fn room_for(needed: usize, had: usize, length: Option<usize>, limit: usize) -> usize {
+    match length {
+        Some(stated) if stated >= needed => stated.min(limit).max(needed),
+        _ => needed.max(had.saturating_mul(2)).min(limit).max(needed),
+    }
 }
 
 fn stalled() -> Reply {

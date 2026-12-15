@@ -1805,7 +1805,84 @@ pub(super) fn validate_writes(
     cells: &[CellWrite],
     add: bool,
 ) -> Result<(Arc<Cube>, Writes)> {
-    validate_writes_as(model, cube_name, cells, add, false)
+    validate_cells(model, cube_name, Cells::Lent(cells), add, false)
+}
+
+/// [`validate_writes`] of cells given up: each cell's coordinates become
+/// those of the write as it is applied, where they were copied (a large
+/// write was held twice, as the cells asked for and as the cells applied).
+pub(super) fn validate_writes_given(
+    model: &Model,
+    cube_name: &str,
+    cells: Vec<CellWrite>,
+    add: bool,
+) -> Result<(Arc<Cube>, Writes)> {
+    validate_cells(model, cube_name, Cells::Given(cells), add, false)
+}
+
+/// A write of this many cells or more that is not a transaction's gives
+/// its cells up to the write as it is applied (see [`gives_cells`]).
+static GIVEN_CELLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 16);
+
+/// Sets `GIVEN_CELLS` (tests and measurements); gives what it was.
+#[doc(hidden)]
+pub fn set_given_cells(n: usize) -> usize {
+    GIVEN_CELLS.swap(n, Ordering::Relaxed)
+}
+
+/// Whether a write of cells that is not a transaction's gives its cells up
+/// to the write as it is applied, once its record is encoded: a large one
+/// (its cells were held twice from then on, as the cells asked for and as
+/// the cells applied: 380 MB at most for two million cells, 274 MB now).
+/// Not with `Engine.LogOldValues`, which reads the cells asked for again
+/// under the locks.
+pub(super) fn gives_cells(ops: &[Op], log_old_values: bool) -> bool {
+    let cells: usize = ops.iter().filter_map(Op::cell_writes).map(|(_, cells)| cells.len()).sum();
+    cells >= GIVEN_CELLS.load(Ordering::Relaxed) && !log_old_values
+}
+
+/// The writes of `ops` validated, each with whether it adds, and the
+/// record of `ops` encoded. `given` (see [`gives_cells`]): the record is
+/// encoded first and `ops` is left empty (the record holds the cells asked
+/// for: `EncodedOps::decode`).
+#[allow(clippy::type_complexity)]
+pub(super) fn validated_and_encoded(
+    model: &Model,
+    ops: &mut Vec<Op>,
+    given: bool,
+) -> Result<(Vec<((Arc<Cube>, Writes), bool)>, crate::wal::EncodedOps)> {
+    let mut batches = Vec::with_capacity(ops.len());
+    if given {
+        let encoded = Wal::encode_ops(&ops[..])?;
+        for op in std::mem::take(ops) {
+            let add = op.adds();
+            if let Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } = op {
+                batches.push((validate_writes_given(model, &cube, cells, add)?, add));
+            }
+        }
+        return Ok((batches, encoded));
+    }
+    for op in &ops[..] {
+        if let Some((cube, cells)) = op.cell_writes() {
+            batches.push((validate_writes(model, cube, cells, op.adds())?, op.adds()));
+        }
+    }
+    Ok((batches, Wal::encode_ops(&ops[..])?))
+}
+
+/// The cells of a write to validate: the caller's still, or its no more.
+enum Cells<'a> {
+    Lent(&'a [CellWrite]),
+    Given(Vec<CellWrite>),
+}
+
+impl Cells<'_> {
+    fn all(&self) -> &[CellWrite] {
+        match self {
+            Cells::Lent(cells) => cells,
+            Cells::Given(cells) => cells,
+        }
+    }
 }
 
 /// `validate_writes`, for cells a node applies from its shard's log
@@ -1825,6 +1902,17 @@ pub(super) fn validate_writes_as(
     add: bool,
     accepted: bool,
 ) -> Result<(Arc<Cube>, Writes)> {
+    validate_cells(model, cube_name, Cells::Lent(cells), add, accepted)
+}
+
+fn validate_cells(
+    model: &Model,
+    cube_name: &str,
+    given: Cells<'_>,
+    add: bool,
+    accepted: bool,
+) -> Result<(Arc<Cube>, Writes)> {
+    let cells = given.all();
     let cube = model.cube(cube_name)?.clone();
     let dims = model.cube_dims(&cube)?;
     if model.has_locks() && !accepted {
@@ -1850,7 +1938,8 @@ pub(super) fn validate_writes_as(
     };
     let mut out = Vec::with_capacity(cells.len());
     let mut skipped = 0usize;
-    for cell in cells {
+    // What a cell is written as; `None` for one that is left out.
+    let mut checked = |cell: &CellWrite| -> Result<Option<CellValue>> {
         if cell.coords.len() != dims.len() {
             return Err(Error::WrongArity { expected: dims.len(), got: cell.coords.len() });
         }
@@ -1923,7 +2012,7 @@ pub(super) fn validate_writes_as(
                     super::left_out(format!("cells of '{}', the first: {e}", cube.name()));
                 }
                 skipped += 1;
-                continue;
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
@@ -1936,7 +2025,23 @@ pub(super) fn validate_writes_as(
                 Error::RuleApplies(at)
             });
         }
-        out.push((cell.coords.clone().into_boxed_slice(), value));
+        Ok(Some(value))
+    };
+    match given {
+        Cells::Lent(cells) => {
+            for cell in cells {
+                if let Some(value) = checked(cell)? {
+                    out.push((cell.coords.clone().into_boxed_slice(), value));
+                }
+            }
+        }
+        Cells::Given(cells) => {
+            for cell in cells {
+                if let Some(value) = checked(&cell)? {
+                    out.push((cell.coords.into_boxed_slice(), value));
+                }
+            }
+        }
     }
     Ok((cube, out))
 }

@@ -60,7 +60,7 @@ impl BodyBudget {
     }
 
     #[cfg(test)]
-    fn held_by(&self, database: &str, user: &str) -> usize {
+    pub(super) fn held_by(&self, database: &str, user: &str) -> usize {
         self.held.lock().get(&(database.to_string(), user.to_string())).copied().unwrap_or(0)
     }
 }

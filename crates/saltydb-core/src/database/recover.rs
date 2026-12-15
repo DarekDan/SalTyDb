@@ -6,7 +6,7 @@ use super::*;
 /// Applies one log record to the model during recovery.
 pub(super) fn replay_record(
     model: &mut Model,
-    record: &LogRecord,
+    record: LogRecord,
     cache_limit: usize,
     shards: &Shards,
     dir: &Path,
@@ -15,9 +15,10 @@ pub(super) fn replay_record(
     let ts = record.timestamp_us / 1000;
     let mut staged = std::mem::take(model);
     let mut effects: Vec<Effect> = Vec::new();
-    let failed = |e: Error| Error::Log(format!("replay of LSN {} failed: {e}", record.lsn));
-    for op in &record.ops {
-        if let Op::SpilledCells { file, .. } = op {
+    let lsn = record.lsn;
+    let failed = |e: Error| Error::Log(format!("replay of LSN {lsn} failed: {e}"));
+    for op in record.ops {
+        if let Op::SpilledCells { file, .. } = &op {
             // The cells of the file, a frame at a time, where the record
             // stands among the operations.
             Effect::apply_all(std::mem::take(&mut effects), ts, shards);
@@ -31,10 +32,36 @@ pub(super) fn replay_record(
                 Ok(())
             })
             .map_err(failed)?;
-            spills.push((record.lsn, path));
+            spills.push((lsn, path));
             continue;
         }
-        stage(&mut staged, op, &mut effects, cache_limit, ts).map_err(failed)?;
+        let adds = op.adds();
+        let op = match op {
+            // The cells of a large write a part at a time, as a file of
+            // spilled cells gives them, each part let go of once it is
+            // applied (every cell of the record was held again as the write
+            // to apply, beside the record and the bytes it was read from:
+            // two million cells in one record were replayed holding 381 MB
+            // at most).
+            Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } if cells.len() > SPILL_FRAME_CELLS => {
+                Effect::apply_all(std::mem::take(&mut effects), ts, shards);
+                let mut cells = cells.into_iter();
+                loop {
+                    let cells: Vec<CellWrite> = cells.by_ref().take(SPILL_FRAME_CELLS).collect();
+                    if cells.is_empty() {
+                        break;
+                    }
+                    let cube = cube.clone();
+                    let part = if adds { Op::IncrementCells { cube, cells } } else { Op::WriteCells { cube, cells } };
+                    let mut effects: Vec<Effect> = Vec::new();
+                    stage(&mut staged, &part, &mut effects, cache_limit, ts).map_err(failed)?;
+                    Effect::apply_all(effects, ts, shards);
+                }
+                continue;
+            }
+            op => op,
+        };
+        stage(&mut staged, &op, &mut effects, cache_limit, ts).map_err(failed)?;
     }
     Effect::apply_all(effects, ts, shards);
     *model = staged;
