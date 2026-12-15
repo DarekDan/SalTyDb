@@ -265,7 +265,9 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
     write_whole(&node_pem, &cert.pem(), false).map_err(|e| io("write", &node_pem, e))?;
     let copy = out.join("ca.pem");
     if copy != ca_pem {
-        std::fs::copy(&ca_pem, &copy).map_err(|e| io("write", &copy, e))?;
+        // (Written as the others are: whole, and on the disk.)
+        let text = std::fs::read_to_string(&ca_pem).map_err(|e| io("read", &ca_pem, e))?;
+        write_whole(&copy, &text, false).map_err(|e| io("write", &copy, e))?;
     }
     Ok(())
 }
@@ -273,7 +275,10 @@ pub fn issue_node_certificate(node: &str, ca_dir: &std::path::Path, out: &std::p
 /// Writes a file whole or not at all (beside it first, on the disk, then in
 /// its place: a run stopped half way left half a key, which no later run
 /// could read); a private key its owner's alone where the system has file
-/// modes.
+/// modes. The folder is synced after: the file's name in it is the
+/// folder's change, and a machine that lost power after a run ended could
+/// come back without a file the run had reported written (a node's
+/// certificate kept and its authority's key gone).
 fn write_whole(path: &std::path::Path, text: &str, private: bool) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".new");
@@ -293,7 +298,8 @@ fn write_whole(path: &std::path::Path, text: &str, private: bool) -> std::io::Re
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&beside, path)
+        std::fs::rename(&beside, path)?;
+        sync_folder(path.parent().unwrap_or(std::path::Path::new(".")))
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&beside);
@@ -302,8 +308,44 @@ fn write_whole(path: &std::path::Path, text: &str, private: bool) -> std::io::Re
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The folders synced on this thread.
+    static SYNCED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes a folder's entries durable (a file renamed into it). Windows
+/// keeps a file's name with the file; a folder cannot be synced there.
+fn sync_folder(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(any(unix, test)))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (robustness X16): the files a certificate run writes
+    /// were renamed into place and their folders not synced (the copy of
+    /// the authority's certificate was not synced at all). Each file
+    /// written is followed by a sync of its folder.
+    #[test]
+    fn a_folder_is_synced_after_each_file_written_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, out) = (dir.path().join("authority"), dir.path().join("a"));
+        SYNCED.with(|s| s.borrow_mut().clear());
+        issue_node_certificate("a", &ca, &out).unwrap();
+        let synced = SYNCED.with(|s| s.borrow().clone());
+        // (The authority's key and certificate; the node's key, its
+        // certificate and its copy of the authority's.)
+        assert_eq!(synced, [ca.clone(), ca.clone(), out.clone(), out.clone(), out.clone()]);
+        assert_eq!(std::fs::read(out.join("ca.pem")).unwrap(), std::fs::read(ca.join("ca.pem")).unwrap());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "no file left beside");
+    }
 
     fn tls(dir: &std::path::Path, node: &str) -> ClusterTlsConfig {
         let d = dir.join(node);

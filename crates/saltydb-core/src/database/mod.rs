@@ -176,7 +176,7 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
         match self.db.remote.read().clone() {
             Some(r) if !self.db.serves_reads(cube) => {
                 self.db.refuse_if_unfinished(cube.shard())?;
-                Ok(r.leaf_cells(self.db.name(), cube.shard(), cube.name(), under.to_vec())?.into_pairs())
+                r.leaf_cells(self.db.name(), cube.shard(), cube.name(), under.to_vec())?.into_pairs_of(under.len())
             }
             _ => crate::spread::stored_leaves(self.model, cube, under),
         }
@@ -207,7 +207,9 @@ impl crate::spread::SpreadSource for DatabaseSource<'_> {
                 self.db.refuse_if_unfinished(cube.shard())?;
                 unders
                     .iter()
-                    .map(|u| Ok(r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())?.into_pairs()))
+                    .map(|u| {
+                        r.leaf_cells(self.db.name(), cube.shard(), cube.name(), u.to_vec())?.into_pairs_of(u.len())
+                    })
                     .collect()
             }
             _ => crate::spread::stored_leaves_many(self.model, cube, unders),
