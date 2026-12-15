@@ -272,3 +272,68 @@ fn a_large_write_that_waits_for_a_transaction_writes_every_cell() {
         assert_eq!(model.read_cell(cube, &number(i).coords).unwrap(), number(i).value, "cell {i}");
     }
 }
+
+/// Increments of more cells than a part of a replayed record holds, some
+/// cells more than once, add to the cells once each time they are asked
+/// for, as they are applied, replayed a part at a time, and when the write
+/// waited for a transaction that held its cube (its cells read back from
+/// its record): the same cells as the same increments with their cells kept.
+#[test]
+fn a_large_increment_adds_once_applied_waited_for_and_replayed() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = 600;
+    let increments = || -> Vec<CellWrite> {
+        let mut cells: Vec<CellWrite> = (0..rows * 500)
+            .map(|i| CellWrite { coords: vec![(i / 500) as u32, (i % 500) as u32], value: CellValue::Number(0.5) })
+            .collect();
+        // (Asked for again, in the part after: added twice.)
+        cells.extend((0..1000).map(|i| CellWrite { coords: vec![0, (i % 500) as u32], value: CellValue::Number(2.0) }));
+        cells
+    };
+    let read = |db: &Database| -> Vec<CellValue> {
+        let model = db.model();
+        let cube = model.cube("Grid").unwrap();
+        (0..rows as u32).flat_map(|r| [0, 1, 250, 499].map(|c| model.read_cell(cube, &[r, c]).unwrap())).collect()
+    };
+    let mut all = Vec::new();
+    for (given, held) in [(usize::MAX, false), (GIVEN, false), (GIVEN, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = config(dir.path());
+        let db = grid(&c, rows);
+        let base: Vec<CellWrite> = (0..rows * 500).map(number).collect();
+        db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: base }]).unwrap();
+        let was = saltydb_core::database::set_given_cells(given);
+        if held {
+            let mut holder = db.begin();
+            holder.lock_cube("Grid").unwrap();
+            std::thread::scope(|s| {
+                let write = s.spawn(|| {
+                    db.execute(vec![Op::IncrementCells { cube: "Grid".into(), cells: increments() }]).unwrap()
+                });
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert!(!write.is_finished(), "the increments did not wait for the transaction");
+                holder.commit().unwrap();
+                write.join().unwrap();
+            });
+        } else {
+            db.execute(vec![Op::IncrementCells { cube: "Grid".into(), cells: increments() }]).unwrap();
+        }
+        saltydb_core::database::set_given_cells(was);
+        {
+            let model = db.model();
+            let cube = model.cube("Grid").unwrap();
+            let base = |i: usize| match number(i).value {
+                CellValue::Number(n) => n,
+                _ => unreachable!(),
+            };
+            assert_eq!(model.read_cell(cube, &[0, 7]).unwrap(), CellValue::Number(base(7) + 0.5 + 4.0));
+            assert_eq!(model.read_cell(cube, &[1, 7]).unwrap(), CellValue::Number(base(507) + 0.5));
+        }
+        let now = read(&db);
+        drop(db);
+        let db = Database::open(c).unwrap();
+        assert!(read(&db) == now, "replayed, the cells differ (given from {given}, held {held})");
+        all.push(now);
+    }
+    assert!(all[0] == all[1] && all[1] == all[2], "the cells differ with the cells given up");
+}

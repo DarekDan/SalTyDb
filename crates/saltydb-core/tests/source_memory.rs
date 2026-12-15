@@ -177,3 +177,87 @@ fn memory_of_compiling_a_long_procedure() {
         mb(kept)
     );
 }
+
+/// A process over the members of a dimension, or of a subset that lists
+/// its elements, whose records add elements to the dimension, delete some
+/// and change the subset, gets the records the dimension and the subset
+/// held when the source was opened, in their order, as when every name was
+/// copied into a list before the first record.
+#[test]
+fn a_subset_source_gives_the_names_it_was_opened_with() {
+    use saltydb_ti::{DataSource, SourceValue, VarKind, Variable};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let name = |i: usize| format!("Ledger account {i:07}");
+    let mut ops = vec![Op::CreateDimension { name: "Account".into() }];
+    for i in 0..6 {
+        ops.push(Op::AddElement {
+            dimension: "Account".into(),
+            hierarchy: String::new(),
+            name: name(i),
+            element_type: saltydb_core::ElementType::Numeric,
+        });
+    }
+    ops.push(Op::CreateSubset {
+        dimension: "Account".into(),
+        hierarchy: String::new(),
+        name: "Listed".into(),
+        expression: None,
+        elements: [4, 1, 5, 0, 3, 2].into_iter().map(name).collect(),
+    });
+    db.execute(ops).unwrap();
+    let env = env(dir.path());
+    let mut p = ti::Process::new("Walk");
+    p.variables =
+        vec![Variable { name: "vName".into(), kind: VarKind::String, position: 1, start_byte: 0, end_byte: 0 }];
+    p.prolog = "n = 0;".into();
+    // (Each record adds an element at the front of the dimension and of the
+    // subset; the first deletes the third element and takes the subset's
+    // second out.)
+    p.data = "n = n + 1; TextOutput('seen.txt', vName); \
+              sAdded = 'Added ' | NumberToString(n); \
+              DimensionElementInsertDirect('Account', 'Ledger account 0000000', sAdded, 'N'); \
+              SubsetElementInsert('Account', 'Listed', sAdded, 1); \
+              IF(n = 1); DimensionElementDeleteDirect('Account', 'Ledger account 0000002'); \
+              SubsetElementDelete('Account', 'Listed', 3); ENDIF;"
+        .into();
+    for (subset, order) in [("All", [0, 1, 2, 3, 4, 5]), ("Listed", [4, 1, 5, 0, 3, 2])] {
+        p.data_source = DataSource {
+            kind: "SUBSET".into(),
+            properties: vec![
+                ("dataSourceNameForServer".into(), SourceValue::Text("Account".into())),
+                ("subset".into(), SourceValue::Text(subset.into())),
+            ],
+        };
+        let out = ti::execute_definition(&db, &p, &[], &env).unwrap();
+        assert!(matches!(out.status, ti::Status::CompletedSuccessfully), "{subset}: {:?}", out.status);
+        let seen = std::fs::read_to_string(dir.path().join("seen.txt")).unwrap();
+        let expected: Vec<String> = order.into_iter().map(|i| format!("\"{}\"", name(i))).collect();
+        assert_eq!(seen.lines().collect::<Vec<_>>(), expected, "{subset}");
+        // (The dimension and the subset changed: as they were, for the next.)
+        let model = db.model();
+        let h = model.dimension("Account").unwrap().default_hierarchy().unwrap();
+        assert!(h.members().len() == 11 && h.subset("Listed").unwrap().elements.len() == 11, "{subset}");
+        drop(model);
+        let mut ops =
+            vec![Op::DeleteDimension { name: "Account".into() }, Op::CreateDimension { name: "Account".into() }];
+        for i in 0..6 {
+            ops.push(Op::AddElement {
+                dimension: "Account".into(),
+                hierarchy: String::new(),
+                name: name(i),
+                element_type: saltydb_core::ElementType::Numeric,
+            });
+        }
+        ops.push(Op::CreateSubset {
+            dimension: "Account".into(),
+            hierarchy: String::new(),
+            name: "Listed".into(),
+            expression: None,
+            elements: [4, 1, 5, 0, 3, 2].into_iter().map(name).collect(),
+        });
+        db.execute(ops).unwrap();
+    }
+}
