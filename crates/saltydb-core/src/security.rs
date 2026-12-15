@@ -209,12 +209,14 @@ pub struct UserInfo {
     pub friendly_name: String,
     pub enabled: bool,
     /// PHC string (Argon2); `None` for users authenticated externally.
+    #[serde(deserialize_with = "crate::stored::required")]
     pub password_hash: Option<String>,
     /// Tokens applications sign in with as this user (see [`ApiToken`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<ApiToken>,
     /// When the password was last set (milliseconds since the Unix epoch;
     /// `Security.PasswordMaxAgeDays`).
+    #[serde(deserialize_with = "crate::stored::required")]
     pub password_set_ms: Option<u64>,
     /// Hashes of the passwords before the current one, newest first: as
     /// many as `Security.PasswordHistory` asked for when the password was
@@ -251,6 +253,7 @@ pub struct ApiToken {
     pub hash: String,
     pub created_ms: u64,
     /// When it stops working (milliseconds since the Unix epoch).
+    #[serde(deserialize_with = "crate::stored::required")]
     pub expires_ms: Option<u64>,
 }
 

@@ -701,7 +701,7 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             }
             let opts = MdxOptions {
                 strict_names,
-                conceal_unknown_members: db.config().security.hide_unknown_members,
+                conceal_unknown_members: crate::config::security(&db).hide_unknown_members,
                 ..Default::default()
             };
             let read = pin.clone();

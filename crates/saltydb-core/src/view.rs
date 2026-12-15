@@ -81,6 +81,7 @@ pub enum SubsetRef {
 pub struct ViewTitle {
     pub axis: ViewAxis,
     /// Selected element (default: the subset's first member).
+    #[serde(deserialize_with = "crate::stored::required")]
     pub selected: Option<String>,
 }
 
@@ -94,7 +95,7 @@ pub struct AxisMove {
     pub dimension: String,
     pub to: AxisPlace,
     /// The subset the entry takes (`None`: the one it has).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub subset: Option<SubsetRef>,
 }
 
@@ -125,32 +126,32 @@ pub enum TitleElement {
 pub struct ViewPatch {
     /// A native view's axes given: each replaces that axis, and a
     /// dimension put on one is taken off the axes not given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub columns: Option<Vec<ViewAxis>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub rows: Option<Vec<ViewAxis>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub titles: Option<Vec<ViewTitle>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub suppress_empty_columns: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub suppress_empty_rows: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub format_string: Option<String>,
     /// What the view gives as a process's data source (`ViewExtract`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub skip_zeroes: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub skip_calcs: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub skip_rule_values: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub skip_consolidated_strings: Option<bool>,
     /// A native view's dimension taken off its axis and put on another.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub axis_move: Option<AxisMove>,
     /// The view made an MDX view of this query.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::stored::required")]
     pub mdx: Option<String>,
     /// A native view's elements that are no more are left out of it (as
     /// the view functions of a process keep a view) before it is checked;

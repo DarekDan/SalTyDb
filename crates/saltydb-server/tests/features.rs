@@ -4,8 +4,8 @@ use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::DatabaseConfig;
 use saltydb_server::config::Config;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::{router, Registry};
 use serde_json::{json, Value};
 
@@ -1301,7 +1301,7 @@ fn wrong_passwords_hold_off_the_client_behind_a_trusted_proxy() {
     let serve = |dir: &std::path::Path, trusted: Vec<String>| {
         let mut db = DatabaseConfig::in_dir("db", dir.to_path_buf());
         db.storage.sync_mode = SyncMode::Never;
-        db.security.mode = saltydb_core::SecurityMode::Basic;
+        db.security.mode = saltydb_server::config::SecurityMode::Basic;
         db.security.admin_password = ADMIN_PASSWORD.into();
         let mut config = Config { databases: vec![db], ..Default::default() };
         config.server.trusted_proxies = trusted;
@@ -1339,7 +1339,7 @@ fn wrong_passwords_hold_off_the_client_behind_a_trusted_proxy() {
 fn a_password_has_twelve_characters_unless_configured() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let admin =
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{ADMIN_PASSWORD}")));
     let user = |name: &str, pw: &str| {
@@ -1359,7 +1359,7 @@ fn capabilities_operations_admin_and_password_policy() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.password_minimum_length = 8;
         c.security.maximum_login_attempts = 2;
     });
@@ -1461,7 +1461,7 @@ fn passwords_everyone_tries_first_are_refused_where_asked() {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("Admin:{ADMIN_PASSWORD}")));
     let dir = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.password_minimum_length = 8;
         c.security.password_deny_common = true;
     });
@@ -1488,7 +1488,7 @@ fn passwords_everyone_tries_first_are_refused_where_asked() {
 
     let dir = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.password_minimum_length = 8;
     });
     let a =
@@ -1535,7 +1535,7 @@ fn accept_language_is_passed_over() {
 fn application_tokens_and_impersonation() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -1726,8 +1726,8 @@ fn bearer_tokens_of_an_identity_provider() {
     std::fs::write(&keys, json!({ "keys": [jwk] }).to_string()).unwrap();
     let data = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(data.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Mixed;
-        c.security.oauth = Some(saltydb_core::OAuthConfig {
+        c.security.mode = saltydb_server::config::SecurityMode::Mixed;
+        c.security.oauth = Some(saltydb_server::config::OAuthConfig {
             issuer: "https://id.example.test".into(),
             audience: "cubes".into(),
             jwks_file: Some(keys.clone()),
@@ -1812,7 +1812,7 @@ fn bearer_tokens_of_unknown_users() {
     let keys = dir.path().join("keys.json");
     let (key, jwk) = provider_key("k1");
     std::fs::write(&keys, json!({ "keys": [jwk] }).to_string()).unwrap();
-    let oauth = saltydb_core::OAuthConfig {
+    let oauth = saltydb_server::config::OAuthConfig {
         jwks_file: Some(keys.clone()),
         auto_create_users: false,
         username_claim: "email".into(),
@@ -1827,7 +1827,7 @@ fn bearer_tokens_of_unknown_users() {
 
     let data = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(data.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Mixed;
+        c.security.mode = saltydb_server::config::SecurityMode::Mixed;
         c.security.oauth = Some(oauth.clone());
     });
     let who = |auth: &str| send(&base, "GET", "ActiveUser?$select=Name", &[("Authorization", auth)], Value::Null);
@@ -1854,7 +1854,7 @@ fn bearer_tokens_of_unknown_users() {
 
     let data = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(data.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.oauth = Some(oauth.clone());
     });
     let who = |auth: &str| send(&base, "GET", "ActiveUser?$select=Name", &[("Authorization", auth)], Value::Null);
@@ -2021,7 +2021,7 @@ fn requests_refused_before_their_bodies_are_answered() {
     assert!(all.is_empty(), "{} of 3,200 requests lost: {:?}", all.len(), &all[..all.len().min(5)]);
     // Refused for want of credentials.
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let lost = lost(&base, &root, &[(None, true, 401)], 200);
     assert!(lost.is_empty(), "{} of 200 requests lost: {:?}", lost.len(), &lost[..lost.len().min(5)]);
 }
@@ -2105,7 +2105,7 @@ fn a_refusal_before_the_body_says_whether_the_connection_stays() {
 fn administrators_are_out_of_a_security_administrators_reach() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2175,7 +2175,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
 fn sessions_follow_what_their_user_may_do_now() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2232,7 +2232,7 @@ fn sessions_follow_what_their_user_may_do_now() {
 fn async_results_and_documents_are_not_everyones() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2459,7 +2459,7 @@ fn cell_properties_left_out_of_a_query_are_there_when_asked_for() {
 fn streamed_responses_keep_the_callers_security() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2597,7 +2597,7 @@ fn names_cannot_be_tried_for_hidden_elements() {
     let answers = |conceal: bool| {
         let dir = tempfile::tempdir().unwrap();
         let (base, _registry) = start_with(dir.path(), |c| {
-            c.security.mode = saltydb_core::SecurityMode::Basic;
+            c.security.mode = saltydb_server::config::SecurityMode::Basic;
             c.security.hide_unknown_members = conceal;
         });
         let call = |who: &str, method: &str, path: &str, body: Value| {
@@ -2686,7 +2686,7 @@ fn names_cannot_be_tried_for_hidden_elements() {
 fn cellsets_are_their_users() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2734,7 +2734,7 @@ fn cellsets_are_their_users() {
 fn cluster_actions_are_for_administrators() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2782,7 +2782,7 @@ fn backups_and_purges_are_taken_over_the_api() {
     let backups = tempfile::tempdir().unwrap();
     let folder = backups.path().to_path_buf();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.storage.backup_directory = Some(folder);
     });
     let admin =
@@ -2799,7 +2799,7 @@ fn backups_and_purges_are_taken_over_the_api() {
     assert_eq!(a.status, 200, "{}", a.text);
     assert_eq!(a.json()["Left"], json!([]));
     let other = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(other.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(other.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let a = send(&base, "POST", "saltydb.Backup", &[("Authorization", &admin)], json!({}));
     assert!(a.status == 400 && a.text.contains("BackupDirectory"), "{} {}", a.status, a.text);
 }
@@ -2813,7 +2813,7 @@ fn backups_and_purges_are_taken_over_the_api() {
 fn element_security_hides_elements_in_every_navigation() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -2898,7 +2898,7 @@ fn element_security_hides_elements_in_every_navigation() {
 fn users_change_their_own_password() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let auth = |user: &str, pw: &str| {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}")))
     };
@@ -3258,7 +3258,7 @@ fn unreadable_dimensions_stay_closed_through_their_cubes() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let odile = auth("odile", "pw-of-some-length");
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let call =
         |who: &str, method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", who)], body);
     for (name, elements) in [("Slipway", ["s1", "s2"]), ("Hoistfee", ["Fee", "Tax"])] {
@@ -3348,7 +3348,7 @@ fn security_cubes_and_process_code_are_kept_from_users() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let brannock = auth("brannock", "pw-of-some-length");
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let call =
         |who: &str, method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", who)], body);
     assert_eq!(call(&admin, "POST", "Groups", json!({ "Name": "tallyhands" })).status, 201);
@@ -3471,7 +3471,7 @@ fn the_first_administrator_from_a_hashed_password() {
     assert!(saltydb_server::auth::is_password_hash(&hash) && !saltydb_server::auth::is_password_hash("gangway-pass"));
     let dir = tempfile::tempdir().unwrap();
     let served = saltydb_server::testkit::serve_database("db", dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.admin_password_hash = hash.clone();
     });
     let base = served.api();
@@ -3583,7 +3583,7 @@ fn logged_changes_name_their_user() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let rowan = auth("rowan", "pw-of-some-length");
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let call =
         |who: &str, method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", who)], body);
     for (name, elements) in [("Wharfside", vec!["w1", "w2"]), ("Toll", vec!["Fee"])] {
@@ -3651,7 +3651,7 @@ fn sign_ins_are_in_the_audit_log() {
     };
     let admin = auth("Admin", ADMIN_PASSWORD);
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let call =
         |who: &str, method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", who)], body);
     assert_eq!(call(&admin, "GET", "Cubes", Value::Null).status, 200);
@@ -3688,7 +3688,7 @@ fn refused_requests_are_in_the_audit_log() {
     };
     let admin = auth("Admin", ADMIN_PASSWORD);
     let dir = tempfile::tempdir().unwrap();
-    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, _registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let call = |who: &[(&str, &str)], method: &str, path: &str, body: Value| send(&base, method, path, who, body);
     let as_admin = [("Authorization", admin.as_str())];
     let a = call(&as_admin, "POST", "Users", json!({ "Name": "wren", "Password": "a-long-password" }));
@@ -3794,7 +3794,7 @@ fn guessed_passwords_are_held_off() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let dir = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.maximum_login_attempts = 3;
     });
     let status =
@@ -3845,7 +3845,7 @@ fn a_change_of_ones_own_password_can_need_the_current_one() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.password_change_needs_current = true;
     });
     let auth = |user: &str, pw: &str| {
@@ -4187,7 +4187,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
         let outside = tempfile::tempdir().unwrap();
         let backups = outside.path().join("backups");
         let (base, registry) = start_with(dir.path(), |c| {
-            c.security.mode = saltydb_core::SecurityMode::Basic;
+            c.security.mode = saltydb_server::config::SecurityMode::Basic;
             c.security.reauth_minutes = minutes;
             c.storage.backup_directory = Some(backups.clone());
         });
@@ -4303,7 +4303,7 @@ fn account_rules_remember_expire_and_disable() {
     let admin = auth("Admin", ADMIN_PASSWORD);
     let dir = tempfile::tempdir().unwrap();
     let (base, _registry) = start_with(dir.path(), |c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.password_history = 3;
         c.security.password_max_age_days = 30;
         c.security.max_inactive_days = 60;
@@ -4402,7 +4402,7 @@ fn a_deleted_users_name_can_be_forgotten() {
     };
     let admin = auth("Admin", ADMIN_PASSWORD);
     let dir = tempfile::tempdir().unwrap();
-    let (base, registry) = start_with(dir.path(), |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let (base, registry) = start_with(dir.path(), |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let as_admin =
         |method: &str, path: &str, body: Value| send(&base, method, path, &[("Authorization", &admin)], body);
     for d in ["Area", "Figure"] {

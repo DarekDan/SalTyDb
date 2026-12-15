@@ -297,7 +297,7 @@ fn sets(dir: &std::path::Path) {
 /// Large cellsets and long lists through REST.
 fn rest(dir: &std::path::Path) {
     let mut config = Config::default();
-    let mut db = DatabaseConfig::in_dir("db", dir.join("rest"));
+    let mut db = saltydb_server::config::DatabaseConfig::in_dir("db", dir.join("rest"));
     db.storage.sync_mode = SyncMode::Never;
     config.databases = vec![db];
     let registry = std::sync::Arc::new(saltydb_server::Registry::open(&config).expect("registry"));

@@ -28,9 +28,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Written {
 fn the_access_line_names_the_user() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
-    let mut db = saltydb_core::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
+    let mut db = crate::config::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
     db.storage.sync_mode = saltydb_core::config::SyncMode::Never;
-    db.security.mode = saltydb_core::SecurityMode::Basic;
+    db.security.mode = crate::config::SecurityMode::Basic;
     db.security.admin_password = "admin-password".into();
     let registry = Arc::new(Registry::open(&Config { databases: vec![db], ..Config::default() }).unwrap());
     let app = crate::router(registry);

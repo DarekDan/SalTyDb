@@ -36,6 +36,7 @@ pub mod secrets;
 pub mod security;
 pub(crate) mod slice;
 pub mod spread;
+pub mod stored;
 pub(crate) mod striped;
 pub use saltydb_store::store;
 pub mod ti;
@@ -126,8 +127,7 @@ pub fn with_stack_of<R>(room: usize, size: usize, f: impl FnOnce() -> R) -> R {
 
 pub use checkpoint::{snapshot_files, snapshot_stream_manifest, snapshot_stream_parts, SNAPSHOT_STREAM_HEAD};
 pub use config::{
-    ClusterMembership, ClusterRole, DatabaseConfig, MemberNode, OAuthConfig, SecurityConfig, SecurityMode,
-    ShardingConfig,
+    ClusterMembership, ClusterRole, DatabaseConfig, HostSettings, MemberNode, PasswordRules, ShardingConfig,
 };
 pub use cube::{CellKind, Cube};
 pub use database::{

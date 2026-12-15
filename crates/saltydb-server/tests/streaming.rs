@@ -5,8 +5,8 @@ use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::DatabaseConfig;
 use saltydb_server::config::Config;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::{router, Registry};
 use serde_json::{json, Value};
 

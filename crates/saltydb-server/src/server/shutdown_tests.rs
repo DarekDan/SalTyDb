@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn running_work_is_joined_before_the_databases_shut_down() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = saltydb_core::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
+    let mut db = crate::config::DatabaseConfig::in_dir("db", dir.path().to_path_buf());
     db.storage.sync_mode = saltydb_core::config::SyncMode::Never;
     let mut config = Config { databases: vec![db], ..Config::default() };
     config.server.shutdown_seconds = 1;

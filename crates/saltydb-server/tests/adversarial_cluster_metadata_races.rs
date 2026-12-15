@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::{CellValue, DatabaseConfig};
+use saltydb_core::CellValue;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::config::{ClusterConfig, ClusterNode, Config};
 use saltydb_server::{router, Registry};
 use serde_json::{json, Value};
@@ -91,7 +92,7 @@ impl Cluster {
         let mut db = DatabaseConfig::in_dir(DB, dir.join(IDS[me]));
         db.storage.sync_mode = SyncMode::Never;
         if self.secure {
-            db.security.mode = saltydb_core::SecurityMode::Basic;
+            db.security.mode = saltydb_server::config::SecurityMode::Basic;
             db.security.admin_password = ADMIN_PASSWORD.into();
         }
         cfg.databases = vec![db];

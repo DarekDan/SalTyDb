@@ -13,8 +13,8 @@ use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use saltydb_core::DatabaseConfig;
 use saltydb_server::config::Config;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::Registry;
 use serde_json::{json, Value};
 

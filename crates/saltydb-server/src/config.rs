@@ -1,11 +1,12 @@
 //! The server's configuration: one JSON file with the HTTP server, the logs,
 //! fault reports, the cluster and the databases. (What a database is
-//! configured with is the engine's: `saltydb_core::config`.)
+//! configured with is the engine's, `saltydb_core::config`, but for how its
+//! requests are authenticated: [`SecurityConfig`].)
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use saltydb_core::config::*;
+use saltydb_core::config::{EngineConfig, HostSettings, PasswordRules, ProcessConfig, ShardingConfig, StorageConfig};
 use saltydb_core::{Error, NameKey, Result};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,274 @@ pub struct Config {
     /// Multi-node deployment (see docs/design/sharding.md). Absent: a
     /// single node owning every shard.
     pub cluster: Option<ClusterConfig>,
+}
+
+/// One hosted database as the configuration file gives it: what the engine
+/// is configured with (`saltydb_core::DatabaseConfig`) and, in `Security`,
+/// how the server authenticates its requests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct DatabaseConfig {
+    pub name: String,
+    pub storage: StorageConfig,
+    pub engine: EngineConfig,
+    pub sharding: ShardingConfig,
+    pub security: SecurityConfig,
+    pub processes: ProcessConfig,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        DatabaseConfig::of_engine(&saltydb_core::DatabaseConfig::default())
+    }
+}
+
+impl DatabaseConfig {
+    /// A database storing its files under `dir` (handy for tests).
+    pub fn in_dir(name: &str, dir: impl Into<PathBuf>) -> Self {
+        DatabaseConfig::of_engine(&saltydb_core::DatabaseConfig::in_dir(name, dir))
+    }
+
+    /// What the engine is given: its own settings, the password rules, and
+    /// the server's settings to keep with the database (see [`security`]).
+    pub fn engine(&self) -> saltydb_core::DatabaseConfig {
+        saltydb_core::DatabaseConfig {
+            name: self.name.clone(),
+            storage: self.storage.clone(),
+            engine: self.engine.clone(),
+            sharding: self.sharding.clone(),
+            security: PasswordRules {
+                password_minimum_length: self.security.password_minimum_length,
+                password_deny_common: self.security.password_deny_common,
+                password_history: self.security.password_history,
+            },
+            processes: self.processes.clone(),
+            host: HostSettings::new(self.security.clone()),
+        }
+    }
+
+    /// The configuration a database runs with, as the file would give it.
+    pub fn of_engine(engine: &saltydb_core::DatabaseConfig) -> DatabaseConfig {
+        DatabaseConfig {
+            name: engine.name.clone(),
+            storage: engine.storage.clone(),
+            engine: engine.engine.clone(),
+            sharding: engine.sharding.clone(),
+            security: SecurityConfig {
+                password_minimum_length: engine.security.password_minimum_length,
+                password_deny_common: engine.security.password_deny_common,
+                password_history: engine.security.password_history,
+                ..engine.host.get::<SecurityConfig>().cloned().unwrap_or_default()
+            },
+            processes: engine.processes.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.engine().validate()?;
+        if !self.security.admin_password.is_empty() && !self.security.admin_password_hash.is_empty() {
+            return Err(Error::Config("Security takes AdminPassword or AdminPasswordHash, not both".into()));
+        }
+        // A token is this provider's, and meant for this server, by its
+        // issuer and audience: without them any token signed by a key of
+        // the set signs in (with a provider of many tenants, any tenant's).
+        if matches!(self.security.mode, SecurityMode::OAuth | SecurityMode::Mixed) {
+            if let Some(o) = &self.security.oauth {
+                if o.issuer.is_empty() || o.audience.is_empty() {
+                    return Err(Error::Config(format!(
+                        "database {:?}: Security.OAuth.Issuer and Security.OAuth.Audience must both be set",
+                        self.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How the requests of a database are authenticated: the `Security` section
+/// it was opened with by the server ([`DatabaseConfig::engine`]). One opened
+/// without it (not by the server) is shut to every request: its section is
+/// not known, and a database whose section were lost must not be served as
+/// open to all (the file's default, `Mode` `None`). Basic sign-in with no
+/// first password, so no one signs in to it.
+pub fn security(db: &saltydb_core::Database) -> &SecurityConfig {
+    static SHUT: std::sync::OnceLock<SecurityConfig> = std::sync::OnceLock::new();
+    db.config().host.get::<SecurityConfig>().unwrap_or_else(|| {
+        SHUT.get_or_init(|| SecurityConfig { mode: SecurityMode::Basic, ..SecurityConfig::default() })
+    })
+}
+
+/// How requests are authenticated (see docs/security.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecurityMode {
+    /// No authentication: every request runs as an administrator.
+    None,
+    /// The reference server native users (HTTP Basic, password hashes kept by SalTyDB).
+    Basic,
+    /// OAuth 2.0 / OpenID Connect bearer tokens (e.g. Okta).
+    OAuth,
+    /// Both Basic and OAuth bearer tokens.
+    Mixed,
+}
+
+/// A database's `Security` section: how its requests are authenticated,
+/// which only the server reads, and the rules a new password keeps
+/// (`PasswordMinimumLength`, `PasswordDenyCommon`, `PasswordHistory`), which
+/// the engine is given too ([`DatabaseConfig::engine`]: processes set
+/// passwords).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct SecurityConfig {
+    pub mode: SecurityMode,
+    /// Administrator created on first login when the database has no such
+    /// user yet (member of ADMIN).
+    pub admin_user: String,
+    /// Its initial password (change it after the first login): sealed
+    /// (`saltydb --seal`), from `SALTYDB_ADMIN_PASSWORD`, or in clear text
+    /// in the configuration file, where the server replaces it by its hash
+    /// (`AdminPasswordHash`) when it starts.
+    pub admin_password: String,
+    /// Its initial password as an Argon2 hash (`saltydb --hash-password`),
+    /// instead of `AdminPassword`: the configuration then does not hold
+    /// the password itself.
+    pub admin_password_hash: String,
+    /// Idle minutes before a session (`SalTyDBSessionToken`) expires.
+    pub session_timeout_minutes: u64,
+    /// Hours a session lasts however busy it is kept (0: as long as it is
+    /// used): its user signs in again after that.
+    pub session_max_hours: u64,
+    /// A user who changes their own password gives the current one too
+    /// (`CurrentPassword` beside `Password`): a session taken over by
+    /// someone else then cannot be made the taker's for good. Off: as the
+    /// reference server, whose clients send the new password alone.
+    pub password_change_needs_current: bool,
+    #[serde(rename = "OAuth")]
+    pub oauth: Option<OAuthConfig>,
+    /// Shortest password accepted (0: any), as the reference server's
+    /// `PasswordMinimumLength`. 12 by default, as password standards ask
+    /// (the reference server's 0 lets one letter be a password).
+    pub password_minimum_length: usize,
+    /// Refuse the passwords tried first by anyone guessing (`password`,
+    /// `123456`, `qwerty` and their like: see
+    /// `security::common_password`), whatever their length.
+    pub password_deny_common: bool,
+    /// Failed Basic logins in a row after which an account is disabled
+    /// (0: never), as the reference server's `MaximumLoginAttempts`.
+    pub maximum_login_attempts: u32,
+    /// Days a password lasts (0: for good): a Basic sign-in with an older
+    /// one is refused until an administrator sets a new one (the only
+    /// administrator is let in).
+    pub password_max_age_days: u32,
+    /// How many of a user's last passwords, the current one included, a
+    /// new one may not be (0: none is asked about; 1: the current one; at
+    /// most 24). The earlier ones are kept as hashes.
+    pub password_history: u32,
+    /// Days without a sign-in after which an account is disabled at its
+    /// next sign-in with a password or an application token (0: never; the
+    /// only administrator never). Counted from the last sign-in, the
+    /// password last set, the account made or enabled again, whichever
+    /// came last.
+    pub max_inactive_days: u32,
+    /// Minutes since its user last gave their credentials within which a
+    /// session may change users, groups, security cells or tokens, take a
+    /// backup or a purge, or change the configuration (0: any time). A
+    /// request that sends the credentials again always may.
+    pub reauth_minutes: u64,
+    /// A query that names a member no element has is answered, for a user
+    /// elements of that dimension may be hidden from, as one naming a
+    /// hidden element (the name is no member), not with an error: by
+    /// which of the two a name was answered, the user learned which names
+    /// are elements they may not see. Off: as the reference server (and a
+    /// mistyped name is an error for everyone).
+    pub hide_unknown_members: bool,
+    /// The databases of this server whose signed-in users are taken here
+    /// for the users of the same names (queries and cell writes that reach
+    /// this database from a request to one of them). Users, passwords and
+    /// identity providers are each database's own: a name signed in to
+    /// another database is nobody here unless that database is listed.
+    pub trust_users_of: Vec<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        let rules = PasswordRules::default();
+        SecurityConfig {
+            mode: SecurityMode::None,
+            admin_user: "Admin".into(),
+            admin_password: String::new(),
+            admin_password_hash: String::new(),
+            session_timeout_minutes: 60,
+            session_max_hours: 0,
+            password_change_needs_current: false,
+            oauth: None,
+            password_minimum_length: rules.password_minimum_length,
+            password_deny_common: rules.password_deny_common,
+            maximum_login_attempts: 0,
+            password_max_age_days: 0,
+            password_history: rules.password_history,
+            max_inactive_days: 0,
+            reauth_minutes: 0,
+            hide_unknown_members: false,
+            trust_users_of: Vec::new(),
+        }
+    }
+}
+
+/// Bearer token validation (RS256 / ES256 JWTs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
+pub struct OAuthConfig {
+    /// Expected `iss` (e.g. `https://example.okta.com/oauth2/default`).
+    pub issuer: String,
+    /// Expected `aud`: the token's audience, or one of its several. A
+    /// token with no `aud` is for here when its `client_id` is this.
+    pub audience: String,
+    /// JSON Web Key Set URL (fetched at start and when an unknown key id
+    /// appears).
+    pub jwks_url: Option<String>,
+    /// Or a local JWKS file.
+    pub jwks_file: Option<std::path::PathBuf>,
+    /// Claim holding the user name (the token's `sub` where it has none).
+    /// `sub` by default: the subject is the one a provider never lets
+    /// change, where a name a user can change would sign them in as
+    /// another user.
+    /// A claim inside another is named by a path with dots
+    /// (`realm_access.roles`).
+    pub username_claim: String,
+    /// Claim holding group names: a list, or one name (mapped to the
+    /// reference server groups of the same name; a name given as a path,
+    /// `/name`, by the name). Named by a path with dots where it lies
+    /// inside another claim.
+    pub groups_claim: String,
+    /// Create unknown users on first login.
+    pub auto_create_users: bool,
+    /// The signature algorithms a token may be signed with. Symmetric ones
+    /// (`HS256`, ...) are never taken, listed or not: the keys are
+    /// published.
+    pub algorithms: Vec<String>,
+    /// Whether a token's group claim may put its user in `ADMIN`,
+    /// `DataAdmin`, `SecurityAdmin` or `OperationsAdmin`. Off: those are
+    /// given here, by an administrator, and a claim naming one is passed
+    /// over (whoever names groups at the provider would administer this
+    /// database).
+    pub administrator_groups_from_token: bool,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        OAuthConfig {
+            issuer: String::new(),
+            audience: String::new(),
+            jwks_url: None,
+            jwks_file: None,
+            username_claim: "sub".into(),
+            groups_claim: "groups".into(),
+            auto_create_users: true,
+            algorithms: vec!["RS256".into(), "ES256".into()],
+            administrator_groups_from_token: false,
+        }
+    }
 }
 
 /// Nodes of a cluster. Every node gets the same `Nodes` list and its own
@@ -1110,8 +1379,8 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
             assert!(Config::from_json(&text).is_ok(), "{path}");
         }
         assert_eq!(cfg.databases.len(), 2);
-        assert_eq!(cfg.databases[0].storage.sync_mode, SyncMode::Never);
-        assert_eq!(cfg.databases[1].storage.sync_mode, SyncMode::Always);
+        assert_eq!(cfg.databases[0].storage.sync_mode, saltydb_core::config::SyncMode::Never);
+        assert_eq!(cfg.databases[1].storage.sync_mode, saltydb_core::config::SyncMode::Always);
     }
 
     /// The administrator's first password is read from the file as a hash,
@@ -1238,5 +1507,130 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert!(Config::from_json(r#"{"Databases":[{"Name":"bad name"}]}"#).is_err());
         assert!(Config::from_json(r#"{"Databases":[]}"#).is_err());
         assert!(Config::from_json(r#"{"Server":{"DefaultDatabase":"Nope"}}"#).is_err());
+    }
+    /// A database's `Security` section with every key given.
+    const SECURITY_GIVEN: &str = r#"{"Mode":"Mixed","AdminUser":"Root","AdminPassword":"","AdminPasswordHash":"h","SessionTimeoutMinutes":7,"SessionMaxHours":3,"PasswordChangeNeedsCurrent":true,"OAuth":{"Issuer":"https://id.example.org","Audience":"api://db","JwksUrl":"https://id.example.org/keys","JwksFile":"keys.json","UsernameClaim":"email","GroupsClaim":"realm.roles","AutoCreateUsers":false,"Algorithms":["ES256"],"AdministratorGroupsFromToken":true},"PasswordMinimumLength":9,"PasswordDenyCommon":true,"MaximumLoginAttempts":4,"PasswordMaxAgeDays":90,"PasswordHistory":5,"MaxInactiveDays":30,"ReauthMinutes":15,"HideUnknownMembers":true,"TrustUsersOf":["other"]}"#;
+
+    /// The section as the defaults write it.
+    const SECURITY_DEFAULT: &str = r#"{"Mode":"None","AdminUser":"Admin","AdminPassword":"","AdminPasswordHash":"","SessionTimeoutMinutes":60,"SessionMaxHours":0,"PasswordChangeNeedsCurrent":false,"OAuth":null,"PasswordMinimumLength":12,"PasswordDenyCommon":false,"MaximumLoginAttempts":0,"PasswordMaxAgeDays":0,"PasswordHistory":0,"MaxInactiveDays":0,"ReauthMinutes":0,"HideUnknownMembers":false,"TrustUsersOf":[]}"#;
+
+    fn with_security(security: &str) -> Result<Config> {
+        Config::from_json(&format!(r#"{{"Databases":[{{"Name":"d","Security":{security}}}]}}"#))
+    }
+
+    /// The `Security` section of a database reads as it always did, whichever
+    /// crate keeps each setting: every key to its value, the keys left out to
+    /// their defaults, and it is written back key for key.
+    #[test]
+    fn the_security_section_reads_and_writes_as_before() {
+        let cfg = with_security(SECURITY_GIVEN).unwrap();
+        let db = &cfg.databases[0];
+        let s = &db.security;
+        assert_eq!(s.mode, SecurityMode::Mixed);
+        assert_eq!(
+            (s.admin_user.as_str(), s.admin_password.as_str(), s.admin_password_hash.as_str()),
+            ("Root", "", "h")
+        );
+        assert_eq!((s.session_timeout_minutes, s.session_max_hours, s.password_change_needs_current), (7, 3, true));
+        assert_eq!((s.password_minimum_length, s.password_deny_common, s.password_history), (9, true, 5));
+        assert_eq!((s.maximum_login_attempts, s.password_max_age_days, s.max_inactive_days), (4, 90, 30));
+        assert_eq!((s.reauth_minutes, s.hide_unknown_members), (15, true));
+        assert_eq!(s.trust_users_of, ["other"]);
+        let o = s.oauth.as_ref().unwrap();
+        assert_eq!((o.issuer.as_str(), o.audience.as_str()), ("https://id.example.org", "api://db"));
+        assert_eq!(o.jwks_url.as_deref(), Some("https://id.example.org/keys"));
+        assert_eq!(o.jwks_file.as_deref(), Some(Path::new("keys.json")));
+        assert_eq!((o.username_claim.as_str(), o.groups_claim.as_str()), ("email", "realm.roles"));
+        assert!(!o.auto_create_users && o.administrator_groups_from_token);
+        assert_eq!(o.algorithms, ["ES256"]);
+        let written = |db: &DatabaseConfig| serde_json::to_value(db).unwrap();
+        assert_eq!(written(db)["Security"].to_string(), SECURITY_GIVEN);
+        let keys: Vec<String> = written(db).as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["Name", "Storage", "Engine", "Sharding", "Security", "Processes"]);
+
+        // Nothing given: the defaults, and an OAuth section's own.
+        for cfg in [with_security("{}").unwrap(), Config::from_json(r#"{"Databases":[{"Name":"d"}]}"#).unwrap()] {
+            assert_eq!(written(&cfg.databases[0])["Security"].to_string(), SECURITY_DEFAULT);
+        }
+        let cfg = with_security(r#"{"OAuth":{}}"#).unwrap();
+        assert_eq!(
+            written(&cfg.databases[0])["Security"]["OAuth"].to_string(),
+            r#"{"Issuer":"","Audience":"","JwksUrl":null,"JwksFile":null,"UsernameClaim":"sub","GroupsClaim":"groups","AutoCreateUsers":true,"Algorithms":["RS256","ES256"],"AdministratorGroupsFromToken":false}"#
+        );
+    }
+
+    /// And what it refuses, it refuses in the same words.
+    #[test]
+    fn the_security_section_is_refused_as_before() {
+        let said = |security: &str| with_security(security).unwrap_err().to_string();
+        for (security, error) in [
+            (r#"{"Mod":"Basic"}"#, "unknown field `Mod`, expected one of `Mode`, `AdminUser`, `AdminPassword`, `AdminPasswordHash`, `SessionTimeoutMinutes`, `SessionMaxHours`, `PasswordChangeNeedsCurrent`, `OAuth`, `PasswordMinimumLength`, `PasswordDenyCommon`, `MaximumLoginAttempts`, `PasswordMaxAgeDays`, `PasswordHistory`, `MaxInactiveDays`, `ReauthMinutes`, `HideUnknownMembers`, `TrustUsersOf` at line 1 column 43"),
+            (r#"{"Mode":"Token"}"#, "unknown variant `Token`, expected one of `None`, `Basic`, `OAuth`, `Mixed` at line 1 column 52"),
+            (r#"{"OAuth":{"Isuer":"x"}}"#, "unknown field `Isuer`, expected one of `Issuer`, `Audience`, `JwksUrl`, `JwksFile`, `UsernameClaim`, `GroupsClaim`, `AutoCreateUsers`, `Algorithms`, `AdministratorGroupsFromToken` at line 1 column 54"),
+            (r#"{"SessionTimeoutMinutes":"60"}"#, "invalid type: string \"60\", expected u64 at line 1 column 66"),
+            (r#"{"PasswordHistory":25}"#, "Security.PasswordHistory is at most 24"),
+            (r#"{"AdminPassword":"a","AdminPasswordHash":"b"}"#, "Security takes AdminPassword or AdminPasswordHash, not both"),
+            (r#"{"Mode":"OAuth","OAuth":{"Issuer":"https://id.example.org"}}"#, "database \"d\": Security.OAuth.Issuer and Security.OAuth.Audience must both be set"),
+            (r#"{"Mode":"Mixed","OAuth":{"Audience":"a"}}"#, "database \"d\": Security.OAuth.Issuer and Security.OAuth.Audience must both be set"),
+            // (The first fault found is the one said: the order is kept.)
+            (r#"{"PasswordHistory":25,"AdminPassword":"a","AdminPasswordHash":"b"}"#, "Security.PasswordHistory is at most 24"),
+        ] {
+            assert_eq!(said(security), format!("Configuration error: {error}."), "{security}");
+        }
+        // (An OAuth section without issuer and audience is no fault where
+        // tokens are not taken, nor is the mode without the section.)
+        with_security(r#"{"Mode":"Basic","OAuth":{}}"#).unwrap();
+        with_security(r#"{"Mode":"OAuth"}"#).unwrap();
+        with_security(r#"{"PasswordHistory":24}"#).unwrap();
+        // A fault of the database outside the section comes first.
+        let both = r#"{"Databases":[{"Name":"d","Storage":{"LogSegmentBytes":1},"Security":{"PasswordHistory":25}}]}"#;
+        assert_eq!(
+            Config::from_json(both).unwrap_err().to_string(),
+            "Configuration error: Storage.LogSegmentBytes must be at least 4096."
+        );
+    }
+    /// A database the server opens has its `Security` section with it: the
+    /// password rules as the engine's own, the rest for the server to find
+    /// again, and its configuration is shown as the file gave it.
+    #[test]
+    fn a_database_is_opened_with_its_security_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut given = with_security(SECURITY_GIVEN).unwrap().databases.remove(0);
+        given.storage.data_directory = dir.path().join("given");
+        given.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let engine = given.engine();
+        let rules = &engine.security;
+        assert_eq!((rules.password_minimum_length, rules.password_deny_common, rules.password_history), (9, true, 5));
+        let db = saltydb_core::Database::open(engine).unwrap();
+        let kept = security(&db);
+        assert_eq!((kept.mode, kept.reauth_minutes, kept.hide_unknown_members), (SecurityMode::Mixed, 15, true));
+        assert_eq!(kept.oauth.as_ref().unwrap().audience, "api://db");
+        let written = |db: &DatabaseConfig| serde_json::to_value(db).unwrap();
+        assert_eq!(written(&DatabaseConfig::of_engine(db.config())), written(&given));
+        assert_eq!(written(&DatabaseConfig::of_engine(db.config()))["Security"].to_string(), SECURITY_GIVEN);
+
+        // The registry opens each database of the file with its section.
+        let mut file = with_security(r#"{"Mode":"Basic","AdminPasswordHash":"h","ReauthMinutes":3}"#).unwrap();
+        file.databases[0].storage.data_directory = dir.path().join("registry");
+        file.databases[0].storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let registry = crate::Registry::open(&file).unwrap();
+        let opened = registry.databases().next().unwrap();
+        let kept = security(opened);
+        assert_eq!((kept.mode, kept.admin_password_hash.as_str(), kept.reauth_minutes), (SecurityMode::Basic, "h", 3));
+    }
+
+    /// A database opened without its `Security` section (not by the server)
+    /// is not served as open to all, as the section's defaults would have
+    /// it: it takes Basic sign-in, with no first password to sign in with.
+    #[test]
+    fn a_database_opened_without_its_security_section_is_shut() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = saltydb_core::DatabaseConfig::in_dir("bare", dir.path().join("bare"));
+        let bare = saltydb_core::Database::open(bare).unwrap();
+        let shut = security(&bare);
+        assert_eq!(shut.mode, SecurityMode::Basic);
+        assert!(shut.admin_password.is_empty() && shut.admin_password_hash.is_empty());
+        // (The file's own default stays no authentication.)
+        assert_eq!(SecurityConfig::default().mode, SecurityMode::None);
     }
 }

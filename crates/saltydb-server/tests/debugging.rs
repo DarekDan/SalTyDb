@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use saltydb_core::DatabaseConfig;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::testkit::http::{self, Answered};
 use serde_json::{json, Value};
 
@@ -840,7 +840,7 @@ fn many_sessions_of_several_users_at_once() {
     };
     let root = serve(|c| {
         c.security.admin_password = "root-password".into();
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.processes.debug_timeout_seconds = 600;
     });
     let admin = root.as_user(&auth("Admin", "root-password"));

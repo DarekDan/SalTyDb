@@ -19,8 +19,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::{CellValue, CellWrite, Database, DatabaseConfig, Op, SecurityMode};
+use saltydb_core::{CellValue, CellWrite, Database, Op};
 use saltydb_server::config::Config;
+use saltydb_server::config::{DatabaseConfig, SecurityMode};
 use saltydb_server::testkit::http;
 use serde_json::{json, Value};
 

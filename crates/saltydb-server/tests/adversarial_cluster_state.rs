@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::DatabaseConfig;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::config::{ClusterConfig, ClusterNode, Config};
 use saltydb_server::{router, Registry};
 use serde_json::{json, Value};

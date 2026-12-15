@@ -1268,7 +1268,7 @@ fn basic(user: &str, password: &str) -> String {
 /// second user (ada, who administers nothing).
 fn secured(tune: impl FnOnce(&mut Config)) -> (Server, String, String) {
     let s = configured(|c| {
-        c.databases[0].security.mode = saltydb_core::SecurityMode::Basic;
+        c.databases[0].security.mode = saltydb_server::config::SecurityMode::Basic;
         c.databases[0].security.admin_password = ADMIN_PASSWORD.into();
         // (The users these tests make have short passwords.)
         c.databases[0].security.password_minimum_length = 0;

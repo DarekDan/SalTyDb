@@ -48,6 +48,7 @@ pub struct Cmd {
     pub timestamp_us: u64,
     pub ops: Vec<Op>,
     /// Shard groups: what the write was validated against.
+    #[serde(deserialize_with = "saltydb_core::stored::required")]
     pub shard: Option<ShardWrite>,
     /// Several writes in one entry (the fields above are then unused): the
     /// cell writes of a shard that were waiting to be proposed when the
@@ -58,10 +59,10 @@ pub struct Cmd {
     pub batch: Vec<Cmd>,
     /// A piece of a command too large for one entry (the fields above
     /// are then unused, but for the time).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "saltydb_core::stored::required")]
     pub part: Option<Part>,
     /// Who made the change: the log record of every replica names them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "saltydb_core::stored::required")]
     pub user: Option<String>,
 }
 
@@ -643,7 +644,7 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Opt
 /// in the file `format`. A folder of another version is refused, not
 /// read (see `check_format`).
 const FORMAT_FILE: &str = "format";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// Refuses a group's folder written in another format, and marks a new
 /// one with this version's. A folder with consensus state and no mark is
@@ -2405,5 +2406,20 @@ mod tests {
         // Purging drops entries from both.
         log.purge_upto(LogId::new(leader(2, 1), n - 5)).unwrap();
         assert_eq!(indexes(&log.read_range(1, n + 1).unwrap()), (n - 4..=n).map(|i| (2, i)).collect::<Vec<_>>());
+    }
+    /// A command's `Option` fields are written when they are `None` too,
+    /// and a command without one is refused (`saltydb_core::stored`).
+    #[test]
+    fn a_command_without_an_option_field_is_refused() {
+        let cmd = Cmd { timestamp_us: 1, ops: Vec::new(), shard: None, batch: Vec::new(), part: None, user: None };
+        let ciborium::Value::Map(whole) = ciborium::Value::serialized(&cmd).unwrap() else { panic!("a map") };
+        for field in ["shard", "part", "user"] {
+            let mut left = whole.clone();
+            left.retain(|(k, _)| k.as_text() != Some(field));
+            assert_eq!(left.len() + 1, whole.len(), "{field} is written");
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&ciborium::Value::Map(left), &mut bytes).unwrap();
+            assert!(ciborium::from_reader::<Cmd, _>(&bytes[..]).is_err(), "read without {field}");
+        }
     }
 }

@@ -593,7 +593,7 @@ fn a_log_of_another_version_is_refused() {
                 changed += as_other(&path);
             } else if path.extension().is_some_and(|x| x == "sdtl") {
                 let mut bytes = std::fs::read(&path).unwrap();
-                assert_eq!(bytes[8..12], 4u32.to_le_bytes());
+                assert_eq!(bytes[8..12], 5u32.to_le_bytes());
                 bytes[8] = 3;
                 std::fs::write(&path, bytes).unwrap();
                 changed += 1;

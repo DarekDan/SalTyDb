@@ -154,7 +154,7 @@ fn server(tune: impl FnOnce(&mut Config)) -> Server {
 /// A server whose callers sign in (`Admin` with [`PW`]), with cube C.
 fn secured(tune: impl FnOnce(&mut Config)) -> Server {
     let s = server(|c| {
-        c.databases[0].security.mode = saltydb_core::SecurityMode::Basic;
+        c.databases[0].security.mode = saltydb_server::config::SecurityMode::Basic;
         c.databases[0].security.admin_password = PW.into();
         // (The users these tests make have short passwords.)
         c.databases[0].security.password_minimum_length = 0;

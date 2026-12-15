@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::DatabaseConfig;
 use saltydb_server::config::Config;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::{router, Registry};
 use serde_json::{json, Value};
 
@@ -286,7 +286,7 @@ fn sessions_by_number() {
     let mut config = Config::default();
     let mut db = DatabaseConfig::in_dir("db", dir.path().to_path_buf());
     db.storage.sync_mode = SyncMode::Never;
-    db.security.mode = saltydb_core::SecurityMode::Basic;
+    db.security.mode = saltydb_server::config::SecurityMode::Basic;
     db.security.admin_password = "admin-pw".into();
     config.databases = vec![db];
     let registry = Arc::new(Registry::open(&config).unwrap());

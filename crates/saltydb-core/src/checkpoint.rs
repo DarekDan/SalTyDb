@@ -1466,9 +1466,11 @@ pub(crate) struct CubeSnapshot {
     pub data_updated_ms: u64,
     /// Shard owning the cube.
     pub shard: u32,
+    #[serde(deserialize_with = "crate::stored::required")]
     pub rules: Option<String>,
     pub views: Vec<crate::view::View>,
     /// The move that last brought the cube to its shard.
+    #[serde(deserialize_with = "crate::stored::required")]
     pub moved: Option<crate::cube::Moved>,
 }
 
@@ -1555,6 +1557,7 @@ fn is_zero(n: &u64) -> bool {
 struct Head {
     lsn: u64,
     shard_lsns: Vec<(u32, u64)>,
+    #[serde(deserialize_with = "crate::stored::required")]
     cluster: Option<crate::config::ClusterMembership>,
     decisions: Vec<(String, bool)>,
     awaiting: Vec<(String, Vec<u32>)>,
@@ -2027,7 +2030,7 @@ mod stored_fields_tests {
             views: Vec::new(),
             moved: None,
         };
-        // (An `Option` left out reads as `None` whatever the attributes say.)
+        // (Its `Option`s: `stored::tests`.)
         for field in ["created_ms", "data_updated_ms", "shard", "views"] {
             assert!(refused_without(&cube, field), "CubeSnapshot.{field}");
         }
@@ -2067,5 +2070,25 @@ mod stored_fields_tests {
         for field in ["add", "meant", "coords"] {
             assert!(refused_without(&named, field), "NamedCells.{field}");
         }
+    }
+    /// The header frame says the cluster's members also where there is no
+    /// cluster (as null): one without them is refused.
+    #[test]
+    fn a_header_without_its_cluster_is_refused() {
+        let head = super::HeadOut {
+            lsn: 1,
+            shard_lsns: &[],
+            cluster: &None,
+            decisions: &[],
+            awaiting: &[],
+            decisions_dropped: 0,
+            locks: &[],
+            reservations: &[],
+            cubes: &[],
+            attribute_cubes: &[],
+            catalog_lsn: 0,
+        };
+        let (nulls, read) = crate::stored::testing::nulls_and_not_refused::<super::Head>(&head);
+        assert_eq!((nulls, read), (vec!["cluster".to_string()], Vec::new()));
     }
 }

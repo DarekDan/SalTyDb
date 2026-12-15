@@ -178,7 +178,7 @@ fn admin_password_from_environment(cfg: &mut Config) -> Result<(), String> {
 /// to make one with: nobody could ever administer it. Refused at start.
 fn check_administrators(registry: &Registry) -> Result<(), String> {
     for db in registry.databases() {
-        let security = &db.config().security;
+        let security = saltydb_server::config::security(db);
         if !security.admin_password_hash.is_empty()
             && !saltydb_server::auth::is_password_hash(&security.admin_password_hash)
         {
@@ -194,19 +194,22 @@ fn check_administrators(registry: &Registry) -> Result<(), String> {
         // (The first password serves only while there is no administrator:
         // kept in the file afterwards, it is a password for nothing that
         // anyone who reads the file still learns.)
-        if any_admin && !security.admin_password.is_empty() && security.mode != saltydb_core::SecurityMode::None {
+        if any_admin
+            && !security.admin_password.is_empty()
+            && security.mode != saltydb_server::config::SecurityMode::None
+        {
             tracing::warn!(
                 database = db.name(),
                 "Security.AdminPassword is given although the database has an administrator: it is no longer used, remove it"
             );
         }
-        if security.mode == saltydb_core::SecurityMode::None
+        if security.mode == saltydb_server::config::SecurityMode::None
             || !security.admin_password.is_empty()
             || !security.admin_password_hash.is_empty()
         {
             continue;
         }
-        if !any_admin && security.mode != saltydb_core::SecurityMode::OAuth {
+        if !any_admin && security.mode != saltydb_server::config::SecurityMode::OAuth {
             return Err(format!(
                 "database '{}' has no administrator and its configuration gives no password to make one with: set Databases[].Security.AdminPasswordHash (make it with saltydb --hash-password), or SALTYDB_ADMIN_PASSWORD (SALTYDB_ADMIN_PASSWORD_FILE) in the environment",
                 db.name()
@@ -509,7 +512,7 @@ fn serve(cfg: &Config, listening: impl FnOnce()) -> Result<(), String> {
     // front may be the one that speaks TLS).
     if tls.is_none()
         && !cfg.server.binds_loopback()
-        && cfg.databases.iter().any(|d| d.security.mode != saltydb_core::SecurityMode::None)
+        && cfg.databases.iter().any(|d| d.security.mode != saltydb_server::config::SecurityMode::None)
     {
         tracing::warn!(
             %addr,
