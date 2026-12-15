@@ -128,29 +128,36 @@ async fn a_body_that_stops_arriving_ends_its_request() {
     let idle = Some(Duration::from_millis(50));
     // (Nobody's share: nothing is counted.)
     let free = &mut Arc::new(bodies::BodyBudget::new(0, 0)).hold("db", "", false);
-    let whole = receive(body(&["{\"a\":", "1", "}"], true), 64, idle, free).await;
+    let whole = receive(body(&["{\"a\":", "1", "}"], true), None, 64, idle, free).await;
     assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"));
-    let one = receive(body(&["{}"], true), 64, idle, free).await;
+    let one = receive(body(&["{}"], true), None, 64, idle, free).await;
     assert!(matches!(&one, Ok(b) if &b[..] == b"{}"));
-    assert!(matches!(receive(body(&[], true), 64, idle, free).await, Ok(b) if b.is_empty()));
-    assert!(matches!(receive(body(&["{\"a\":"], false), 64, idle, free).await, Err(Receive::Stalled)));
-    assert!(matches!(receive(body(&["0123456789", "0123456789"], true), 16, idle, free).await, Err(Receive::TooLarge)));
-    // With no wait set for a stalled body, the same: whole, or too large.
-    let whole = receive(body(&["{\"a\":", "1", "}"], true), 64, None, free).await;
-    assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"));
-    assert!(matches!(receive(body(&["0123456789", "0123456789"], true), 16, None, free).await, Err(Receive::TooLarge)));
+    assert!(matches!(receive(body(&[], true), None, 64, idle, free).await, Ok(b) if b.is_empty()));
+    assert!(matches!(receive(body(&["{\"a\":"], false), None, 64, idle, free).await, Err(Receive::Stalled)));
+    let long = receive(body(&["0123456789", "0123456789"], true), None, 16, idle, free).await;
+    assert!(matches!(long, Err(Receive::TooLarge)));
+    // The length a request states is room made, not a bound: the body is
+    // what came, with or without idle time to wait, whatever was stated.
+    for idle in [idle, None] {
+        for stated in [None, Some(7), Some(2), Some(1 << 40)] {
+            let whole = receive(body(&["{\"a\":", "1", "}"], true), stated, 64, idle, free).await;
+            assert!(matches!(&whole, Ok(b) if &b[..] == b"{\"a\":1}"), "{stated:?}");
+        }
+        let long = receive(body(&["0123456789", "0123456789"], true), Some(20), 16, idle, free).await;
+        assert!(matches!(long, Err(Receive::TooLarge)));
+    }
     // A body that passes its user's share as it arrives is refused there
     // (security M7), and holds nothing of the share afterwards.
     let piece: &'static str = "x".repeat(400 << 10).leak();
     let budget = Arc::new(bodies::BodyBudget::new(1, 1 << 20));
     let mut first = budget.hold("db", "bo", true);
-    let taken = receive(body(&[piece, piece], true), 1 << 20, idle, &mut first).await;
+    let taken = receive(body(&[piece, piece], true), None, 1 << 20, idle, &mut first).await;
     assert!(matches!(&taken, Ok(b) if b.len() == 800 << 10));
     let mut second = budget.hold("db", "bo", true);
-    let refused = receive(body(&[piece, piece], true), 1 << 20, idle, &mut second).await;
+    let refused = receive(body(&[piece, piece], true), None, 1 << 20, idle, &mut second).await;
     assert!(matches!(refused, Err(Receive::OverBudget)));
     drop((taken, first));
-    let again = receive(body(&[piece, piece], true), 1 << 20, idle, &mut second).await;
+    let again = receive(body(&[piece, piece], true), None, 1 << 20, idle, &mut second).await;
     assert!(again.is_ok());
     // An upload, likewise.
     let dir = tempfile::tempdir().unwrap();

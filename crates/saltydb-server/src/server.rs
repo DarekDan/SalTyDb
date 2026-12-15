@@ -727,6 +727,8 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
         }
         _ => query,
     };
+    // (What the request says its body is long: see `receive`.)
+    let body_length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     // A page of another site may not change anything here in its visitor's
     // name (a browser sends the visitor's session, or reaches a server
     // without security at all, with whatever a page asks it to send).
@@ -778,7 +780,9 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                         }
                         (axum::body::Bytes::new(), Some(upload))
                     }
-                    None => match receive(body, registry.max_request_bytes, registry.body_idle, &mut held).await {
+                    None => match receive(body, body_length, registry.max_request_bytes, registry.body_idle, &mut held)
+                        .await
+                    {
                         Ok(b) => (b, None),
                         Err(Receive::OverBudget) => {
                             // (The rest of the body is not read: see `closing`.)
@@ -931,8 +935,13 @@ enum Receive {
 
 /// A request's body, whole, of `limit` bytes at most, counted against
 /// what its user's bodies may hold together as it arrives (`held`).
+/// `length` is how long the request says it is: a body that comes in
+/// several pieces is put together in a block of that size, made once
+/// (grown as the pieces came, the block was up to twice the body, and was
+/// held so until the request was answered).
 async fn receive(
     body: AxumBody,
+    length: Option<usize>,
     limit: usize,
     idle: Option<Duration>,
     held: &mut bodies::BodyHold,
@@ -959,8 +968,12 @@ async fn receive(
         // (Most bodies arrive in one piece, which is kept as it came.)
         match first.take() {
             None if all.is_empty() => first = Some(data),
-            held => {
-                if let Some(f) = held {
+            kept => {
+                if let Some(f) = kept {
+                    // (No more than the limit on the request's word: a
+                    // body longer than it says is cut off by the
+                    // connection, one shorter never fills the block.)
+                    all.reserve_exact(length.map_or(0, |l| l.min(limit)).max(f.len() + data.len()));
                     all.extend_from_slice(&f);
                 }
                 all.extend_from_slice(&data);

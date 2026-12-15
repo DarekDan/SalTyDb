@@ -781,3 +781,149 @@ fn cell_updates_are_read_as_they_come() {
     );
     assert!(peak < tree / 2, "{peak} bytes held to write cells whose body is a tree of {tree}");
 }
+
+/// A request's body that comes in several pieces is put together in a block
+/// of the length the request states: grown as the pieces came, the block
+/// was up to twice the body, and was held so while the request was answered.
+#[test]
+fn a_request_body_is_held_in_a_block_of_its_length() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (Not valid JSON: refused as soon as it is read, so what is held at
+    // most is the body as it was received.)
+    let body = vec![b'x'; 9 << 20];
+    let headers = [("Content-Type", "application/json")];
+    let url = format!("{api}/Cubes('C')/tm1.UpdateCells");
+    let started = std::time::Instant::now();
+    let (status, peak) = least_peak(|| http::send("POST", &url, &headers, Some(&body)).unwrap().status().as_u16());
+    assert_eq!(status, 400);
+    println!(
+        "a body of {:.2} MB: peak {:.2} MB, three requests in {:?}",
+        body.len() as f64 / MB,
+        peak as f64 / MB,
+        started.elapsed()
+    );
+    assert!(peak < body.len() + body.len() / 8, "{peak} bytes held to receive a body of {}", body.len());
+}
+
+/// The cells of a box of a cellset with what they expand (`GetPartition`
+/// with `$expand`) are rendered as they are sent: every cell of the box
+/// was rendered into one tree before the first byte.
+#[test]
+fn a_partition_with_expansions_is_written_as_it_is_sent() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    let mdx = json!({ "MDX": "SELECT {[D].[D].Members} ON 0, {[M].[M].Members} ON 1 FROM [C]" });
+    let (status, v) = json_of("POST", api, "ExecuteMDX", Some(mdx));
+    assert_eq!(status, 201, "{v}");
+    let id = v["ID"].as_str().unwrap().to_string();
+    let cells = ELEMENTS * 2;
+    let alias = saltydb_server::compat::SCHEMA_ALIAS;
+    let expand = "$select=Ordinal,Value&$expand=Members($select=Name)";
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin=0,End={})?{expand}", cells - 1);
+    let started = std::time::Instant::now();
+    let ((status, bytes), peak) = least_peak(|| send("GET", api, &path, None));
+    let took = started.elapsed();
+    assert_eq!(status, 200);
+    // The same cells as the cellset's own listing of them gives.
+    let (_, v) = json_of("GET", api, &path, None);
+    let (_, all) = json_of("GET", api, &format!("Cellsets('{id}')/Cells?{expand}"), None);
+    assert_eq!(v["value"].as_array().unwrap().len(), cells);
+    assert_eq!(v["value"], all["value"]);
+    let names: Vec<&str> =
+        v["value"][ELEMENTS + 7]["Members"].as_array().unwrap().iter().map(|m| m["Name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["m2", "Element number 7"]);
+    // A box between two corners, in the order of the ordinals.
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin={},End={})?{expand}", ELEMENTS + 3, 2);
+    let (_, v) = json_of("GET", api, &path, None);
+    let ordinals: Vec<u64> = v["value"].as_array().unwrap().iter().map(|c| c["Ordinal"].as_u64().unwrap()).collect();
+    assert_eq!(ordinals, [2, 3, ELEMENTS as u64 + 2, ELEMENTS as u64 + 3], "{v}");
+    // What cannot be expanded is refused before anything is sent.
+    let path = format!("Cellsets('{id}')/{alias}.GetPartition(Begin=0,End=9)?$expand=Nothing");
+    assert_eq!(send("GET", api, &path, None).0, 400);
+    println!(
+        "a partition of {cells} cells with their members: {:.2} MB sent, peak {:.2} MB, three requests in {took:?}",
+        bytes as f64 / MB,
+        peak as f64 / MB
+    );
+    assert!(peak < bytes, "{peak} bytes held to send {bytes}");
+}
+
+/// A load of cells in a binary body holds its cells once while they are
+/// written: the list made of the body is given up to the write as it is
+/// applied (it was held beside it until the write was done).
+#[test]
+fn a_load_of_cells_holds_them_once() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // (A server of its own: its large records are not for the other tests'
+    // reads of the log.)
+    let dir = tempfile::tempdir().unwrap();
+    let served = testkit::serve_database("Load", dir.path(), |_| {});
+    let api = &served.api();
+    for (name, names) in [
+        ("D", (0..ELEMENTS).map(|i| format!("Element number {i}")).collect::<Vec<_>>()),
+        ("M", vec!["m1".to_string(), "m2".to_string()]),
+        ("N", (0..100).map(|i| format!("n{i}")).collect()),
+    ] {
+        let elements: Vec<Value> = names.iter().map(|n| json!({ "Name": n })).collect();
+        let body = json!({ "Name": name, "Hierarchies": [{ "Name": name, "Elements": elements }] });
+        assert_eq!(send("POST", api, "Dimensions", Some(body)).0, 201);
+    }
+    let cube =
+        json!({ "Name": "L", "Dimensions@odata.bind": ["Dimensions('D')", "Dimensions('M')", "Dimensions('N')"] });
+    assert_eq!(send("POST", api, "Cubes", Some(cube)).0, 201);
+    let cells = 400_000usize;
+    let mut body = b"SDLC\x01".to_vec();
+    body.extend(3u32.to_le_bytes());
+    let names: [Vec<String>; 3] = [
+        (0..ELEMENTS).map(|i| format!("Element number {i}")).collect(),
+        vec!["m1".into(), "m2".into()],
+        (0..100).map(|i| format!("n{i}")).collect(),
+    ];
+    for list in &names {
+        body.extend((list.len() as u32).to_le_bytes());
+        for name in list {
+            body.extend((name.len() as u32).to_le_bytes());
+            body.extend(name.as_bytes());
+        }
+    }
+    body.extend((cells as u32).to_le_bytes());
+    for i in 0..cells {
+        for index in [i % ELEMENTS, i / ELEMENTS % 2, i / (ELEMENTS * 2)] {
+            body.extend((index as u32).to_le_bytes());
+        }
+        body.push(0);
+        body.extend((i as f64 + 0.5).to_le_bytes());
+    }
+    let headers = [("Content-Type", "application/octet-stream")];
+    let url = format!("{api}/Cubes('L')/saltydb.LoadCells");
+    let mut load = || {
+        let started = std::time::Instant::now();
+        let status = http::send("POST", &url, &headers, Some(&body)).unwrap().status().as_u16();
+        (status, started.elapsed())
+    };
+    // The cells kept beside the write, as before, then given up.
+    let given = saltydb_core::database::set_given_cells(usize::MAX);
+    let ((status, kept_time), kept) = least_peak(&mut load);
+    saltydb_core::database::set_given_cells(given);
+    assert_eq!(status, 204);
+    let ((status, time), peak) = least_peak(&mut load);
+    assert_eq!(status, 204);
+    let (_, v) = json_of(
+        "POST",
+        api,
+        "ExecuteMDX?$expand=Cells($select=Value)",
+        Some(
+            json!({ "MDX": "SELECT {[M].[M].[m2]} ON 0, {[D].[D].[Element number 98]} ON 1 FROM [L] WHERE ([N].[N].[n39])" }),
+        ),
+    );
+    assert_eq!(v["Cells"][0]["Value"], json!((39 * 2 * ELEMENTS + ELEMENTS + 98) as f64 + 0.5), "{v}");
+    println!(
+        "a load of {cells} cells ({:.2} MB): peak {:.2} MB in {time:?} (the list kept beside the write: {:.2} MB in {kept_time:?})",
+        body.len() as f64 / MB,
+        peak as f64 / MB,
+        kept as f64 / MB
+    );
+    let list = cells * (std::mem::size_of::<saltydb_core::CellWrite>() + 12);
+    assert!(peak + list / 2 < kept, "{peak} bytes held to load {cells} cells, {kept} with the list kept");
+}

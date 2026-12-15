@@ -2400,26 +2400,7 @@ fn bound_function(
             let cells = cells::CellBox::between(&sizes, begin, end);
             let ctx =
                 format!("{prefix}$metadata#Cellsets{}/Cells{}", key(&cs.id), select_expand_context("Cell", opts, 0));
-            if !opts.expand.is_empty() {
-                let value = (0..cells.len())
-                    .map(|k| render_entity(model, &Node::Cell(cs.clone(), cells.ordinal(k)), opts))
-                    .collect::<R<Vec<Value>>>()?;
-                return Ok(Reply::json(200, json!({ "@odata.context": ctx, "value": value })));
-            }
-            // Written straight from the cells.
-            if compact_format() {
-                COMPACT_WRITTEN.with(|c| c.set(true));
-            }
-            let head = serde_json::to_vec(&json!({ "@odata.context": ctx }))
-                .map_err(|e| Reply::error(500, "500", e.to_string()))?;
-            let (cs, opts, model) = (cs.clone(), opts.clone(), model.clone());
-            let write = move |w: &mut dyn std::io::Write| -> std::io::Result<()> {
-                w.write_all(&head[..head.len() - 1])?;
-                w.write_all(b",\"value\":[")?;
-                write_cells_picked(w, &model, &cs, &opts, 0, cells.len(), Some(cells::Pick::Within(&cells)))?;
-                w.write_all(b"]}")
-            };
-            Ok(Reply::new(200, Body::Stream(Arc::new(write))))
+            cells::partition(model, &cs, opts, cells, ctx)
         }
         _ => Err(bad_request(format!("'{f}' is not a function of this resource."))),
     }
