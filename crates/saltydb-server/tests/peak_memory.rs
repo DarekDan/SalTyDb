@@ -855,8 +855,20 @@ fn a_partition_with_expansions_is_written_as_it_is_sent() {
 #[test]
 fn a_load_of_cells_holds_them_once() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let api = served();
-    // (A cube of its own: the others' log entries are counted elsewhere.)
+    // (A server of its own: its large records are not for the other tests'
+    // reads of the log.)
+    let dir = tempfile::tempdir().unwrap();
+    let served = testkit::serve_database("Load", dir.path(), |_| {});
+    let api = &served.api();
+    for (name, names) in [
+        ("D", (0..ELEMENTS).map(|i| format!("Element number {i}")).collect::<Vec<_>>()),
+        ("M", vec!["m1".to_string(), "m2".to_string()]),
+        ("N", (0..100).map(|i| format!("n{i}")).collect()),
+    ] {
+        let elements: Vec<Value> = names.iter().map(|n| json!({ "Name": n })).collect();
+        let body = json!({ "Name": name, "Hierarchies": [{ "Name": name, "Elements": elements }] });
+        assert_eq!(send("POST", api, "Dimensions", Some(body)).0, 201);
+    }
     let cube =
         json!({ "Name": "L", "Dimensions@odata.bind": ["Dimensions('D')", "Dimensions('M')", "Dimensions('N')"] });
     assert_eq!(send("POST", api, "Cubes", Some(cube)).0, 201);
