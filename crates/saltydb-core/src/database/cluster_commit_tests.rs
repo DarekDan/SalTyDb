@@ -10,12 +10,15 @@ struct OneNode {
 }
 
 impl Remote for OneNode {
-    fn execute(&self, _database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+        self.execute_as(database, shard, ops, &Holder::default())
+    }
+    // (The holder a commit names, as a node's client sends it: none with a
+    // plain `execute`.)
+    fn execute_as(&self, _: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
         let db = self.db.lock().upgrade().unwrap();
         if let Some(shard) = shard {
-            // (The holder a commit names, as a node's client sends it.)
-            let holder = CURRENT_HOLDER.with(|h| h.borrow().clone());
-            let (write, accepted) = db.prepare_shard(shard, &ops, &holder)?;
+            let (write, accepted) = db.prepare_shard(shard, &ops, holder)?;
             let lsn = db.applied_lsn(Some(shard)) + 1;
             let lsn = db.apply_shard_entry(shard, lsn, now_ms() * 1000, &write, &ops)??;
             drop(accepted);
@@ -591,6 +594,14 @@ impl Remote for Behind {
         }
         self.node.execute(database, shard, ops)
     }
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        if shard.is_some() {
+            if let Some(change) = self.change.lock().take() {
+                self.node.execute(database, None, change)?;
+            }
+        }
+        self.node.execute_as(database, shard, ops, holder)
+    }
     fn follow_catalog(&self, _: &str) {
         self.followed.store(true, Ordering::Release);
     }
@@ -690,6 +701,9 @@ impl Elsewhere {
 impl Remote for Elsewhere {
     fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
         self.node.execute(database, shard, ops)
+    }
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        self.node.execute_as(database, shard, ops, holder)
     }
     fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, _: Duration, _: Duration) -> Result<u64> {
         let mut owner = self.owner.lock();
@@ -929,6 +943,9 @@ impl Remote for Led {
     fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
         self.node.execute(database, shard, ops)
     }
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        self.node.execute_as(database, shard, ops, holder)
+    }
     fn lock_cube(&self, _: &str, _: u32, cube: &str, holder: u64, wait: Duration, lease: Duration) -> Result<u64> {
         let db = self.db();
         let c = db.model().cube(cube)?.clone();
@@ -1117,4 +1134,70 @@ fn a_cube_passed_on_twice_stays_with_the_heir() {
     assert_eq!(owner_of(&db, "Sales"), Some(8));
     assert!(db.transfer_cube(&c, 9, 10, lease).is_err());
     assert_eq!(owner_of(&db, "Sales"), Some(8));
+}
+
+/// A transaction that changes the model and writes a cube commits in two
+/// phases, and its shard's leader holds its writes to the cube's owner as
+/// it holds a write of one shard: an increment of a cube another
+/// transaction owns waits for it, and is refused once the wait runs out,
+/// with nothing of the transaction committed or left prepared; once the
+/// owner has ended, the same commit goes through. (The prepare was taken
+/// for nobody and waited for nobody: the increment went into the cube
+/// while its owner still read and wrote it.)
+#[test]
+fn a_commit_in_two_phases_waits_for_the_owner_of_a_cube_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 1);
+    let led = Led::of(&db, false);
+    let mut owner = db.begin();
+    owner.lock_cube("Sales").unwrap();
+    let run = |db: &Database| {
+        let mut t = db.begin();
+        t.execute(vec![add("Region", "Mid")]).unwrap();
+        let north = at(&t, "Sales", &["North", "Units"]);
+        t.write_one("Sales", north, CellValue::Number(4.0), true).unwrap();
+        t.commit()
+    };
+    let refused = run(&db);
+    assert!(
+        matches!(refused, Err(Error::LockTimeout(_))),
+        "taken while another transaction owned the cube: {refused:?}"
+    );
+    assert!(db.model().dimension("Region").unwrap().lookup("Region", "Mid").is_err());
+    assert_eq!(db.prepared_transactions(), 0);
+    drop(owner);
+    run(&db).unwrap();
+    led.leads.store(true, Ordering::Release);
+    assert_eq!(units(&db, "North"), 4.0);
+    assert!(db.model().dimension("Region").unwrap().lookup("Region", "Mid").is_ok());
+}
+
+/// A transaction that has lost its cube at the leader of the cube's shard
+/// and commits in two phases (it changes the model too) has its commit
+/// refused, as a write of one shard is: nothing of it is committed or left
+/// prepared, and another writer's value stays. (Its prepare was asked
+/// nothing: its write went over what the other writer had written since
+/// it read the cube.)
+#[test]
+fn a_commit_in_two_phases_of_a_transaction_that_lost_its_cube_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 1);
+    let led = Led::of(&db, false);
+    let mut t = db.begin();
+    let id = t.id();
+    t.execute(vec![add("Region", "Mid")]).unwrap();
+    let north = at(&t, "Sales", &["North", "Units"]);
+    t.write_one("Sales", north.clone(), CellValue::Number(1.0), false).unwrap();
+    assert_eq!(owner_of(&db, "Sales"), Some(id));
+    // Lost at the leader; another writer has the cube and lets it go.
+    db.model().cube("Sales").unwrap().release_owner(id);
+    let mut other = db.begin();
+    other.write_one("Sales", north, CellValue::Number(7.0), false).unwrap();
+    other.commit().unwrap();
+    let written = t.commit();
+    assert!(written.is_err(), "the commit of a transaction that had lost its cube was taken");
+    assert!(db.model().dimension("Region").unwrap().lookup("Region", "Mid").is_err());
+    assert_eq!(db.prepared_transactions(), 0);
+    led.leads.store(true, Ordering::Release);
+    assert_eq!(units(&db, "North"), 7.0);
 }

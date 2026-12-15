@@ -4,10 +4,11 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Database, Remote};
+use super::{Database, Model, Remote, WritesAccepted, MOVED};
 use crate::cube::Cube;
 use crate::error::{Error, Result};
 use crate::name::NameKey;
+use std::sync::Arc;
 
 /// What a node knows of the cube ownerships of a shard, as it tells a new
 /// leader of the shard (see [`Database::owners_of_shard`]).
@@ -42,6 +43,68 @@ impl Holder {
 }
 
 impl Database {
+    /// Takes a write of data cube `cube` of `shard` on the shard's leader
+    /// for `holder` (see [`Database::prepare_shard`]): the holder's own
+    /// cube only while it owns it here still; another while no other
+    /// transaction owns it, waited for until `deadline`. Counted in
+    /// `accepted` as on its way; `model` is the model it was taken on.
+    pub(super) fn admit_write(
+        &self,
+        shard: u32,
+        cube: &str,
+        holder: &Holder,
+        deadline: Instant,
+        model: &mut Arc<Model>,
+        accepted: &mut WritesAccepted,
+    ) -> Result<Arc<Cube>> {
+        if holder.owns(cube) {
+            // The holder's own cube: taken only while it owns it here still
+            // (nobody else wrote it since it was read).
+            *model = self.model();
+            let c = model.cube(cube)?.clone();
+            if c.shard() != shard {
+                return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
+            }
+            if !c.accept_owned_write(holder.tx) {
+                return Err(Error::invalid(format!(
+                    "cube '{cube}' is no longer held for the work that writes it (its lease ran out, or the node \
+                     that leads the cube's shard since was not told of it); nothing of the work is written: do it \
+                     again"
+                )));
+            }
+            accepted.0.push(c.clone());
+            return Ok(c);
+        }
+        // Owned: wait in slices, and look the cube up again after every
+        // wait, the one that found it released too (a move replaces it, on
+        // another shard, and lets go of the one it owned when it is done).
+        // (A wait that ended with the cube released went on with the model
+        // read before it: a write that had waited for a move was taken for
+        // the shard the cube had left, dropped when it was applied, and
+        // acknowledged.)
+        let mut c = model.cube(cube)?.clone();
+        loop {
+            let slice = (Instant::now() + Duration::from_millis(200)).min(deadline);
+            let released = match c.wait_released_for(holder.tx, slice) {
+                Ok(()) => true,
+                Err(Error::LockTimeout(_)) if Instant::now() < deadline => false,
+                Err(e) => return Err(e),
+            };
+            *model = self.model();
+            let now = model.cube(cube)?.clone();
+            if now.shard() != shard {
+                return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
+            }
+            // (Taken with the cube still unowned: an owner may have come
+            // between the wait and here.)
+            if released && Arc::ptr_eq(&now, &c) && c.accept_write(holder.tx) {
+                accepted.0.push(c.clone());
+                return Ok(c);
+            }
+            c = now;
+        }
+    }
+
     /// The cubes of a shard this node knows to be owned, by whom and for
     /// how much longer: those its transactions own at the shard's leader
     /// (renewed for a lease at a time), and those owned in its own copy (as
