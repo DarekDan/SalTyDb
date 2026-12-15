@@ -274,7 +274,8 @@ cells and writes of new ones without a search) goes to a file of its own the sam
 (`runs/filter-<id>.sdflt`), and the next checkpoint refers to that file for as long as no key
 was added to the store (cells overwritten do not count). A checkpoint therefore writes the runs
 made since the one before (new writes, merge results), the key filters of the stores that
-gained keys, each cube's recent cells and, for a store keyed in hierarchy order, the element
+gained keys, each cube's recent cells (their number first, so that the store they are read into
+makes room for them once) and, for a store keyed in hierarchy order, the element
 order its runs use (each order once a checkpoint: the stores of cubes that share a dimension
 refer to it), not the whole cube: a model whose cubes mostly sit still writes little.
 Files no checkpoint refers to any more are removed after the next checkpoint. A data directory

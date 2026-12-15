@@ -80,6 +80,10 @@ pub(super) fn restore_checkpoint(
             {
                 return Err(Error::Stored("checkpoint: malformed cell data".into()));
             }
+            if let Some(count) = chunk.count {
+                store.expect_numbers(count);
+                return Ok(());
+            }
             if let Some(layout) = chunk.layout {
                 store.set_layout(layout);
                 return Ok(());

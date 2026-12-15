@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- Storage: checkpoint format 13 (an image says how many numeric cells of a cube follow outside its sorted runs, before the first of them): a data folder of 0.9.0-beta.24 or earlier does not open; make it again with this version. A store read from an image makes room for those cells once: the cells of a cube whose keys do not pack into 128 bits (all of them are read this way) were held with the room their ids and values grew to by doubling and then copied whole in key order, and are now put in order where they lie (600,000 cells of six dimensions: 24.0 MB held at most while they load, 1.25 times the cells, where 58.4 MB, 3.04 times; the store they make takes 16.5 MB), and the run built of a narrow store's cells grows to what its first blocks project for all of them.
+
 ## 0.9.0-beta.24
 
 ### Changed

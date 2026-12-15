@@ -610,7 +610,7 @@ fn a_log_of_another_version_is_refused() {
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
 }
 
-/// A checkpoint of another version (format 11, without the account records) is
+/// A checkpoint of another version (format 12, without the count of a store's loose cells) is
 /// refused when the database opens, not read, with an error that says so
 /// rather than one of a damaged file.
 #[test]
@@ -626,8 +626,8 @@ fn a_checkpoint_of_another_version_is_refused() {
         let path = e.path();
         if path.extension().is_some_and(|x| x == "sdcp") {
             let mut bytes = std::fs::read(&path).unwrap();
-            assert_eq!(bytes[8..12], 12u32.to_le_bytes());
-            bytes[8] = 11;
+            assert_eq!(bytes[8..12], 13u32.to_le_bytes());
+            bytes[8] = 12;
             std::fs::write(&path, bytes).unwrap();
             changed += 1;
         }
@@ -637,9 +637,69 @@ fn a_checkpoint_of_another_version_is_refused() {
         Ok(_) => panic!("a checkpoint of another version was read"),
         Err(e) => e.to_string(),
     };
-    assert!(refused.contains("unsupported image version 11"), "{refused}");
+    assert!(refused.contains("unsupported image version 12"), "{refused}");
     assert!(refused.contains("written by another version of SalTyDB"), "{refused}");
     assert!(!refused.contains("from a backup"), "{refused}");
+}
+
+/// A checkpoint says how many numeric cells of a cube follow as numbers (a
+/// frame of kind 11 before the first of them), so that the store they are
+/// loaded into is sized once (it is told as the image is read); the cells
+/// are read back.
+#[test]
+fn a_checkpoint_says_how_many_loose_cells_follow() {
+    let db = small();
+    put(&db, "C", &["a", "v"], 2.0);
+    put(&db, "C", &["b", "v"], 3.0);
+    put(&db, "C", &["c", "w"], 4.5);
+    db.checkpoint().unwrap();
+    db.shutdown().unwrap();
+    let Db { dir, db } = db;
+    drop(db);
+    let mut images = 0;
+    for e in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        let path = e.path();
+        if path.extension().is_none_or(|x| x != "sdcp") {
+            continue;
+        }
+        images += 1;
+        let bytes = std::fs::read(&path).unwrap();
+        // (A header of 12 bytes, then frames: kind, length, checksum, payload.)
+        let mut at = 12usize;
+        // Per cube: the cells said, and those its numbers frames hold.
+        let mut said = std::collections::HashMap::<u32, u64>::new();
+        let mut held = std::collections::HashMap::<u32, u64>::new();
+        while at + 9 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+            let payload = &bytes[at + 9..at + 9 + len];
+            match bytes[at] {
+                11 => {
+                    let cube = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                    let count = u64::from_le_bytes(payload[4..12].try_into().unwrap());
+                    assert!(said.insert(cube, count).is_none(), "said once");
+                    assert!(!held.contains_key(&cube), "said before the cells");
+                }
+                4 => {
+                    // (Cube, positions and cells as varints: a byte each here.)
+                    assert!(payload[..3].iter().all(|b| *b < 0x80));
+                    assert!(said.contains_key(&u32::from(payload[0])), "cells without their count");
+                    *held.entry(u32::from(payload[0])).or_default() += u64::from(payload[2]);
+                }
+                _ => {}
+            }
+            at += 9 + len;
+        }
+        assert_eq!(said, held);
+        assert!(said.values().any(|n| *n == 3), "{said:?}");
+    }
+    assert!(images > 0, "a checkpoint to read");
+    let told = saltydb_core::store::loaders_told();
+    let db = Database::open(config(dir.path())).unwrap();
+    assert!(saltydb_core::store::loaders_told() > told, "the store was not told its cells");
+    assert_eq!(num(&db, "C", &["a", "v"]), 2.0);
+    assert_eq!(num(&db, "C", &["b", "v"]), 3.0);
+    assert_eq!(num(&db, "C", &["c", "w"]), 4.5);
+    assert_eq!(num(&db, "C", &["Tot", "vw"]), 0.5);
 }
 
 /// Cuts the last record off the newest segment of a log that has one.

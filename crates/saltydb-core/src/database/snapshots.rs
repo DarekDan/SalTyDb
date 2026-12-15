@@ -267,6 +267,10 @@ impl Database {
                     {
                         return Err(Error::Stored("shard image: malformed cell data".into()));
                     }
+                    if let Some(count) = chunk.count {
+                        l.expect_numbers(count);
+                        return Ok(());
+                    }
                     if let Some(layout) = chunk.layout {
                         l.set_layout(layout);
                         return Ok(());
