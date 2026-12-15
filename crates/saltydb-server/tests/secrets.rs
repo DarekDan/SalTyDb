@@ -58,8 +58,10 @@ fn secrets_are_sealed_with_the_servers_key() {
     std::fs::create_dir_all(&data).unwrap();
     let inside = data.join("secret.key");
     std::fs::copy(&key, &inside).unwrap();
-    let mut cfg =
-        Config { databases: vec![saltydb_core::DatabaseConfig::in_dir("Db", data.clone())], ..Default::default() };
+    let mut cfg = Config {
+        databases: vec![saltydb_server::config::DatabaseConfig::in_dir("Db", data.clone())],
+        ..Default::default()
+    };
     cfg.server.secret_key_file = Some(inside.clone());
     let e = cfg.install_secret_key().unwrap_err();
     assert!(e.to_string().contains("data folder"), "{e}");

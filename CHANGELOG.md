@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Changed
+
+- Engine: how a database's requests are authenticated is the server's to know, not the engine's: the settings of a database's `Security` section that only the server reads (`Mode`, the first administrator, sessions, `OAuth`, sign-in limits, `ReauthMinutes`, `HideUnknownMembers`, `TrustUsersOf`) are the server crate's (`saltydb_server::config::SecurityConfig`, with `SecurityMode` and `OAuthConfig`), and the engine crate keeps the three a process applies too when it sets a password (`PasswordMinimumLength`, `PasswordDenyCommon`, `PasswordHistory`: `saltydb_core::config::PasswordRules`). The engine carries the server's settings with a database without reading them (`DatabaseConfig::host`). The configuration file is read as before: the same keys, defaults and errors, word for word.
+
 ## 0.9.0-beta.24
 
 ### Changed

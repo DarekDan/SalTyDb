@@ -53,7 +53,7 @@ pub fn hash_in_file(path: &Path) -> Result<Vec<String>> {
 
 /// The database's password rules (`PasswordMinimumLength`,
 /// `PasswordDenyCommon`), which the password in the file keeps as any other.
-fn allowed(database: &str, security: &saltydb_core::config::SecurityConfig, password: &str) -> Result<()> {
+fn allowed(database: &str, security: &crate::config::SecurityConfig, password: &str) -> Result<()> {
     let min = security.password_minimum_length;
     if password.chars().count() < min {
         return Err(Error::Config(format!(

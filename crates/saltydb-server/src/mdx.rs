@@ -156,7 +156,7 @@ fn root_action_inner(
 struct OtherDatabases {
     /// The database the query runs in.
     own: String,
-    mode: saltydb_core::SecurityMode,
+    mode: crate::config::SecurityMode,
     identity: crate::auth::Identity,
     resolve: Arc<dyn Fn(&str) -> Option<Arc<saltydb_core::Database>> + Send + Sync>,
 }
@@ -243,7 +243,7 @@ fn execute_query(
     }
     let others = Arc::new(OtherDatabases {
         own: target.as_ref().map_or_else(|| svc.database.clone(), |t| t.name().to_string()),
-        mode: target.as_ref().map_or(saltydb_core::SecurityMode::None, |t| t.config().security.mode),
+        mode: target.as_ref().map_or(crate::config::SecurityMode::None, |t| crate::config::security(t).mode),
         identity: identity.clone(),
         resolve: svc.resolve.clone(),
     });

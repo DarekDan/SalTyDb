@@ -62,7 +62,7 @@ fn what_is_kept_is_each_databases_own() {
 /// Users of one database are nobody in the other.
 #[test]
 fn users_are_each_databases_own() {
-    let s = two(None, |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let s = two(None, |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let (one, other) = (at(&s, "One"), at(&s, "Two"));
     let auth = basic("Admin", ADMIN_PASSWORD);
     let a = s.send(
@@ -81,7 +81,7 @@ fn users_are_each_databases_own() {
 /// A session of one database is none in the other.
 #[test]
 fn a_session_is_of_one_database() {
-    let s = two(None, |c| c.security.mode = saltydb_core::SecurityMode::Basic);
+    let s = two(None, |c| c.security.mode = saltydb_server::config::SecurityMode::Basic);
     let (one, other) = (at(&s, "One"), at(&s, "Two"));
     let a = s.send(
         "GET",
@@ -140,7 +140,7 @@ fn a_restart_keeps_what_is_stored() {
     drop(registry);
     std::thread::sleep(std::time::Duration::from_millis(200));
     let mut c = DatabaseConfig::in_dir("db", dir.path().to_path_buf());
-    c.security.mode = saltydb_core::SecurityMode::Basic;
+    c.security.mode = saltydb_server::config::SecurityMode::Basic;
     let s = serve_config(dir, &Config { databases: vec![c], ..Config::default() });
     assert_eq!(s.by("u1", "GET", "ActiveUser?$select=Name", Value::Null).body["Name"], "u1");
     assert_eq!(s.send("GET", "ActiveUser", &[("Cookie", &cookie)], &Value::Null).status, 401);
@@ -176,7 +176,7 @@ fn configurations_that_make_no_sense() {
 #[test]
 fn the_configuration_shows_no_secret() {
     let s = serve_with(|c| {
-        c.security.mode = saltydb_core::SecurityMode::Basic;
+        c.security.mode = saltydb_server::config::SecurityMode::Basic;
         c.security.admin_password = "a-very-secret-word".into();
     });
     let auth = basic("Admin", "a-very-secret-word");

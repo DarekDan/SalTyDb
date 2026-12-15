@@ -1,11 +1,14 @@
-//! What a database is configured with: its storage, engine, security,
-//! processes and sharding. (The server's configuration file, which holds
-//! these per database beside the server's own sections, is
-//! `saltydb_server::config`.) Every field is optional and falls back to the
-//! defaults below; unknown fields are rejected so typos are caught at
-//! startup instead of being silently ignored.
+//! What a database is configured with: its storage, engine, password
+//! rules, processes and sharding. (The server's configuration file, which
+//! holds these per database beside the server's own sections and how a
+//! database's requests are authenticated, is `saltydb_server::config`.)
+//! Every field is optional and falls back to the defaults below; unknown
+//! fields are rejected so typos are caught at startup instead of being
+//! silently ignored.
 
+use std::any::Any;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +23,14 @@ pub struct DatabaseConfig {
     pub storage: StorageConfig,
     pub engine: EngineConfig,
     pub sharding: ShardingConfig,
-    pub security: SecurityConfig,
+    /// The rules a new password keeps (the `Security` section's other
+    /// settings, how requests are authenticated, are the server's).
+    pub security: PasswordRules,
     pub processes: ProcessConfig,
+    /// What the program hosting the database keeps with it (never read
+    /// from a file).
+    #[serde(skip)]
+    pub host: HostSettings,
 }
 
 impl Default for DatabaseConfig {
@@ -31,8 +40,9 @@ impl Default for DatabaseConfig {
             storage: StorageConfig::default(),
             engine: EngineConfig::default(),
             sharding: ShardingConfig::default(),
-            security: SecurityConfig::default(),
+            security: PasswordRules::default(),
             processes: ProcessConfig::default(),
+            host: HostSettings::default(),
         }
     }
 }
@@ -196,47 +206,35 @@ impl Default for EngineConfig {
     }
 }
 
-/// How requests are authenticated (see docs/security.md).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SecurityMode {
-    /// No authentication: every request runs as an administrator.
-    None,
-    /// The reference server native users (HTTP Basic, password hashes kept by SalTyDB).
-    Basic,
-    /// OAuth 2.0 / OpenID Connect bearer tokens (e.g. Okta).
-    OAuth,
-    /// Both Basic and OAuth bearer tokens.
-    Mixed,
+/// What the program that hosts a database keeps with it, to find it again
+/// wherever it has the database (the server: how the database's requests
+/// are authenticated). The engine reads none of it.
+#[derive(Clone, Default)]
+pub struct HostSettings(Option<Arc<dyn Any + Send + Sync>>);
+
+impl HostSettings {
+    pub fn new<T: Any + Send + Sync>(settings: T) -> Self {
+        HostSettings(Some(Arc::new(settings)))
+    }
+
+    /// The settings, where they are a `T`.
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.as_deref().and_then(|s| s.downcast_ref())
+    }
 }
 
+impl std::fmt::Debug for HostSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "HostSettings(..)" } else { "HostSettings()" })
+    }
+}
+
+/// The rules a new password keeps, whoever sets it: a request, or a
+/// process (`AssignClientPassword`). In the configuration file they are
+/// keys of a database's `Security` section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
-pub struct SecurityConfig {
-    pub mode: SecurityMode,
-    /// Administrator created on first login when the database has no such
-    /// user yet (member of ADMIN).
-    pub admin_user: String,
-    /// Its initial password (change it after the first login): sealed
-    /// (`saltydb --seal`), from `SALTYDB_ADMIN_PASSWORD`, or in clear text
-    /// in the configuration file, where the server replaces it by its hash
-    /// (`AdminPasswordHash`) when it starts.
-    pub admin_password: String,
-    /// Its initial password as an Argon2 hash (`saltydb --hash-password`),
-    /// instead of `AdminPassword`: the configuration then does not hold
-    /// the password itself.
-    pub admin_password_hash: String,
-    /// Idle minutes before a session (`SalTyDBSessionToken`) expires.
-    pub session_timeout_minutes: u64,
-    /// Hours a session lasts however busy it is kept (0: as long as it is
-    /// used): its user signs in again after that.
-    pub session_max_hours: u64,
-    /// A user who changes their own password gives the current one too
-    /// (`CurrentPassword` beside `Password`): a session taken over by
-    /// someone else then cannot be made the taker's for good. Off: as the
-    /// reference server, whose clients send the new password alone.
-    pub password_change_needs_current: bool,
-    #[serde(rename = "OAuth")]
-    pub oauth: Option<OAuthConfig>,
+pub struct PasswordRules {
     /// Shortest password accepted (0: any), as the reference server's
     /// `PasswordMinimumLength`. 12 by default, as password standards ask
     /// (the reference server's 0 lets one letter be a password).
@@ -245,127 +243,22 @@ pub struct SecurityConfig {
     /// `123456`, `qwerty` and their like: see
     /// `security::common_password`), whatever their length.
     pub password_deny_common: bool,
-    /// Failed Basic logins in a row after which an account is disabled
-    /// (0: never), as the reference server's `MaximumLoginAttempts`.
-    pub maximum_login_attempts: u32,
-    /// Days a password lasts (0: for good): a Basic sign-in with an older
-    /// one is refused until an administrator sets a new one (the only
-    /// administrator is let in).
-    pub password_max_age_days: u32,
     /// How many of a user's last passwords, the current one included, a
     /// new one may not be (0: none is asked about; 1: the current one; at
     /// most 24). The earlier ones are kept as hashes.
     pub password_history: u32,
-    /// Days without a sign-in after which an account is disabled at its
-    /// next sign-in with a password or an application token (0: never; the
-    /// only administrator never). Counted from the last sign-in, the
-    /// password last set, the account made or enabled again, whichever
-    /// came last.
-    pub max_inactive_days: u32,
-    /// Minutes since its user last gave their credentials within which a
-    /// session may change users, groups, security cells or tokens, take a
-    /// backup or a purge, or change the configuration (0: any time). A
-    /// request that sends the credentials again always may.
-    pub reauth_minutes: u64,
-    /// A query that names a member no element has is answered, for a user
-    /// elements of that dimension may be hidden from, as one naming a
-    /// hidden element (the name is no member), not with an error: by
-    /// which of the two a name was answered, the user learned which names
-    /// are elements they may not see. Off: as the reference server (and a
-    /// mistyped name is an error for everyone).
-    pub hide_unknown_members: bool,
-    /// The databases of this server whose signed-in users are taken here
-    /// for the users of the same names (queries and cell writes that reach
-    /// this database from a request to one of them). Users, passwords and
-    /// identity providers are each database's own: a name signed in to
-    /// another database is nobody here unless that database is listed.
-    pub trust_users_of: Vec<String>,
+}
+
+impl Default for PasswordRules {
+    fn default() -> Self {
+        PasswordRules { password_minimum_length: 12, password_deny_common: false, password_history: 0 }
+    }
 }
 
 /// The most passwords `Security.PasswordHistory` may remember (each earlier
 /// one is a hash of about a hundred bytes kept with its user, and checking
 /// a new password against one takes as long as a sign-in).
 pub const MOST_PASSWORDS_REMEMBERED: u32 = 24;
-
-impl Default for SecurityConfig {
-    fn default() -> Self {
-        SecurityConfig {
-            mode: SecurityMode::None,
-            admin_user: "Admin".into(),
-            admin_password: String::new(),
-            admin_password_hash: String::new(),
-            session_timeout_minutes: 60,
-            session_max_hours: 0,
-            password_change_needs_current: false,
-            oauth: None,
-            password_minimum_length: 12,
-            password_deny_common: false,
-            maximum_login_attempts: 0,
-            password_max_age_days: 0,
-            password_history: 0,
-            max_inactive_days: 0,
-            reauth_minutes: 0,
-            hide_unknown_members: false,
-            trust_users_of: Vec::new(),
-        }
-    }
-}
-
-/// Bearer token validation (RS256 / ES256 JWTs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "PascalCase", deny_unknown_fields)]
-pub struct OAuthConfig {
-    /// Expected `iss` (e.g. `https://example.okta.com/oauth2/default`).
-    pub issuer: String,
-    /// Expected `aud`: the token's audience, or one of its several. A
-    /// token with no `aud` is for here when its `client_id` is this.
-    pub audience: String,
-    /// JSON Web Key Set URL (fetched at start and when an unknown key id
-    /// appears).
-    pub jwks_url: Option<String>,
-    /// Or a local JWKS file.
-    pub jwks_file: Option<std::path::PathBuf>,
-    /// Claim holding the user name (the token's `sub` where it has none).
-    /// `sub` by default: the subject is the one a provider never lets
-    /// change, where a name a user can change would sign them in as
-    /// another user.
-    /// A claim inside another is named by a path with dots
-    /// (`realm_access.roles`).
-    pub username_claim: String,
-    /// Claim holding group names: a list, or one name (mapped to the
-    /// reference server groups of the same name; a name given as a path,
-    /// `/name`, by the name). Named by a path with dots where it lies
-    /// inside another claim.
-    pub groups_claim: String,
-    /// Create unknown users on first login.
-    pub auto_create_users: bool,
-    /// The signature algorithms a token may be signed with. Symmetric ones
-    /// (`HS256`, ...) are never taken, listed or not: the keys are
-    /// published.
-    pub algorithms: Vec<String>,
-    /// Whether a token's group claim may put its user in `ADMIN`,
-    /// `DataAdmin`, `SecurityAdmin` or `OperationsAdmin`. Off: those are
-    /// given here, by an administrator, and a claim naming one is passed
-    /// over (whoever names groups at the provider would administer this
-    /// database).
-    pub administrator_groups_from_token: bool,
-}
-
-impl Default for OAuthConfig {
-    fn default() -> Self {
-        OAuthConfig {
-            issuer: String::new(),
-            audience: String::new(),
-            jwks_url: None,
-            jwks_file: None,
-            username_claim: "sub".into(),
-            groups_claim: "groups".into(),
-            auto_create_users: true,
-            algorithms: vec!["RS256".into(), "ES256".into()],
-            administrator_groups_from_token: false,
-        }
-    }
-}
 
 /// See [`ShardingConfig::executors`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,22 +370,6 @@ impl DatabaseConfig {
         }
         if self.security.password_history > MOST_PASSWORDS_REMEMBERED {
             return Err(Error::Config(format!("Security.PasswordHistory is at most {MOST_PASSWORDS_REMEMBERED}")));
-        }
-        if !self.security.admin_password.is_empty() && !self.security.admin_password_hash.is_empty() {
-            return Err(Error::Config("Security takes AdminPassword or AdminPasswordHash, not both".into()));
-        }
-        // A token is this provider's, and meant for this server, by its
-        // issuer and audience: without them any token signed by a key of
-        // the set signs in (with a provider of many tenants, any tenant's).
-        if matches!(self.security.mode, SecurityMode::OAuth | SecurityMode::Mixed) {
-            if let Some(o) = &self.security.oauth {
-                if o.issuer.is_empty() || o.audience.is_empty() {
-                    return Err(Error::Config(format!(
-                        "database {:?}: Security.OAuth.Issuer and Security.OAuth.Audience must both be set",
-                        self.name
-                    )));
-                }
-            }
         }
         Ok(())
     }

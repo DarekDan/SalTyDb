@@ -360,7 +360,7 @@ impl Drop for RequestScope {
 /// The caller's identity in another hosted database, or the reference
 /// server's "no read rights" error when the caller has no access there.
 pub(crate) fn identity_in(db: &dyn Backend, svc: &Services, target: &Database) -> R<crate::auth::Identity> {
-    let mode = db.database().map_or(saltydb_core::SecurityMode::None, |d| d.config().security.mode);
+    let mode = db.database().map_or(crate::config::SecurityMode::None, |d| crate::config::security(d).mode);
     let own = db.database().map(|d| d.name().to_string()).unwrap_or_default();
     crate::auth::identity_in(mode, &own, &svc.identity, target)
         .ok_or_else(|| Reply::error(400, "65", "ObjectSecurityNoReadRights"))
@@ -402,8 +402,8 @@ pub(crate) fn signed_in_lately(db: &dyn Backend, svc: &Services) -> bool {
 
 /// [`signed_in_lately`], for a database.
 pub(crate) fn signed_in_lately_to(db: &Database, svc: &Services) -> bool {
-    let security = db.config().security.clone();
-    if security.reauth_minutes == 0 || security.mode == saltydb_core::SecurityMode::None {
+    let security = crate::config::security(db).clone();
+    if security.reauth_minutes == 0 || security.mode == crate::config::SecurityMode::None {
         return true;
     }
     let within = std::time::Duration::from_secs(security.reauth_minutes.saturating_mul(60));
@@ -2313,7 +2313,7 @@ fn patch_entity(db: &mut dyn Backend, model: &Arc<Model>, node: Node, call: &Cal
         password_allowed(&*db, Some(u), pw)?;
         // A change of one's own password gives the current one, where that
         // is asked for (`Security.PasswordChangeNeedsCurrent`).
-        let asked = db.database().is_some_and(|d| d.config().security.password_change_needs_current);
+        let asked = db.database().is_some_and(|d| crate::config::security(d).password_change_needs_current);
         if asked && u.name.eq_ignore_ascii_case(&svc.identity.user) {
             let given = current.as_ref().and_then(Value::as_str);
             if !given.is_some_and(|c| crate::auth::is_password_of(model, &u.name, c)) {

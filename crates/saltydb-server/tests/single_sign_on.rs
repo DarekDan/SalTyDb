@@ -19,7 +19,7 @@ use std::sync::Arc;
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey};
 use parking_lot::Mutex;
-use saltydb_core::{OAuthConfig, SecurityMode};
+use saltydb_server::config::{OAuthConfig, SecurityMode};
 use saltydb_server::Registry;
 use serde_json::{json, Value};
 

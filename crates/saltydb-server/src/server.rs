@@ -224,7 +224,7 @@ impl Registry {
                     follower_reads: cc.follower_reads,
                 });
             }
-            let db = Database::open(dbc.clone())?;
+            let db = Database::open(dbc.engine())?;
             // (A start is in the audit log, as a change of the configuration
             // is: the settings are read at a start. Regulatory R15.)
             db.audit_event("", "Server", &dbc.name, format!("Started (version {})", env!("CARGO_PKG_VERSION")));
@@ -552,7 +552,7 @@ impl Work {
             resolve: Arc::new(move |name: &str| registry.get(name).cloned()),
             mdx: saltydb_core::mdx::MdxOptions {
                 strict_names: self.hosted.db.config().engine.mdx_strict_names,
-                conceal_unknown_members: self.hosted.db.config().security.hide_unknown_members,
+                conceal_unknown_members: crate::config::security(&self.hosted.db).hide_unknown_members,
                 max_cells: self.registry.config.server.max_cellset_cells,
                 ..Default::default()
             },
@@ -583,7 +583,7 @@ impl Work {
         // (One user's requests beyond their share wait here, before they
         // take a core or memory.)
         let users = self.registry.users.clone();
-        let secured = self.hosted.db.config().security.mode != saltydb_core::SecurityMode::None;
+        let secured = crate::config::security(&self.hosted.db).mode != crate::config::SecurityMode::None;
         let _turn = secured.then(|| users.enter(self.hosted.db.name(), &self.identity.user));
         // (What one user's queries hold together is bounded too: the
         // token, which every thread of the request takes, says whose.)
@@ -982,7 +982,7 @@ async fn authenticate(
     headers: &HeaderMap,
     peer: Option<std::net::IpAddr>,
 ) -> crate::auth::Outcome {
-    let open = hosted.db.config().security.mode == saltydb_core::SecurityMode::None;
+    let open = crate::config::security(&hosted.db).mode == crate::config::SecurityMode::None;
     if open || !headers.contains_key(header::AUTHORIZATION) {
         return crate::auth::authenticate(&hosted.db, &hosted.sessions, &hosted.jwks, headers, peer);
     }

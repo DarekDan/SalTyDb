@@ -6,8 +6,8 @@ use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::Arc;
 
-use saltydb_core::DatabaseConfig;
 use saltydb_server::config::Config;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::Registry;
 use serde_json::{json, Value};
 
@@ -65,7 +65,7 @@ pub fn serve() -> Server {
 
 /// A server whose users sign in.
 pub fn serve_secured() -> Server {
-    serve_with(|c| c.security.mode = saltydb_core::SecurityMode::Basic)
+    serve_with(|c| c.security.mode = saltydb_server::config::SecurityMode::Basic)
 }
 
 pub fn database(dir: &Path, name: &str) -> DatabaseConfig {

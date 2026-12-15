@@ -13,7 +13,9 @@ use axum::http::HeaderMap;
 use base64::Engine;
 use parking_lot::{Mutex, RwLock};
 use saltydb_core::security::{Principal, ADMIN, SECURITY_ADMIN};
-use saltydb_core::{Database, Op, SecurityMode};
+use saltydb_core::{Database, Op};
+
+use crate::config::SecurityMode;
 use serde_json::Value;
 
 use crate::rest::{Body, Reply};
@@ -508,7 +510,7 @@ fn only_administrator(model: &saltydb_core::Model, user: &str) -> bool {
 /// longer than the days is disabled. A sign-in let through is noted as the
 /// account's last use, at most once a day (a write of the model each time).
 fn may_sign_in(db: &Arc<Database>, user: &saltydb_core::security::UserInfo, from: Option<&str>) -> bool {
-    let cfg = &db.config().security;
+    let cfg = crate::config::security(db);
     let now = now_ms();
     let days = |n: u32| u64::from(n) * DAY_MS;
     let model = db.model();
@@ -610,7 +612,7 @@ fn impersonate(db: &Arc<Database>, caller: &Identity, headers: &HeaderMap) -> Re
 
 /// Whether a password is the configured administrator's first one
 /// (`AdminPassword`, or the password `AdminPasswordHash` was made from).
-fn is_first_password(cfg: &saltydb_core::config::SecurityConfig, password: &str) -> bool {
+fn is_first_password(cfg: &crate::config::SecurityConfig, password: &str) -> bool {
     (!cfg.admin_password.is_empty() && same_text(password, &cfg.admin_password))
         || (!cfg.admin_password_hash.is_empty() && verify_password(&cfg.admin_password_hash, password))
 }
@@ -786,7 +788,7 @@ pub struct Jwks {
 const JWKS_REFETCH_EVERY: Duration = Duration::from_secs(30);
 
 impl Jwks {
-    fn load(&self, cfg: &saltydb_core::OAuthConfig, force: bool) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+    fn load(&self, cfg: &crate::config::OAuthConfig, force: bool) -> Result<jsonwebtoken::jwk::JwkSet, String> {
         if let Some(k) = self.keys.read().as_ref() {
             if !force {
                 return Ok(k.clone());
@@ -812,7 +814,7 @@ impl Jwks {
         Ok(set)
     }
 
-    fn fetch(&self, cfg: &saltydb_core::OAuthConfig) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+    fn fetch(&self, cfg: &crate::config::OAuthConfig) -> Result<jsonwebtoken::jwk::JwkSet, String> {
         let text = if let Some(f) = &cfg.jwks_file {
             std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?
         } else if let Some(url) = &cfg.jwks_url {
@@ -865,7 +867,7 @@ pub fn authenticate(
     headers: &HeaderMap,
     peer: Option<std::net::IpAddr>,
 ) -> Outcome {
-    let cfg = &db.config().security;
+    let cfg = crate::config::security(db);
     if cfg.mode == SecurityMode::None {
         return Outcome::Allowed { identity: Identity::system(), new_session: None };
     }
@@ -993,7 +995,7 @@ pub fn identity_in(
     caller: &Identity,
     target: &Database,
 ) -> Option<Identity> {
-    let security = &target.config().security;
+    let security = crate::config::security(target);
     if security.mode == SecurityMode::None {
         return Some(Identity::system());
     }
@@ -1166,7 +1168,7 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
     let decoded = base64::engine::general_purpose::STANDARD.decode(value).ok()?;
     let text = String::from_utf8(decoded).ok()?;
     let (user, password) = text.split_once(':')?;
-    let cfg = &db.config().security;
+    let cfg = crate::config::security(db);
     let model = db.model();
     let who = guesser(db, user, peer);
     if held_off(&who) {
@@ -1237,7 +1239,7 @@ fn claim<'c>(claims: &'c Value, name: &str) -> Option<&'c Value> {
 }
 
 fn bearer(db: &Arc<Database>, jwks: &Jwks, token: &str) -> Option<Identity> {
-    let cfg = db.config().security.oauth.clone()?;
+    let cfg = crate::config::security(db).oauth.clone()?;
     crate::jwt::install();
     let header = jsonwebtoken::decode_header(token).ok()?;
     // Signed as this server takes tokens to be signed, not as the token
@@ -1604,7 +1606,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("keys.json");
         let set = |kid: &str| format!(r#"{{"keys":[{{"kty":"oct","kid":"{kid}","k":"c2VjcmV0"}}]}}"#);
-        let cfg = saltydb_core::OAuthConfig { jwks_file: Some(file.clone()), ..Default::default() };
+        let cfg = crate::config::OAuthConfig { jwks_file: Some(file.clone()), ..Default::default() };
         let jwks = Jwks::default();
         assert!(jwks.load(&cfg, false).is_err(), "no file yet");
         std::fs::write(&file, set("one")).unwrap();
@@ -1617,7 +1619,7 @@ mod tests {
         *jwks.refetched.lock() = Instant::now().checked_sub(JWKS_REFETCH_EVERY);
         assert!(jwks.load(&cfg, true).unwrap().find("three").is_some());
         assert!(
-            Jwks::default().load(&saltydb_core::OAuthConfig::default(), false).is_err(),
+            Jwks::default().load(&crate::config::OAuthConfig::default(), false).is_err(),
             "neither a file nor a URL"
         );
     }
@@ -1625,7 +1627,7 @@ mod tests {
     #[test]
     fn a_provider_that_does_not_answer_is_not_asked_with_every_token() {
         // (Nothing listens there: refused at once.)
-        let cfg = saltydb_core::OAuthConfig { jwks_url: Some("http://127.0.0.1:9/keys".into()), ..Default::default() };
+        let cfg = crate::config::OAuthConfig { jwks_url: Some("http://127.0.0.1:9/keys".into()), ..Default::default() };
         let jwks = Jwks::default();
         let first = jwks.load(&cfg, false).unwrap_err();
         let asked = jwks.failed.lock().as_ref().map(|(at, _)| *at).expect("the failure is kept");

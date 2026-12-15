@@ -4,8 +4,8 @@
 //! process's.
 
 use saltydb_core::config::SyncMode;
-use saltydb_core::{DatabaseConfig, SecurityMode};
 use saltydb_server::config::Config;
+use saltydb_server::config::{DatabaseConfig, SecurityMode};
 use saltydb_server::testkit::http::{self, Answered};
 use serde_json::{json, Value};
 

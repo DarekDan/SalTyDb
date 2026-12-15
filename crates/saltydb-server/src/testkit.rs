@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::config::DatabaseConfig;
 use saltydb_core::config::SyncMode;
-use saltydb_core::DatabaseConfig;
 
 use crate::{router, Registry};
 

@@ -19,7 +19,7 @@
 
 use serde_json::{json, Map, Value};
 
-use saltydb_core::SecurityMode;
+use crate::config::SecurityMode;
 
 use crate::odata::Segment;
 use crate::rest::{bad_request, principal, Backend, Body, Call, Reply, Services, R};
@@ -44,7 +44,7 @@ fn security_mode(mode: SecurityMode) -> &'static str {
 
 /// Who the server is (`Configuration`, `Server`).
 fn identity(db: &dyn Backend, svc: &Services) -> Value {
-    let mode = db.database().map_or(SecurityMode::Basic, |d| d.config().security.mode);
+    let mode = db.database().map_or(SecurityMode::Basic, |d| crate::config::security(d).mode);
     json!({
         "ServerName": svc.database,
         "ProductVersion": env!("CARGO_PKG_VERSION"),
@@ -67,7 +67,7 @@ fn configuration(db: &dyn Backend, svc: &Services, active: bool) -> R<Value> {
         server["BatchParallelReads"] = json!(svc.batch_readers.load(std::sync::atomic::Ordering::Relaxed));
     }
     let database = match db.database() {
-        Some(d) => serde_json::to_value(d.config()).unwrap_or(Value::Null),
+        Some(d) => serde_json::to_value(crate::config::DatabaseConfig::of_engine(d.config())).unwrap_or(Value::Null),
         None => file
             .databases
             .iter()

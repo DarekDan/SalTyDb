@@ -37,7 +37,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use saltydb_core::config::{ExecutorMode, SyncMode};
-use saltydb_core::DatabaseConfig;
+use saltydb_server::config::DatabaseConfig;
 use saltydb_server::config::{ClusterConfig, ClusterNode, Config};
 use saltydb_server::{router, Registry};
 use serde_json::Value;
