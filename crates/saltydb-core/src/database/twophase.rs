@@ -382,7 +382,9 @@ impl Database {
         let prepared_at: BTreeMap<u32, u64> =
             answers.iter().filter_map(|(shard, a)| a.as_ref().ok().map(|r| (*shard, r.lsn))).collect();
         if let Some((_, Err(e))) = answers.into_iter().find(|(_, a)| a.is_err()) {
-            self.abort_two_phase(&remote, &txid, &prepared, &unsure);
+            // (No commit was proposed: an abort that gets no answer is not
+            // read back, the transaction cannot have committed.)
+            self.abort_two_phase(&remote, &txid, &prepared, &unsure, false);
             return Err(e);
         }
         let mut decide = catalog;
@@ -402,7 +404,7 @@ impl Database {
             Err(e) => {
                 let unknown = matches!(e, Error::Cluster { sent: true, .. });
                 let committed = (unknown && self.decision_within(&txid, DECISION_READ_BACK) == Some(true))
-                    || self.abort_two_phase(&remote, &txid, &prepared, &[]);
+                    || self.abort_two_phase(&remote, &txid, &prepared, &[], true);
                 if !committed {
                     return Err(e);
                 }
@@ -466,8 +468,18 @@ impl Database {
     /// finishes them if this does not get there). Without a recorded
     /// decision the shards are left to their leaders. `true` when the
     /// transaction turns out to be committed: the abort was refused because
-    /// the decision to commit stands.
-    fn abort_two_phase(&self, remote: &Arc<dyn Remote>, txid: &str, prepared: &[u32], unsure: &[u32]) -> bool {
+    /// the decision to commit stands. Looked for in the catalog only when a
+    /// commit was `proposed` (before, a transaction whose prepares and abort
+    /// both failed, its catalog's and a shard's leaders stopped together,
+    /// waited the whole read-back for a commit nobody had asked for).
+    fn abort_two_phase(
+        &self,
+        remote: &Arc<dyn Remote>,
+        txid: &str,
+        prepared: &[u32],
+        unsure: &[u32],
+        proposed: bool,
+    ) -> bool {
         let mut named: Vec<u32> = prepared.iter().chain(unsure).copied().collect();
         named.sort_unstable();
         named.dedup();
@@ -502,7 +514,7 @@ impl Database {
             }
             Err(e) => {
                 tracing::warn!(%txid, error = %e, "two-phase commit: abort deferred");
-                self.decision_within(txid, DECISION_READ_BACK) == Some(true)
+                proposed && self.decision_within(txid, DECISION_READ_BACK) == Some(true)
             }
         }
     }
@@ -691,6 +703,9 @@ mod tests {
         /// Shards whose prepare is taken and its answer lost (the leader
         /// stopped with the entry taken by a majority).
         lost: Vec<u32>,
+        /// The catalog's leader stopped: an abort gets no answer, and is
+        /// not recorded.
+        abort_lost: bool,
         /// The transactions the shards' writes were sent for.
         holders: Mutex<Vec<u64>>,
     }
@@ -732,6 +747,9 @@ mod tests {
             if self.replica {
                 db.execute(ops)?;
                 return Ok(RemoteExecuted { lsn: db.last_lsn(), catalog_lsn: db.last_lsn() });
+            }
+            if what == "abort" && self.abort_lost {
+                return Err(Error::Cluster { sent: true, message: "raft stopped".into() });
             }
             if what == "decide" && !self.made {
                 return Err(Error::Cluster { sent: true, message: "no answer".into() });
@@ -803,6 +821,7 @@ mod tests {
             replica: false,
             refuse: None,
             lost: Vec::new(),
+            abort_lost: false,
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
@@ -851,6 +870,7 @@ mod tests {
             replica: false,
             refuse: Some(1),
             lost: Vec::new(),
+            abort_lost: false,
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
@@ -902,6 +922,7 @@ mod tests {
                 replica: false,
                 refuse: None,
                 lost: lost.clone(),
+                abort_lost: false,
                 holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
@@ -913,6 +934,40 @@ mod tests {
             let seen = aborts_sent(&remote, 2);
             assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{lost:?}: {seen:?}");
             assert!(!seen.iter().any(|s| s == "commit" || s == "decide"), "{lost:?}: {seen:?}");
+        }
+    }
+
+    /// A two-phase transaction whose prepares failed, and whose abort got no
+    /// answer (the leaders of the catalog and of a shard stopped together),
+    /// fails at once: no commit was proposed, so the catalog is not searched
+    /// for one. Its shards are left to their leaders, nothing committed.
+    /// (It waited the whole read-back of a decision whose answer was lost,
+    /// ten seconds, for a commit nobody had asked for.)
+    #[test]
+    fn a_failed_prepare_whose_abort_got_no_answer_fails_at_once() {
+        for lost in [vec![1u32], vec![0, 1]] {
+            let (_dir, db, _) = with_answers_lost("AbortLost", true);
+            let remote = Arc::new(AnswerLost {
+                db: Mutex::new(Arc::downgrade(&db)),
+                made: true,
+                seen: Mutex::new(Vec::new()),
+                shard_lsns: (1, Mutex::new(Some(1))),
+                replica: false,
+                refuse: None,
+                lost: lost.clone(),
+                abort_lost: true,
+                holders: Mutex::new(Vec::new()),
+                commit_takes: Duration::ZERO,
+            });
+            db.set_remote(remote.clone());
+            let began = std::time::Instant::now();
+            let failed = db.run_two_phase(Vec::new(), BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]));
+            let took = began.elapsed();
+            assert!(matches!(failed, Err(Error::Cluster { sent: true, .. })), "{lost:?}: {failed:?}");
+            assert!(took < DECISION_READ_BACK, "{lost:?}: failed after {took:?}");
+            assert!(db.model().decisions.is_empty(), "{lost:?}");
+            let seen = remote.seen.lock().clone();
+            assert!(!seen.iter().any(|s| s == "commit" || s == "decide" || s == "abort shard"), "{lost:?}: {seen:?}");
         }
     }
 
@@ -1006,6 +1061,7 @@ mod tests {
                 replica: true,
                 refuse: None,
                 lost: Vec::new(),
+                abort_lost: false,
                 holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
@@ -1060,6 +1116,7 @@ mod tests {
                 replica: true,
                 refuse: None,
                 lost: Vec::new(),
+                abort_lost: false,
                 holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
@@ -1122,6 +1179,7 @@ mod tests {
             replica: false,
             refuse: None,
             lost: Vec::new(),
+            abort_lost: false,
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
@@ -1180,6 +1238,7 @@ mod tests {
             replica: false,
             refuse: None,
             lost: Vec::new(),
+            abort_lost: false,
             holders: Mutex::new(Vec::new()),
             commit_takes: Duration::from_millis(500),
         });
