@@ -843,3 +843,18 @@ fn an_ownership_told_with_no_time_left_is_not_taken_for_an_ended_transaction() {
     db.adopt_owners(0, &told);
     assert_eq!(owner_of(&db, "Sales"), Some(77), "what its node told owned was not taken up");
 }
+
+/// The ended transactions a node tells are forgotten after two leases also
+/// where no node comes to lead a shard: they were forgotten only then, and
+/// a node that ran transactions for days without a change of leader kept
+/// every one of them.
+#[test]
+fn ended_transactions_are_forgotten_without_a_change_of_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    // (Two leases of fifteen seconds, and a second, ago.)
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(31)) else { return };
+    db.ended_elsewhere.lock().push_back((long_ago, 1));
+    db.owner_ended(2);
+    assert_eq!(db.ended_elsewhere.lock().iter().map(|(_, tx)| *tx).collect::<Vec<_>>(), vec![2]);
+}

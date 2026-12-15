@@ -54,9 +54,22 @@ impl Database {
     }
 
     /// A transaction of this node that owned cubes at the leaders of their
-    /// shards has ended (see [`Self::ended_owners`]).
+    /// shards has ended (see [`Self::ended_owners`]). Those ended longer
+    /// ago are forgotten here too: they were forgotten only when a node
+    /// came to lead a shard, and a node that ran transactions for days
+    /// without one kept each of them.
     pub(super) fn owner_ended(&self, tx: u64) {
-        self.ended_elsewhere.lock().push_back((Instant::now(), tx));
+        let mut ended = self.ended_elsewhere.lock();
+        self.forget_ended(&mut ended);
+        ended.push_back((Instant::now(), tx));
+    }
+
+    /// Forgets the ended transactions told for two leases already.
+    fn forget_ended(&self, ended: &mut std::collections::VecDeque<(Instant, u64)>) {
+        let keep = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1)) * 2;
+        while ended.front().is_some_and(|(at, _)| at.elapsed() > keep) {
+            ended.pop_front();
+        }
     }
 
     /// The transactions of this node that owned cubes at the leaders of
@@ -68,11 +81,8 @@ impl Database {
     /// (see [`Self::adopt_owners`]). No ownership of an ended transaction
     /// outlasts a lease, so none is left once these are forgotten.
     fn ended_owners(&self) -> Vec<u64> {
-        let keep = Duration::from_secs(self.config.engine.lock_lease_seconds.max(1)) * 2;
         let mut ended = self.ended_elsewhere.lock();
-        while ended.front().is_some_and(|(at, _)| at.elapsed() > keep) {
-            ended.pop_front();
-        }
+        self.forget_ended(&mut ended);
         ended.iter().map(|(_, tx)| *tx).collect()
     }
 
