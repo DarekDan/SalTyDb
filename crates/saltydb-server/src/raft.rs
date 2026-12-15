@@ -328,6 +328,10 @@ pub struct Staged {
     any: std::sync::atomic::AtomicBool,
 }
 
+/// The file, beside a large command's pieces, that names the entry of its
+/// last piece (not a piece's name: those are eight hex digits).
+const LAST_AT: &str = "last-at";
+
 impl Staged {
     fn new(dir: PathBuf) -> Staged {
         Staged { dir, open: Mutex::new(None), any: std::sync::atomic::AtomicBool::new(true) }
@@ -379,12 +383,26 @@ impl Staged {
 
     /// Removes the pieces of commands applied a while ago (they are kept
     /// that long for a node that stops before its database has the
-    /// command on disk, and is given the last piece again).
-    fn clean(&self) {
+    /// command on disk, and is given the last piece again), and never those
+    /// of a command whose last piece's entry is past `applied`, the
+    /// database's position: the pieces are marked as done before the
+    /// command is applied, and a node that stopped between the two (for
+    /// longer than that while, or with pieces that came slowly) builds a
+    /// snapshot before it is given the last piece again.
+    fn clean(&self, applied: u64) {
         let old = std::time::Duration::from_secs(600);
+        #[cfg(test)]
+        let old = staged_tests::DONE_KEPT.with(|k| k.get()).unwrap_or(old);
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let done = e.file_name().to_string_lossy().starts_with("done-");
-            if done && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > old)) {
+            if !done {
+                continue;
+            }
+            let at = std::fs::read_to_string(e.path().join(LAST_AT)).ok().and_then(|s| s.trim().parse::<u64>().ok());
+            if at.is_some_and(|at| at > applied) {
+                continue;
+            }
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > old)) {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -399,13 +417,14 @@ impl Staged {
     }
 
     /// Runs `f` if no command is still coming, with pieces kept from being
-    /// applied meanwhile (`None` otherwise).
-    fn if_none_open<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+    /// applied meanwhile (`None` otherwise). `applied`: the database's
+    /// position, read before (see [`Staged::clean`]).
+    fn if_none_open<R>(&self, applied: u64, f: impl FnOnce() -> R) -> Option<R> {
         let mut held = self.open.lock();
         if !self.open(&mut held).is_empty() {
             return None;
         }
-        self.clean();
+        self.clean(applied);
         Some(f())
     }
 
@@ -477,12 +496,24 @@ impl Staged {
         // after this, it is given the last piece again and finds the others
         // here. (The pieces' files not open yet: a folder with open files is
         // not renamed on Windows.)
+        // The last piece's entry is written beside the pieces first: they
+        // are not cleaned away before the database is past it (see
+        // `clean`; written, the folder's time is this one too).
         if dir == &open_dir {
+            let mut f = File::create(open_dir.join(LAST_AT))?;
+            f.write_all(index.to_string().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            sync_dir(&open_dir)?;
             let _ = std::fs::remove_dir_all(&done_dir);
             if std::fs::rename(&open_dir, &done_dir).is_ok() {
                 sync_dir(&self.dir)?;
                 dir = &done_dir;
             }
+        }
+        #[cfg(test)]
+        if staged_tests::STOPS_BEFORE_APPLYING.with(|s| s.get()) {
+            return Err(io("stopped"));
         }
         // (Read from the files one after another: the command is not
         // held as its bytes beside itself.)
@@ -1643,7 +1674,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
             let (target, target_parts, staged) = (building.clone(), parts.clone(), self.log.staged.clone());
             let built = tokio::task::spawn_blocking(move || {
                 // Not while a large command's pieces are still coming (see `Staged`).
-                staged.if_none_open(|| -> saltydb_core::Result<u64> {
+                staged.if_none_open(db.applied_lsn(group), || -> saltydb_core::Result<u64> {
                     let Some(shard) = group else {
                         let w = std::io::BufWriter::with_capacity(1 << 20, File::create(&target)?);
                         let (index, mut w) = db.write_catalog_image(w)?;
@@ -2345,111 +2376,6 @@ mod tests {
         let c = cmd(Op::Addressed { meant, op: Box::new(write) });
         assert_eq!(c.weight(), 2 + N as usize);
         assert!(c.pieces(4_096).is_some());
-    }
-
-    /// The pieces of a command are kept as their entries are applied (an
-    /// empty record each), and the command is applied with the last one,
-    /// at its position. A command whose pieces stop coming is dropped by a
-    /// later entry's time, and its last piece is then refused; no snapshot
-    /// is built in between.
-    #[test]
-    fn pieces_are_applied_as_one_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = saltydb_core::DatabaseConfig::in_dir("Pieces", dir.path().join("data"));
-        cfg.storage.sync_mode = SyncMode::Never;
-        let db = Database::open(cfg).unwrap();
-        let staged = Staged::new(dir.path().join("staged"));
-        let command = |dim: &str, n: u32, at: u64| {
-            let mut ops = vec![Op::CreateDimension { name: dim.into() }];
-            ops.extend(elements(dim, 0..n));
-            Cmd {
-                timestamp_us: at,
-                ops: db.prepare_catalog(ops).unwrap(),
-                shard: None,
-                batch: Vec::new(),
-                part: None,
-                user: None,
-            }
-        };
-        let part = |c: &Cmd| c.part.clone().unwrap();
-        let base = db.last_lsn();
-        let t0 = 1_700_000_000_000_000u64;
-
-        // All pieces in turn.
-        let pieces = command("First", 3_000, t0).pieces(8_192).unwrap();
-        assert!(pieces.len() >= 4);
-        assert_eq!(staged.if_none_open(|| 1), Some(1));
-        for (i, p) in pieces.iter().enumerate() {
-            let index = base + 1 + i as u64;
-            let reply = staged.apply(&db, None, index, p.timestamp_us, &part(p)).unwrap();
-            assert!(reply.error.is_none(), "{:?}", reply.error);
-            assert_eq!((reply.lsn, db.last_lsn()), (index, index));
-            let last = i + 1 == pieces.len();
-            assert_eq!(db.model().dimension("First").is_ok(), last, "the command is applied with its last piece");
-            assert_eq!(staged.if_none_open(|| 1).is_some(), last, "no snapshot between the pieces");
-        }
-        assert!(db.model().dimension("First").unwrap().id_capacity() >= 3_000);
-        let mut at = base + pieces.len() as u64;
-
-        // The last piece given again (a node that stopped before its
-        // database had the command on disk): the pieces are still there.
-        let again = Staged::new(dir.path().join("staged"));
-        assert_eq!(again.if_none_open(|| 1), Some(1));
-        assert!(dir
-            .path()
-            .join("staged")
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("done-")));
-
-        // A command left unfinished: read again from the directory by a
-        // node that starts, dropped by an entry an hour later, its last
-        // piece refused from then on (with an empty record).
-        let pieces = command("Second", 3_000, t0 + 5).pieces(8_192).unwrap();
-        for p in &pieces[..2] {
-            at += 1;
-            staged.apply(&db, None, at, p.timestamp_us, &part(p)).unwrap();
-        }
-        let restarted = Staged::new(dir.path().join("staged"));
-        assert_eq!(restarted.if_none_open(|| 1), None);
-        restarted.expire(t0 + 5 + PART_TTL_US);
-        assert_eq!(restarted.if_none_open(|| 1), None, "kept for as long as its last piece may come");
-        restarted.expire(t0 + 6 + PART_TTL_US);
-        assert_eq!(restarted.if_none_open(|| 1), Some(1));
-        at += 1;
-        let last = pieces.last().unwrap();
-        let reply = restarted.apply(&db, None, at, last.timestamp_us, &part(last)).unwrap();
-        assert!(reply.error.is_some());
-        assert_eq!(db.last_lsn(), at, "a refused command leaves an empty record");
-        assert!(db.model().dimension("Second").is_err());
-
-        // A piece of a command still coming lost from this node's disk: a
-        // storage error (the other replicas have it), not a refusal.
-        let pieces = command("Third", 3_000, t0 + 10).pieces(8_192).unwrap();
-        for (i, p) in pieces.iter().enumerate() {
-            at += 1;
-            if i + 1 < pieces.len() {
-                let reply = restarted.apply(&db, None, at, p.timestamp_us, &part(p)).unwrap();
-                assert!(reply.error.is_none());
-                continue;
-            }
-            let open = restarted.path(false, t0 + 10, part(p).id);
-            std::fs::remove_file(open.join(format!("{:08x}", 1))).unwrap();
-            assert!(restarted.apply(&db, None, at, p.timestamp_us, &part(p)).is_err());
-            at -= 1;
-        }
-        assert!(db.model().dimension("Third").is_err());
-        let mut wrong = part(&pieces[0]);
-        wrong.seq = wrong.of;
-        at += 1;
-        assert!(restarted.apply(&db, None, at, t0, &wrong).unwrap().error.is_some());
-        assert_eq!(db.last_lsn(), at);
-
-        // A snapshot installed: nothing is kept.
-        restarted.wipe();
-        assert_eq!(restarted.if_none_open(|| 1), Some(1));
-        assert!(!dir.path().join("staged").exists());
     }
 
     /// Reads served from the in-memory tail match the file after appends,
