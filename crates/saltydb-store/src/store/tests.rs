@@ -2253,3 +2253,60 @@ fn a_loader_told_its_cells_grows_the_run_by_projection() {
     let ((room_first, _), ..) = load(false);
     assert!(room_first < words, "room {room_first} for {words} words");
 }
+
+/// A wide run put in order where its cells lie holds what a copy of the
+/// cells sorted beside them (the way it was built before) holds: every key
+/// once, in key order, with the value of its last cell, for cells in random
+/// order with keys written again and again (twice, many times, next to each
+/// other and far apart, across the cycles of the reordering), of one, two
+/// and three ids, at every length up to a few hundred.
+#[test]
+fn a_wide_run_put_in_order_where_it_lies_keeps_the_last_cell_of_each_key() {
+    let reference = |ids: &[ElementId], values: &[f64], a: usize| -> Vec<(Vec<ElementId>, f64)> {
+        let mut last = std::collections::BTreeMap::new();
+        for (i, &v) in values.iter().enumerate() {
+            last.insert(ids[i * a..(i + 1) * a].to_vec(), v);
+        }
+        last.into_iter().collect()
+    };
+    let cells_of = |r: &Run| -> Vec<(Vec<ElementId>, f64)> {
+        (0..r.len())
+            .map(|i| match r.key(i) {
+                Key::Wide(k) => (k.to_vec(), r.values.get(i)),
+                Key::Narrow(_) => unreachable!(),
+            })
+            .collect()
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut cases = 0;
+    for arity in 1..=3usize {
+        for n in (0..64).chain([100, 255, 256, 257, 500]) {
+            // Few keys (many repeats) to many (few repeats).
+            for keys in [1u64, 2, 3, n as u64 / 4 + 1, n as u64 + 1, 1 << 20] {
+                let mut ids = Vec::with_capacity(n * arity);
+                for _ in 0..n {
+                    let k = rnd(keys);
+                    // (Digits of the key, the first taking what is left.)
+                    for d in 0..arity {
+                        let digit = k >> (4 * (arity - 1 - d));
+                        ids.push((if d == 0 { digit } else { digit & 15 }) as ElementId);
+                    }
+                }
+                let values: Vec<f64> = (0..n).map(|i| i as f64 + 1.0).collect();
+                let want = reference(&ids, &values, arity);
+                let four = wide_run::<u32>(ids.clone(), values.clone(), arity);
+                assert_eq!(cells_of(&four), want, "arity {arity}, {n} cells, {keys} keys");
+                let wide = wide_run::<usize>(ids, values, arity);
+                assert_eq!(cells_of(&wide), want, "arity {arity}, {n} cells, {keys} keys");
+                cases += 1;
+            }
+        }
+    }
+    assert!(cases > 300);
+}
