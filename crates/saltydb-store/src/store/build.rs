@@ -385,39 +385,98 @@ pub(super) fn project<T>(v: &mut Vec<T>, done: usize, more: usize, block: usize)
     if v.capacity() - v.len() >= block {
         return;
     }
-    let ahead = if done == 0 { 0 } else { (v.len() as u128 * more as u128 / done as u128) as usize };
-    v.reserve_exact((ahead + ahead / 16).max(v.len() / 8) + block);
+    let ahead = if done == 0 { 0 } else { v.len() as u128 * more as u128 / done as u128 };
+    let ahead = usize::try_from(ahead).unwrap_or(usize::MAX);
+    let room = ahead.saturating_add(ahead / 16).max(v.len() / 8).saturating_add(block);
+    // (Room there is not, for a count of keys that was said and is not so,
+    // is not waited for: the array then grows as its blocks come.)
+    if v.try_reserve_exact(room).is_err() {
+        v.reserve(block);
+    }
 }
 
 /// The run of a wide loader's cells (`ids`, `arity` a cell, and `values`):
-/// the cells in key order by their places, held as `I` (a later cell of a
-/// key wins), then their ids and values taken in that order. A place that
-/// does not fit `I` panics: it is never cut short.
-pub(super) fn wide_run<I>(ids: &[ElementId], values: &[f64], arity: usize) -> Run
+/// the cells in key order, a later cell of a key winning. Cells that come
+/// in key order are taken as they are; cells of other orders are put in
+/// order where they lie, by their places held as `I` (a copy of all of them
+/// in key order was made beside them: the ids and values of the store
+/// twice, memory audit 27). A place that does not fit `I` panics: it is
+/// never cut short.
+pub(super) fn wide_run<I>(mut ids: Vec<ElementId>, mut values: Vec<f64>, arity: usize) -> Run
 where
     I: Copy + Ord + TryFrom<usize> + TryInto<usize>,
 {
     let at = |i: I| -> usize { i.try_into().ok().expect("a place") };
+    let place = |i: usize| -> I { I::try_from(i).ok().expect("a place that fits") };
     let a = arity.max(1);
-    let key = |i: I| {
-        let i = at(i);
-        &ids[i * a..(i + 1) * a]
-    };
-    let mut order: Vec<I> = (0..values.len()).map(|i| I::try_from(i).ok().expect("a place that fits")).collect();
-    order.sort_by(|&x, &y| key(x).cmp(key(y)).then(x.cmp(&y)));
-    order.dedup_by(|later, earlier| {
-        let same = key(*later) == key(*earlier);
-        if same {
-            *earlier = *later;
+    let n = values.len();
+    let _: I = place(n.saturating_sub(1));
+    let ascending = (1..n).all(|i| ids[(i - 1) * a..i * a] < ids[i * a..(i + 1) * a]);
+    if !ascending {
+        let key = |i: I| {
+            let i = at(i);
+            &ids[i * a..(i + 1) * a]
+        };
+        let mut order: Vec<I> = (0..n).map(place).collect();
+        order.sort_by(|&x, &y| key(x).cmp(key(y)).then(x.cmp(&y)));
+        order.dedup_by(|later, earlier| {
+            let same = key(*later) == key(*earlier);
+            if same {
+                *earlier = *later;
+            }
+            same
+        });
+        // Cell `order[j]` goes to place `j`: cycle by cycle, one cell held
+        // aside. (With cells of a key left out the places past the kept ones
+        // are those cells' in any order: filled up first, so that the order
+        // names every place once.)
+        let kept = order.len();
+        if kept < n {
+            let mut named = vec![false; n];
+            for &i in &order {
+                named[at(i)] = true;
+            }
+            order.extend((0..n).filter(|&i| !named[i]).map(place));
         }
-        same
-    });
-    let mut flat = Vec::with_capacity(order.len() * arity);
-    for &i in &order {
-        flat.extend_from_slice(key(i));
+        let mut aside = vec![0; a];
+        for j in 0..n {
+            if at(order[j]) == j {
+                continue;
+            }
+            aside.copy_from_slice(&ids[j * a..(j + 1) * a]);
+            let value = values[j];
+            let mut k = j;
+            loop {
+                let next = at(order[k]);
+                order[k] = place(k);
+                if next == j {
+                    ids[k * a..(k + 1) * a].copy_from_slice(&aside);
+                    values[k] = value;
+                    break;
+                }
+                ids.copy_within(next * a..(next + 1) * a, k * a);
+                values[k] = values[next];
+                k = next;
+            }
+        }
+        ids.truncate(kept * a);
+        values.truncate(kept);
     }
-    let kept: Vec<f64> = order.iter().map(|&i| values[at(i)]).collect();
-    Run::new(RunKeys::Wide(arity, flat), kept, Vec::new())
+    if arity == 0 {
+        ids.clear();
+    }
+    ids.shrink_to_fit();
+    Run::new(RunKeys::Wide(arity, ids), values, Vec::new())
+}
+
+/// How many times a loader of this process was told how many cells come
+/// (tests).
+static LOADERS_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times loaders of this process were told how many cells come.
+#[doc(hidden)]
+pub fn loaders_told() -> u64 {
+    LOADERS_TOLD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct Loader {
@@ -442,6 +501,9 @@ pub struct Loader {
     pub(super) loaded_live: Option<u64>,
     /// The element order the image's runs of this store are stored under.
     pub(super) layout: Option<std::sync::Arc<Layout>>,
+    /// How many numeric cells are still to be pushed, as far as the source
+    /// said ([`Self::expect_numbers`]; 0: not said).
+    pub(super) expected: usize,
 }
 
 impl Loader {
@@ -552,6 +614,26 @@ impl Loader {
         }
     }
 
+    /// Says how many numeric cells (removals among them) are to be pushed
+    /// from here on, as an image states it before a store's loose cells: the
+    /// loader makes room for them once, not by doubling as they come (the
+    /// ids and values of a store without packed keys were held with up to
+    /// twice their room, and three times at each regrowth: memory audit 7).
+    /// More or fewer cells may follow: the count sizes, it does not bound.
+    pub fn expect_numbers(&mut self, cells: u64) {
+        LOADERS_TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cells = usize::try_from(cells).unwrap_or(usize::MAX);
+        self.expected = cells;
+        if !self.store.is_narrow() {
+            // (A count no machine holds is not asked for at once: the cells
+            // then take their room as they come.)
+            let ids = cells.saturating_mul(self.store.arity);
+            if self.wide.try_reserve_exact(ids).is_err() || self.wide_values.try_reserve_exact(cells).is_err() {
+                self.expected = 0;
+            }
+        }
+    }
+
     /// Adds a numeric cell (each address at most once).
     pub fn push_number(&mut self, coords: &[ElementId], value: f64) {
         if value == 0.0 {
@@ -599,8 +681,13 @@ impl Loader {
             if let Some(b) = self.builder.take() {
                 self.built.push(b.finish());
             }
-            self.builder = Some(RunBuilder::new(self.store.codec.clone().expect("narrow store")));
+            // (The run is sized for the cells said to come, these among
+            // them: see `RunBuilder::expected`.)
+            let mut b = RunBuilder::new(self.store.codec.clone().expect("narrow store"));
+            b.expected = if self.expected == 0 { 0 } else { self.expected.max(v.len()) };
+            self.builder = Some(b);
         }
+        self.expected = self.expected.saturating_sub(v.len());
         let b = self.builder.as_mut().expect("set above");
         for (k, x) in v {
             b.push(k, x);
@@ -680,9 +767,9 @@ impl Loader {
             // (Places in four bytes where they fit: past 2^32 cells a place
             // in four bytes wrapped and the cells after were lost.)
             if u32::try_from(values.len()).is_ok() {
-                wide_run::<u32>(&ids, &values, self.store.arity)
+                wide_run::<u32>(ids, values, self.store.arity)
             } else {
-                wide_run::<usize>(&ids, &values, self.store.arity)
+                wide_run::<usize>(ids, values, self.store.arity)
             }
         };
         self.store.numeric += run.len();

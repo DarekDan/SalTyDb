@@ -220,7 +220,9 @@ impl<'a> Evaluator<'a> {
             // copied, and every combination of the copies listed.)
             let others: Vec<&[Tuple]> =
                 axes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, s)| s.as_slice()).collect();
-            let mut keep = Vec::new();
+            // (Which tuples stay: they stay where they are and the others
+            // go, no copy of each kept one beside the axis.)
+            let mut keep: Vec<bool> = Vec::with_capacity(axes[k].len());
             let mut combo: Vec<&Tuple> = Vec::new();
             for (n, t) in axes[k].iter().enumerate() {
                 crate::cancel::check_every(n, 256)?;
@@ -236,11 +238,13 @@ impl<'a> Evaluator<'a> {
                         break;
                     }
                 }
-                if any {
-                    keep.push(t.clone());
-                }
+                keep.push(any);
             }
-            axes[k] = keep;
+            let mut at = 0;
+            axes[k].retain(|_| {
+                at += 1;
+                keep[at - 1]
+            });
         }
         if any_empty && axes.iter().enumerate().any(|(k, a)| !empty_sets[k] && a.is_empty()) {
             for (k, e) in empty_sets.iter().enumerate() {
@@ -421,11 +425,14 @@ impl<'a> Evaluator<'a> {
             }
         }
         let non_empty: Vec<bool> = q.axes.iter().map(|a| a.non_empty).collect();
-        let multiplied = |f: &[Vec<Tuple>]| -> Result<Vec<Tuple>> {
-            let mut it = f.iter();
-            let mut acc = it.next().cloned().unwrap_or_default();
+        // (An axis of one factor is the factor: a copy of it was made
+        // beside it, a vector a tuple, for a set of the query's or the
+        // result of a function a second time whole.)
+        let multiplied = |f: Vec<Vec<Tuple>>| -> Result<Vec<Tuple>> {
+            let mut it = f.into_iter();
+            let mut acc = it.next().unwrap_or_default();
             for s in it {
-                acc = crossjoin(&acc, s, None)?;
+                acc = crossjoin(&acc, &s, None)?;
             }
             Ok(acc)
         };
@@ -439,13 +446,13 @@ impl<'a> Evaluator<'a> {
             if let Some((elements, calculated_axis)) = self.element_factors(ctx, &factored)? {
                 if let Some(mut axes) = self.sparse_non_empty(ctx, &elements, &non_empty)? {
                     if let Some(a) = calculated_axis {
-                        axes[a] = multiplied(&factored[a])?;
+                        axes[a] = multiplied(std::mem::take(&mut factored[a]))?;
                     }
                     return Ok((axes, empty_sets, firsts));
                 }
             }
         }
-        Ok((factored.iter().map(|f| multiplied(f)).collect::<Result<_>>()?, empty_sets, firsts))
+        Ok((factored.into_iter().map(multiplied).collect::<Result<_>>()?, empty_sets, firsts))
     }
 
     /// A tuple of the hierarchies of a set expression that came out empty:
@@ -1258,13 +1265,13 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Kept> {
         let Some(shared) = self.shared_set(e, ctx)? else { return Ok(Kept::Not) };
         let Some(key) = self.kept_key(&shared, expr, tag, ctx) else {
-            return Ok(Kept::Compute(None, (*shared).clone()));
+            return Ok(Kept::Compute(None, shared));
         };
         if self.collecting.is_some() {
             if !self.noted.insert(key) {
                 return Ok(Kept::Done(Vec::new()));
             }
-            return Ok(Kept::Compute(None, (*shared).clone()));
+            return Ok(Kept::Compute(None, shared));
         }
         if let Some((_, out)) = self.kept_sets.get(&key) {
             // As much of it as is asked for (its first item, at every
@@ -1272,9 +1279,9 @@ impl<'a> Evaluator<'a> {
             // time, 0.18 ms a cell). All of it where elements are hidden
             // from the user: they go before the limit counts.
             let n = if self.secured { out.len() } else { limit.map_or(out.len(), |l| l.min(out.len())) };
-            return Ok(Kept::Done(out[..n].to_vec()));
+            return Ok(Kept::Done(out[..n].iter().map(|&i| shared[i as usize].clone()).collect()));
         }
-        Ok(Kept::Compute(Some((key, shared.clone())), (*shared).clone()))
+        Ok(Kept::Compute(Some((key, shared.clone())), shared))
     }
 
     /// Whether no tuple of a set of the query's is in it twice: found once
@@ -1294,14 +1301,15 @@ impl<'a> Evaluator<'a> {
         d
     }
 
-    /// Keeps a result `kept_set` asked for.
-    pub(super) fn keep_set(&mut self, key: Option<(KeptKey, Arc<Vec<Tuple>>)>, out: &[Tuple]) {
+    /// Keeps a result `kept_set` asked for: the places in the set of the
+    /// result's tuples, in their order.
+    pub(super) fn keep_set(&mut self, key: Option<(KeptKey, Arc<Vec<Tuple>>)>, out: &[u32]) {
         if let (Some((key, set)), None) = (key, &self.collecting) {
             if self.kept_tuples + out.len() > super::KEPT_TUPLES {
                 return;
             }
             self.kept_tuples += out.len();
-            self.kept_sets.insert(key, (set, Arc::new(out.to_vec())));
+            self.kept_sets.insert(key, (set, Arc::from(out)));
         }
     }
 

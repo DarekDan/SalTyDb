@@ -17,6 +17,8 @@
 //!           8 layout  (binary: the element order a store's runs are keyed under, each
 //!                      position's table written once an image and referred to after)
 //!           9 filter ref (binary: a store's key filter held in a filter file)
+//!           11 count  (binary: how many numeric cells of one cube the numbers frames
+//!                      after it hold, so that their store is sized once)
 //! runs/run-<id>.sdrun := "SDRUN\0\0\0" run-frame* end
 //! runs/filter-<id>.sdflt := "SDFLT01\0" keys words word* crc32
 //! ```
@@ -60,7 +62,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 8] = b"SDCKPT\0\0";
 /// The one version read: a data directory of another is refused (and its
 /// key filters, which are read through it).
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 const HEADER: u8 = 1;
 const CELLS: u8 = 2;
 const END: u8 = 3;
@@ -70,6 +72,7 @@ const RUNREF: u8 = 6;
 const LAYOUT: u8 = 8;
 const FILTERREF: u8 = 9;
 const CATALOG: u8 = 10;
+const COUNT: u8 = 11;
 /// Cells per cells frame.
 const CHUNK: usize = 1 << 16;
 
@@ -165,6 +168,10 @@ pub(crate) struct CellChunk {
     /// them) instead of cells.
     #[serde(skip)]
     pub layout: Option<std::sync::Arc<crate::store::Layout>>,
+    /// How many numeric cells the cube's numbers frames that follow hold,
+    /// instead of cells.
+    #[serde(skip)]
+    pub count: Option<u64>,
 }
 
 /// A run a checkpoint refers to: the store's run number, its stored cell
@@ -952,19 +959,33 @@ pub(crate) fn write_image<W: Write>(
                 Ok(())
             })?,
         };
+        // How many cells follow as numbers, so that the store they are
+        // loaded into makes room for them once (memory audit 7).
+        let count = if as_runs { store.layer_numbers() } else { store.numeric_len() };
+        if count > 0 {
+            let mut out = Vec::with_capacity(12);
+            put_u32(&mut out, i as u32);
+            put_u64(&mut out, count as u64);
+            frame_bytes(&mut w, COUNT, &out)?;
+            frames += 1;
+        }
+        let mut written = 0usize;
         if as_runs {
             store.for_each_layer_number(|k, v| {
+                written += 1;
                 if failed.is_none() {
                     failed = push_number(k, v, &mut chunk, &mut w, &mut frames).err();
                 }
             });
         } else {
             store.for_each_number(|k, v| {
+                written += 1;
                 if failed.is_none() {
                     failed = push_number(k, v, &mut chunk, &mut w, &mut frames).err();
                 }
             });
         }
+        debug_assert_eq!(written, count, "the numbers of cube {i}");
         store.for_each_text(|k, v| {
             if failed.is_some() {
                 return;
@@ -1071,6 +1092,12 @@ pub(crate) fn read_image<R: Read>(
                 let file = local_file(ids, file)?;
                 let (keys, words) = read_filter_file(&filter_file_path(dir, file))?;
                 on_cells(CellChunk { cube, filter: Some((keys, words, file)), ..Default::default() })?;
+            }
+            COUNT => {
+                deliver(&mut catalog, &mut on_header)?;
+                let mut c = Cursor { buf: &buf, pos: 0 };
+                let (cube, count) = (c.u32()?, c.u64()?);
+                on_cells(CellChunk { cube, count: Some(count), ..Default::default() })?;
             }
             LAYOUT => {
                 deliver(&mut catalog, &mut on_header)?;

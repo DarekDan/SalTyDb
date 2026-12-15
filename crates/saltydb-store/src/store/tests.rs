@@ -2106,8 +2106,8 @@ fn a_wide_run_never_cuts_its_places_short() {
     let n = 300usize;
     let ids: Vec<ElementId> = (0..n as u32).flat_map(|i| [i % 150 % 7, 1 << 29, i % 150]).collect();
     let values: Vec<f64> = (0..n).map(|i| i as f64 + 1.0).collect();
-    let wide = wide_run::<usize>(&ids, &values, 3);
-    let four = wide_run::<u32>(&ids, &values, 3);
+    let wide = wide_run::<usize>(ids.clone(), values.clone(), 3);
+    let four = wide_run::<u32>(ids.clone(), values.clone(), 3);
     assert_eq!(wide.len(), 150);
     assert_eq!(four.len(), 150);
     let cells = |r: &Run| {
@@ -2126,6 +2126,187 @@ fn a_wide_run_never_cuts_its_places_short() {
     assert_eq!(cells(&wide), cells(&four));
     // The later of two cells of a key.
     assert!(cells(&wide).iter().any(|(_, v)| *v == 300.0));
-    let cut = std::panic::catch_unwind(|| wide_run::<u8>(&ids, &values, 3));
+    let cut = std::panic::catch_unwind(|| wide_run::<u8>(ids.clone(), values.clone(), 3));
     assert!(cut.is_err(), "300 places in a byte");
+}
+
+/// A loader told how many cells come ([`Loader::expect_numbers`]) makes
+/// room for a store without packed keys once: the ids and values do not
+/// grow by doubling as they come (memory audit 7).
+#[test]
+fn a_wide_loader_told_its_cells_makes_room_once() {
+    let caps = [1usize << 30; 5];
+    let mut l = CellStore::loader(5, &caps);
+    let key = |i: u32| [i % 7, 1 << 29, i, 3, i / 3];
+    l.expect_numbers(3000);
+    let (ids, values) = (l.wide.as_ptr(), l.wide_values.as_ptr());
+    assert_eq!((l.wide.capacity(), l.wide_values.capacity()), (15_000, 3000));
+    for i in 0..3000u32 {
+        l.push_number(&key(i), f64::from(i) + 0.5);
+    }
+    assert_eq!((l.wide.capacity(), l.wide_values.capacity()), (15_000, 3000));
+    assert_eq!((l.wide.as_ptr(), l.wide_values.as_ptr()), (ids, values), "not moved");
+    // More cells than were said are taken too.
+    l.push_number(&key(3000), 7.0);
+    let s = l.finish();
+    assert_eq!(s.numeric_len(), 3001);
+    assert_eq!(s.get_number(&key(2999)), 2999.5);
+    assert_eq!(s.get_number(&key(3000)), 7.0);
+    // A count no machine holds asks for nothing.
+    let mut l = CellStore::loader(5, &caps);
+    l.expect_numbers(u64::MAX);
+    assert_eq!(l.wide.capacity(), 0);
+    l.push_number(&key(1), 1.0);
+    assert_eq!(l.finish().get_number(&key(1)), 1.0);
+}
+
+/// A wide loader's cells are put in key order where they lie (a copy of
+/// all of them in key order was made beside them: memory audit 27), cells
+/// in key order are taken as they are, and the later cell of a key stays.
+#[test]
+fn a_wide_run_is_put_in_order_where_its_cells_lie() {
+    let n = 5000u32;
+    let key = |i: u32| [i % 11, 1 << 29, i.wrapping_mul(2_654_435_761) % 100_003];
+    let cells_of = |r: &Run| -> Vec<(Vec<ElementId>, f64)> {
+        (0..r.len())
+            .map(|i| match r.key(i) {
+                Key::Wide(k) => (k.to_vec(), r.values.get(i)),
+                Key::Narrow(_) => unreachable!(),
+            })
+            .collect()
+    };
+    let flat_of = |r: &Run| match &r.keys {
+        RunKeys::Wide(_, flat) => flat.as_ptr(),
+        RunKeys::Narrow(_) => unreachable!(),
+    };
+    // No order, each key once.
+    let ids: Vec<ElementId> = (0..n).flat_map(key).collect();
+    let values: Vec<f64> = (0..n).map(|i| f64::from(i) + 1.0).collect();
+    let mut want: Vec<(Vec<ElementId>, f64)> = (0..n).map(|i| (key(i).to_vec(), f64::from(i) + 1.0)).collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(want.windows(2).all(|w| w[0].0 < w[1].0), "each key once");
+    let at = ids.as_ptr();
+    let run = wide_run::<u32>(ids, values, 3);
+    assert_eq!(cells_of(&run), want);
+    assert_eq!(flat_of(&run), at, "the ids where they lay");
+    // In key order already.
+    let ids: Vec<ElementId> = want.iter().flat_map(|(k, _)| k.clone()).collect();
+    let at = ids.as_ptr();
+    let run = wide_run::<usize>(ids, want.iter().map(|(_, v)| *v).collect(), 3);
+    assert_eq!(cells_of(&run), want);
+    assert_eq!(flat_of(&run), at);
+    // Keys written again (every third, and one three times): the last stays.
+    let again: Vec<u32> = (0..n).chain((0..n).step_by(3)).chain([6, 6]).collect();
+    let ids: Vec<ElementId> = again.iter().flat_map(|&i| key(i)).collect();
+    let values: Vec<f64> = (0..again.len()).map(|p| p as f64 + 0.5).collect();
+    let mut last = std::collections::BTreeMap::new();
+    for (p, &i) in again.iter().enumerate() {
+        last.insert(key(i).to_vec(), p as f64 + 0.5);
+    }
+    let run = wide_run::<u32>(ids, values, 3);
+    assert_eq!(cells_of(&run), last.into_iter().collect::<Vec<_>>());
+}
+
+/// A loader told how many cells come grows the run it builds of them to
+/// what its blocks so far project for all of them, not by doubling (memory
+/// audit 7); not told, it grows as before.
+#[test]
+fn a_loader_told_its_cells_grows_the_run_by_projection() {
+    let n = LOAD_CHUNK * 2 + 1000;
+    let caps = [1usize << 12, 1 << 12, 1 << 12];
+    // (In key order, at uneven distances: keys that take words.)
+    let cell = |i: usize| {
+        let i = i * 4001 + i.wrapping_mul(2_654_435_761) % 4001;
+        [(i % 4096) as ElementId, ((i / 4096) % 4096) as ElementId, (i / 4096 / 4096) as ElementId]
+    };
+    // The room for key words when the first cells are in the run (the
+    // loader adds them a million at a time), the words they took, the most
+    // room held and the finished run's words.
+    let load = |told: bool| {
+        let mut l = CellStore::loader(3, &caps);
+        if told {
+            l.expect_numbers(n as u64);
+        }
+        let (mut first, mut most) = (None, 0);
+        for i in 0..n {
+            l.push_number(&cell(i), (i % 97 + 1) as f64);
+            if let Some(b) = &l.builder {
+                let r = room(&b.keys.words);
+                first.get_or_insert((r, b.keys.words.len()));
+                most = most.max(r);
+            }
+        }
+        let s = l.finish();
+        assert_eq!(s.run_lengths(), vec![n]);
+        assert_eq!(s.get_number(&cell(n - 1)), ((n - 1) % 97 + 1) as f64);
+        let RunKeys::Narrow(k) = &s.runs[0].keys else { unreachable!() };
+        assert_eq!(room(&k.words), k.words.len());
+        (first.unwrap(), most, k.words.len())
+    };
+    let ((room_first, words_first), most, words) = load(true);
+    assert!(words_first > 100_000, "{words_first}");
+    // Room for all the cells said from the first of them on, and no more.
+    assert!(room_first >= words, "room {room_first} for {words} words");
+    assert!(most <= words + words / 8 + 2 * BLOCK, "room {most} for {words} words");
+    assert_eq!(most, room_first, "grown once");
+    // Not told: by doubling, as the cells come.
+    let ((room_first, _), ..) = load(false);
+    assert!(room_first < words, "room {room_first} for {words} words");
+}
+
+/// A wide run put in order where its cells lie holds what a copy of the
+/// cells sorted beside them (the way it was built before) holds: every key
+/// once, in key order, with the value of its last cell, for cells in random
+/// order with keys written again and again (twice, many times, next to each
+/// other and far apart, across the cycles of the reordering), of one, two
+/// and three ids, at every length up to a few hundred.
+#[test]
+fn a_wide_run_put_in_order_where_it_lies_keeps_the_last_cell_of_each_key() {
+    let reference = |ids: &[ElementId], values: &[f64], a: usize| -> Vec<(Vec<ElementId>, f64)> {
+        let mut last = std::collections::BTreeMap::new();
+        for (i, &v) in values.iter().enumerate() {
+            last.insert(ids[i * a..(i + 1) * a].to_vec(), v);
+        }
+        last.into_iter().collect()
+    };
+    let cells_of = |r: &Run| -> Vec<(Vec<ElementId>, f64)> {
+        (0..r.len())
+            .map(|i| match r.key(i) {
+                Key::Wide(k) => (k.to_vec(), r.values.get(i)),
+                Key::Narrow(_) => unreachable!(),
+            })
+            .collect()
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut cases = 0;
+    for arity in 1..=3usize {
+        for n in (0..64).chain([100, 255, 256, 257, 500]) {
+            // Few keys (many repeats) to many (few repeats).
+            for keys in [1u64, 2, 3, n as u64 / 4 + 1, n as u64 + 1, 1 << 20] {
+                let mut ids = Vec::with_capacity(n * arity);
+                for _ in 0..n {
+                    let k = rnd(keys);
+                    // (Digits of the key, the first taking what is left.)
+                    for d in 0..arity {
+                        let digit = k >> (4 * (arity - 1 - d));
+                        ids.push((if d == 0 { digit } else { digit & 15 }) as ElementId);
+                    }
+                }
+                let values: Vec<f64> = (0..n).map(|i| i as f64 + 1.0).collect();
+                let want = reference(&ids, &values, arity);
+                let four = wide_run::<u32>(ids.clone(), values.clone(), arity);
+                assert_eq!(cells_of(&four), want, "arity {arity}, {n} cells, {keys} keys");
+                let wide = wide_run::<usize>(ids, values, arity);
+                assert_eq!(cells_of(&wide), want, "arity {arity}, {n} cells, {keys} keys");
+                cases += 1;
+            }
+        }
+    }
+    assert!(cases > 300);
 }
