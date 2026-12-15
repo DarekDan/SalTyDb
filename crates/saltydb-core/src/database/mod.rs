@@ -1120,54 +1120,26 @@ impl Database {
         for op in ops {
             match op {
                 Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => {
-                    let (mut c, _) = validate_writes(&model, cube, cells, op.adds())?;
-                    if c.attribute_dimension().is_none() && holder.owns(cube) {
-                        // The holder's own cube: taken only while it owns it
-                        // here still (nobody else wrote it since it was read).
-                        model = self.model();
-                        c = model.cube(cube)?.clone();
-                        if c.shard() != shard {
-                            return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
-                        }
-                        if !c.accept_owned_write(holder.tx) {
-                            return Err(Error::invalid(format!(
-                                "cube '{cube}' is no longer held for the work that writes it (its lease ran out, or \
-                                 the node that leads the cube's shard since was not told of it); nothing of the \
-                                 work is written: do it again"
-                            )));
-                        }
-                        accepted.0.push(c.clone());
-                    } else if c.attribute_dimension().is_none() {
-                        // Owned: wait in slices, and look the cube up again
-                        // after every wait, the one that found it released
-                        // too (a move replaces it, on another shard, and lets
-                        // go of the one it owned when it is done). (A wait
-                        // that ended with the cube released went on with the
-                        // model read before it: a write that had waited for a
-                        // move was taken for the shard the cube had left,
-                        // dropped when it was applied, and acknowledged.)
-                        loop {
-                            let slice = (std::time::Instant::now() + Duration::from_millis(200)).min(deadline);
-                            let released = match c.wait_released_for(holder.tx, slice) {
-                                Ok(()) => true,
-                                Err(Error::LockTimeout(_)) if std::time::Instant::now() < deadline => false,
-                                Err(e) => return Err(e),
-                            };
-                            model = self.model();
-                            let now = model.cube(cube)?.clone();
-                            if now.shard() != shard {
-                                return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
-                            }
-                            // (Taken with the cube still unowned: an owner
-                            // may have come between the wait and here.)
-                            if released && Arc::ptr_eq(&now, &c) && c.accept_write(holder.tx) {
-                                accepted.0.push(c.clone());
-                                break;
-                            }
-                            c = now;
+                    let (c, _) = validate_writes(&model, cube, cells, op.adds())?;
+                    let c = match c.attribute_dimension() {
+                        None => self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?,
+                        Some(_) => c,
+                    };
+                    incarnations.push((c.name().to_string(), c.created_ms()));
+                }
+                // A transaction's writes kept for a two-phase commit: held to
+                // the cubes' owners as the writes of one shard are. (Asked
+                // nothing, a transaction that wrote several shards, or the
+                // model too, wrote a cube another transaction owned, and
+                // one that had lost its cube had its writes taken.) A cube
+                // the transaction makes is not there yet, or is another.
+                Op::PrepareTx { writes, .. } => {
+                    for w in writes {
+                        let here = model.cube(&w.cube).is_ok_and(|c| c.shard() == shard);
+                        if here || holder.owns(&w.cube) {
+                            self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
                     }
-                    incarnations.push((c.name().to_string(), c.created_ms()));
                 }
                 op if twophase::is_tx_op(op) => {
                     self.prepare_tx_op(op)?;

@@ -331,8 +331,15 @@ impl Database {
         // transaction over S shards took S rounds of consensus before its
         // decision and S after.) From a shard's own worker they are sent in
         // turn, as before: see `executor::on_worker`.
+        // For the transaction that commits (see `Remote::execute_as`): each
+        // shard's leader holds its writes to the cubes' owners, and refuses
+        // them where it has lost a cube it owned. (Sent for none, a commit
+        // over several groups wrote cubes other transactions owned.) A shard
+        // that refuses has prepared nothing, and the others are aborted.
+        let holder = CURRENT_HOLDER.with(|h| h.borrow().clone());
         let prepare = |shard: u32, writes: Vec<NamedCells>| {
-            remote.execute(self.name(), Some(shard), vec![Op::PrepareTx { txid: txid.clone(), shard, writes }])
+            let ops = vec![Op::PrepareTx { txid: txid.clone(), shard, writes }];
+            remote.execute_as(self.name(), Some(shard), ops, &holder)
         };
         let together = shards.len() > 1 && !crate::executor::on_worker();
         let mut answers: Vec<(u32, Result<RemoteExecuted>)> = Vec::with_capacity(shards.len());
@@ -651,6 +658,11 @@ mod tests {
         replica: bool,
         /// How long a shard takes to answer a commit.
         commit_takes: Duration,
+        /// A shard whose leader refuses the prepare (another transaction
+        /// owns a cube it writes).
+        refuse: Option<u32>,
+        /// The transactions the shards' writes were sent for.
+        holders: Mutex<Vec<u64>>,
     }
 
     impl Remote for AnswerLost {
@@ -663,6 +675,10 @@ mod tests {
                 Op::AbortTx { .. } => "abort shard",
                 _ => "other",
             };
+            if what == "prepare" && shard.is_some() && shard == self.refuse {
+                self.seen.lock().push("refused".into());
+                return Err(Error::LockTimeout("Sales".into()));
+            }
             self.seen.lock().push(what.to_string());
             if what == "commit" {
                 std::thread::sleep(self.commit_takes);
@@ -693,6 +709,10 @@ mod tests {
                 "decide" => Err(Error::Cluster { sent: true, message: "no answer".into() }),
                 _ => Ok(RemoteExecuted { lsn: db.last_lsn(), catalog_lsn: db.last_lsn() }),
             }
+        }
+        fn execute_as(&self, d: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+            self.holders.lock().push(holder.tx);
+            self.execute(d, shard, ops)
         }
         fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
             Ok(0)
@@ -747,6 +767,8 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             shard_lsns: (1, Mutex::new(Some(1))),
             replica: false,
+            refuse: None,
+            holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
         db.set_remote(remote.clone());
@@ -773,6 +795,39 @@ mod tests {
         let seen = remote.seen.lock().clone();
         assert_eq!(seen.iter().filter(|s| *s == "abort shard").count(), 2, "{seen:?}");
         assert!(!seen.iter().any(|s| s == "commit"), "{seen:?}");
+    }
+
+    /// The shards of a two-phase transaction prepare for the transaction
+    /// that commits (each leader holds the writes to the cubes' owners), and
+    /// one that refuses fails the commit: no decision to commit is made, the
+    /// abort names the shard that prepared, which drops it, and nothing is
+    /// sent to the one that refused. (The prepares were sent for nobody: a
+    /// commit over several groups wrote cubes other transactions owned.)
+    #[test]
+    fn a_shard_that_refuses_its_prepare_aborts_the_transaction_at_the_others() {
+        let shards = BTreeMap::from([(0u32, Vec::new()), (1u32, Vec::new())]);
+        let (_dir, db, _) = with_answers_lost("Refused", true);
+        let remote = Arc::new(AnswerLost {
+            db: Mutex::new(Arc::downgrade(&db)),
+            made: true,
+            seen: Mutex::new(Vec::new()),
+            shard_lsns: (1, Mutex::new(Some(1))),
+            replica: false,
+            refuse: Some(1),
+            holders: Mutex::new(Vec::new()),
+            commit_takes: Duration::ZERO,
+        });
+        db.set_remote(remote.clone());
+        let holder = Holder { tx: 9, owns: vec!["Sales".into()] };
+        let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
+        let failed = db.run_two_phase(Vec::new(), shards);
+        assert!(matches!(failed, Err(Error::LockTimeout(_))), "{failed:?}");
+        assert_eq!(*remote.holders.lock(), [9, 9], "a prepare was sent for no transaction");
+        let mut seen = remote.seen.lock().clone();
+        seen.sort();
+        assert_eq!(seen, ["abort", "abort shard", "prepare", "refused"]);
+        assert_eq!(db.model().decisions.values().copied().collect::<Vec<_>>(), [false]);
+        assert_eq!(db.model().awaiting.values().cloned().collect::<Vec<_>>(), [vec![0u32]]);
     }
 
     /// A coordinator's reads of a shard its two-phase transaction wrote wait
@@ -808,6 +863,8 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 shard_lsns: (900, Mutex::new(answered.then_some(1000))),
                 replica: true,
+                refuse: None,
+                holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
             db.set_remote(remote.clone());
@@ -859,6 +916,8 @@ mod tests {
                 seen: Mutex::new(Vec::new()),
                 shard_lsns: (1, Mutex::new(None)),
                 replica: true,
+                refuse: None,
+                holders: Mutex::new(Vec::new()),
                 commit_takes: Duration::ZERO,
             });
             db.set_remote(remote.clone());
@@ -918,6 +977,8 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             shard_lsns: (900, Mutex::new(None)),
             replica: false,
+            refuse: None,
+            holders: Mutex::new(Vec::new()),
             commit_takes: Duration::ZERO,
         });
         db.set_remote(remote.clone());
@@ -973,6 +1034,8 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             shard_lsns: (900, Mutex::new(None)),
             replica: false,
+            refuse: None,
+            holders: Mutex::new(Vec::new()),
             commit_takes: Duration::from_millis(500),
         });
         db.set_remote(remote.clone());
