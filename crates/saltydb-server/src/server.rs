@@ -756,7 +756,7 @@ async fn handle_request(State(registry): State<Arc<Registry>>, req: Request<Axum
                 // held in memory, not bound by `MaxRequestBytes`).
                 // (The body counts against what its user's bodies may hold
                 // together as it arrives, and until its request has ended.)
-                let secured = hosted.db.config().security.mode != saltydb_core::SecurityMode::None;
+                let secured = crate::config::security(&hosted.db).mode != crate::config::SecurityMode::None;
                 let mut held = registry.bodies.hold(hosted.db.name(), &identity.user, secured);
                 let (body, upload) = match crate::contents::upload_file(&hosted.db, &method, resource) {
                     Some(file) => {
