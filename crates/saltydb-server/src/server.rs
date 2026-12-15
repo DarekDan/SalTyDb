@@ -400,6 +400,13 @@ impl Registry {
         self.cluster.as_ref()
     }
 
+    /// What the bodies of every user's requests hold together
+    /// (`Server.UserRequestBodiesMemoryMb`), in bytes: see `testkit`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn request_bodies_held(&self) -> usize {
+        self.bodies.held_total()
+    }
+
     /// Cancels everything listed as running (requests, processes, chores):
     /// a stopping server has waited for them long enough.
     pub fn cancel_running(&self) {

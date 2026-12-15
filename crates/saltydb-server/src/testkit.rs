@@ -57,6 +57,14 @@ pub fn serve(config: &Config) -> Served {
     Served { port, registry }
 }
 
+/// What the bodies of every user's requests hold of their shares together
+/// (`Server.UserRequestBodiesMemoryMb`), in bytes: 0 once no request with
+/// a counted body is left (a share not given back would keep its user
+/// from sending a large body for good).
+pub fn request_bodies_held(registry: &Registry) -> usize {
+    registry.request_bodies_held()
+}
+
 /// Serves one database kept in `dir`, its log not synced (a test's data
 /// need not outlive it), as `tune` changes its configuration.
 pub fn serve_database(name: &str, dir: &Path, tune: impl FnOnce(&mut DatabaseConfig)) -> Served {

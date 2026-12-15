@@ -52,6 +52,13 @@ impl BodyBudget {
         BodyHold { budget: self.clone(), key, bytes: 0 }
     }
 
+    /// What every user's bodies hold together, in bytes (for the tests:
+    /// it is back to 0 once no request with a counted body is left).
+    #[cfg(feature = "test-support")]
+    pub(super) fn held_total(&self) -> usize {
+        self.held.lock().values().sum()
+    }
+
     #[cfg(test)]
     fn held_by(&self, database: &str, user: &str) -> usize {
         self.held.lock().get(&(database.to_string(), user.to_string())).copied().unwrap_or(0)

@@ -1128,6 +1128,76 @@ fn a_users_waiting_requests_hold_their_bodies_within_the_users_share() {
     assert_eq!(again.status, 201, "{}", again.text);
 }
 
+/// A body's share of its user's (`UserRequestBodiesMemoryMb`) is given
+/// back however its request ends: its client gone in the middle of the
+/// body, refused as too large or past the share, answered, run as a job
+/// whose result is kept or deleted while it runs, or as a batch. (A share
+/// not given back would keep its user from sending a large body for good.)
+#[test]
+fn a_bodys_share_is_given_back_however_its_request_ends() {
+    use std::io::Write;
+    let (s, gate, _admin) = secured_with_gate(|c| {
+        c.server.max_request_bytes = 1 << 20;
+        c.server.user_request_bodies_memory_mb = 1;
+    });
+    let bo = add_user(&s, "bo", true);
+    let bo = [("Authorization", bo.as_str())];
+    let held = || saltydb_server::testkit::request_bodies_held(&s.registry);
+    let padded = |json: &str, kib: usize| format!("{json}{}", " ".repeat(kib << 10));
+    let mdx = padded(r#"{"MDX":"SELECT {[A].[A].[a]} ON 0 FROM [C]"}"#, 400);
+    assert_eq!(held(), 0);
+    // The client goes away in the middle of its body.
+    let host = s.base.trim_start_matches("http://").split('/').next().unwrap().to_string();
+    let mut sock = std::net::TcpStream::connect(&host).unwrap();
+    let head = format!(
+        "POST /api/v1/ExecuteMDX HTTP/1.1\r\nHost: {host}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        bo[0].1,
+        900 << 10
+    );
+    sock.write_all(head.as_bytes()).unwrap();
+    sock.write_all(&vec![b' '; 300 << 10]).unwrap();
+    sock.flush().unwrap();
+    until(30, "the body is counted as it arrives", || held() > 0);
+    drop(sock);
+    until(30, "the share of a body whose client went away is given back", || held() == 0);
+    // Too large; answered; a batch.
+    let big = call_text(&s, "POST", "ExecuteMDX", &bo, Some(&padded("{}", 1100)));
+    assert_eq!(big.status, 413, "{}", big.text);
+    assert_eq!(held(), 0);
+    assert_eq!(call_text(&s, "POST", "ExecuteMDX", &bo, Some(&mdx)).status, 201);
+    assert_eq!(held(), 0);
+    let batch = padded(r#"{"requests":[{"id":"1","method":"GET","url":"Cubes('C')"}]}"#, 400);
+    assert_eq!(call_text(&s, "POST", "$batch", &bo, Some(&batch)).status, 200);
+    assert_eq!(held(), 0);
+    // A job whose result is kept.
+    let a = call_text(&s, "POST", "ExecuteMDX", &[LATER, bo[0]], Some(&mdx));
+    assert_eq!(a.status, 202, "{}", a.text);
+    let job = resolve(&url_of(&s, "ExecuteMDX"), a.header("Location").unwrap());
+    let done = json_result(&s, &job, &bo);
+    assert!(done.status < 300, "{} {}", done.status, done.text);
+    assert_eq!(held(), 0);
+    // A job deleted while it runs holds its share until its work ends; a
+    // body refused past the share meanwhile takes none.
+    let gated = padded("{}", 400);
+    let a = call_text(&s, "POST", RUN_GATE, &[LATER, bo[0]], Some(&gated));
+    assert_eq!(a.status, 202, "{}", a.text);
+    let job = resolve(&url_of(&s, RUN_GATE), a.header("Location").unwrap());
+    gate.entered();
+    assert_eq!(held(), gated.len());
+    let refused = call_text(&s, "POST", "ExecuteMDX", &bo, Some(&padded("{}", 800)));
+    assert_eq!((refused.status, refused.code()), (503, "278"), "{}", refused.text);
+    assert_eq!(held(), gated.len());
+    assert_eq!(call(&s, "DELETE", &job, &bo, &Value::Null).status, 204);
+    assert_eq!(held(), gated.len(), "the deleted job's work still runs");
+    gate.open();
+    until(30, "the share of a deleted job is given back when its work ends", || held() == 0);
+    assert_eq!(
+        call_text(&s, "POST", "ExecuteMDX", &bo, Some(&padded(r#"{"MDX":"SELECT {[A].[A].[a]} ON 0 FROM [C]"}"#, 800)))
+            .status,
+        201
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The table of jobs: its limits and what it lets go
 // ---------------------------------------------------------------------------
