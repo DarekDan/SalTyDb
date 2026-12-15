@@ -108,11 +108,16 @@ impl DatabaseConfig {
 }
 
 /// How the requests of a database are authenticated: the `Security` section
-/// it was opened with by the server ([`DatabaseConfig::engine`]), or the
-/// defaults (no authentication) for one opened without, as tests do.
+/// it was opened with by the server ([`DatabaseConfig::engine`]). One opened
+/// without it (not by the server) is shut to every request: its section is
+/// not known, and a database whose section were lost must not be served as
+/// open to all (the file's default, `Mode` `None`). Basic sign-in with no
+/// first password, so no one signs in to it.
 pub fn security(db: &saltydb_core::Database) -> &SecurityConfig {
-    static DEFAULTS: std::sync::OnceLock<SecurityConfig> = std::sync::OnceLock::new();
-    db.config().host.get::<SecurityConfig>().unwrap_or_else(|| DEFAULTS.get_or_init(SecurityConfig::default))
+    static SHUT: std::sync::OnceLock<SecurityConfig> = std::sync::OnceLock::new();
+    db.config().host.get::<SecurityConfig>().unwrap_or_else(|| {
+        SHUT.get_or_init(|| SecurityConfig { mode: SecurityMode::Basic, ..SecurityConfig::default() })
+    })
 }
 
 /// How requests are authenticated (see docs/security.md).
@@ -1580,8 +1585,7 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
     }
     /// A database the server opens has its `Security` section with it: the
     /// password rules as the engine's own, the rest for the server to find
-    /// again, and its configuration is shown as the file gave it. One
-    /// opened without the section has the defaults.
+    /// again, and its configuration is shown as the file gave it.
     #[test]
     fn a_database_is_opened_with_its_security_section() {
         let dir = tempfile::tempdir().unwrap();
@@ -1599,8 +1603,28 @@ RCPT TO:<x@y>"],"From":"a@b","Server":"m"}}}"#,
         assert_eq!(written(&DatabaseConfig::of_engine(db.config())), written(&given));
         assert_eq!(written(&DatabaseConfig::of_engine(db.config()))["Security"].to_string(), SECURITY_GIVEN);
 
+        // The registry opens each database of the file with its section.
+        let mut file = with_security(r#"{"Mode":"Basic","AdminPasswordHash":"h","ReauthMinutes":3}"#).unwrap();
+        file.databases[0].storage.data_directory = dir.path().join("registry");
+        file.databases[0].storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let registry = crate::Registry::open(&file).unwrap();
+        let opened = registry.databases().next().unwrap();
+        let kept = security(opened);
+        assert_eq!((kept.mode, kept.admin_password_hash.as_str(), kept.reauth_minutes), (SecurityMode::Basic, "h", 3));
+    }
+
+    /// A database opened without its `Security` section (not by the server)
+    /// is not served as open to all, as the section's defaults would have
+    /// it: it takes Basic sign-in, with no first password to sign in with.
+    #[test]
+    fn a_database_opened_without_its_security_section_is_shut() {
+        let dir = tempfile::tempdir().unwrap();
         let bare = saltydb_core::DatabaseConfig::in_dir("bare", dir.path().join("bare"));
         let bare = saltydb_core::Database::open(bare).unwrap();
-        assert_eq!(serde_json::to_value(security(&bare)).unwrap().to_string(), SECURITY_DEFAULT);
+        let shut = security(&bare);
+        assert_eq!(shut.mode, SecurityMode::Basic);
+        assert!(shut.admin_password.is_empty() && shut.admin_password_hash.is_empty());
+        // (The file's own default stays no authentication.)
+        assert_eq!(SecurityConfig::default().mode, SecurityMode::None);
     }
 }
