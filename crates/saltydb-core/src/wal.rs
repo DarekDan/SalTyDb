@@ -93,6 +93,16 @@ impl LogRecord {
 /// encoding worked out ahead too (see [`Wal::encode_ops`]).
 pub struct EncodedOps(Vec<u8>, Option<crc32fast::Hasher>);
 
+impl EncodedOps {
+    /// The operations, read back from their encoding.
+    pub(crate) fn decode(&self) -> Result<Vec<Op>> {
+        ciborium::from_reader(&self.0[..]).map_err(|e| Error::Log(format!("decode: {e}")))
+    }
+}
+
+/// The most bytes a reader of a log keeps from one record to the next.
+const READ_KEPT: usize = 1 << 20;
+
 /// From this size on, the checksum of encoded operations is worked out
 /// before the log's lock and joined to the record's under it (joining
 /// costs about what hashing a few kilobytes does).
@@ -1263,6 +1273,11 @@ impl SegmentReader {
         let record: LogRecord = ciborium::from_reader(&self.buf[..])
             .map_err(|e| Error::Log(format!("{}: decode at {}: {e}", self.path.display(), self.offset)))?;
         self.offset += 8 + len as u64;
+        // (The bytes of a large record are not kept beside the record
+        // while it is used, nor for the records after it.)
+        if self.buf.capacity() > READ_KEPT {
+            self.buf = Vec::new();
+        }
         Ok(Some(record))
     }
 }

@@ -848,3 +848,70 @@ fn a_partition_with_expansions_is_written_as_it_is_sent() {
     );
     assert!(peak < bytes, "{peak} bytes held to send {bytes}");
 }
+
+/// A load of cells in a binary body holds its cells once while they are
+/// written: the list made of the body is given up to the write as it is
+/// applied (it was held beside it until the write was done).
+#[test]
+fn a_load_of_cells_holds_them_once() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let api = served();
+    // (A cube of its own: the others' log entries are counted elsewhere.)
+    let cube =
+        json!({ "Name": "L", "Dimensions@odata.bind": ["Dimensions('D')", "Dimensions('M')", "Dimensions('N')"] });
+    assert_eq!(send("POST", api, "Cubes", Some(cube)).0, 201);
+    let cells = 400_000usize;
+    let mut body = b"SDLC\x01".to_vec();
+    body.extend(3u32.to_le_bytes());
+    let names: [Vec<String>; 3] = [
+        (0..ELEMENTS).map(|i| format!("Element number {i}")).collect(),
+        vec!["m1".into(), "m2".into()],
+        (0..100).map(|i| format!("n{i}")).collect(),
+    ];
+    for list in &names {
+        body.extend((list.len() as u32).to_le_bytes());
+        for name in list {
+            body.extend((name.len() as u32).to_le_bytes());
+            body.extend(name.as_bytes());
+        }
+    }
+    body.extend((cells as u32).to_le_bytes());
+    for i in 0..cells {
+        for index in [i % ELEMENTS, i / ELEMENTS % 2, i / (ELEMENTS * 2)] {
+            body.extend((index as u32).to_le_bytes());
+        }
+        body.push(0);
+        body.extend((i as f64 + 0.5).to_le_bytes());
+    }
+    let headers = [("Content-Type", "application/octet-stream")];
+    let url = format!("{api}/Cubes('L')/saltydb.LoadCells");
+    let mut load = || {
+        let started = std::time::Instant::now();
+        let status = http::send("POST", &url, &headers, Some(&body)).unwrap().status().as_u16();
+        (status, started.elapsed())
+    };
+    // The cells kept beside the write, as before, then given up.
+    let given = saltydb_core::database::set_given_cells(usize::MAX);
+    let ((status, kept_time), kept) = least_peak(&mut load);
+    saltydb_core::database::set_given_cells(given);
+    assert_eq!(status, 204);
+    let ((status, time), peak) = least_peak(&mut load);
+    assert_eq!(status, 204);
+    let (_, v) = json_of(
+        "POST",
+        api,
+        "ExecuteMDX?$expand=Cells($select=Value)",
+        Some(
+            json!({ "MDX": "SELECT {[M].[M].[m2]} ON 0, {[D].[D].[Element number 98]} ON 1 FROM [L] WHERE ([N].[N].[n39])" }),
+        ),
+    );
+    assert_eq!(v["Cells"][0]["Value"], json!((39 * 2 * ELEMENTS + ELEMENTS + 98) as f64 + 0.5), "{v}");
+    println!(
+        "a load of {cells} cells ({:.2} MB): peak {:.2} MB in {time:?} (the list kept beside the write: {:.2} MB in {kept_time:?})",
+        body.len() as f64 / MB,
+        peak as f64 / MB,
+        kept as f64 / MB
+    );
+    let list = cells * (std::mem::size_of::<saltydb_core::CellWrite>() + 12);
+    assert!(peak + list / 2 < kept, "{peak} bytes held to load {cells} cells, {kept} with the list kept");
+}
