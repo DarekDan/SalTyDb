@@ -61,7 +61,7 @@ impl Lead {
 
     /// A record of a shard's log.
     fn cells(&mut self, shard: u32, ops: Vec<Op>) -> u64 {
-        let (write, _) = self.db.prepare_shard(shard, &ops, 0).unwrap();
+        let (write, _) = self.db.prepare_shard(shard, &ops, &saltydb_core::Holder::default()).unwrap();
         let (lsn, at) = (self.db.applied_lsn(Some(shard)) + 1, self.tick());
         self.db.apply_shard_entry(shard, lsn, at, &write, &ops).unwrap().unwrap();
         self.fed.push(Record::Shard(shard, lsn, at, write, ops));

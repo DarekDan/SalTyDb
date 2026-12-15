@@ -107,12 +107,14 @@ enum Msg {
     SnapshotPiece,
     SnapshotOk(SnapshotResponse<TypeConfig>),
     /// A transaction for the group's leader to commit, on behalf of
-    /// transaction `holder` (0: none; see `Remote::execute_as`).
+    /// transaction `holder` (0: none), which owns the cubes `owns` (see
+    /// `Remote::execute_as`).
     Execute {
         db: String,
         group: Group,
         ops: Vec<Op>,
         holder: u64,
+        owns: Vec<String>,
         /// Who made the change (logged with it where it is applied).
         user: Option<String>,
         /// The catalog position of the node asking: the node answering
@@ -148,6 +150,16 @@ enum Msg {
         cube: String,
         shard: u32,
         holder: u64,
+        lease_ms: u64,
+    },
+    /// Passes a cube transaction `from` owns at the leader of `shard` to
+    /// transaction `to` (see `Remote::transfer_cube`).
+    TransferCube {
+        db: String,
+        cube: String,
+        shard: u32,
+        from: u64,
+        to: u64,
         lease_ms: u64,
     },
     /// A page of a cube's stored cells (cube moves).
@@ -1525,7 +1537,7 @@ impl Cluster {
         db: &Arc<Database>,
         group: Group,
         ops: Vec<Op>,
-        holder: u64,
+        holder: &saltydb_core::Holder,
     ) -> Result<Routed<RemoteExecuted>> {
         let Some(raft) = self.raft(db.name(), group) else { return Ok(Routed::NotLeader(None)) };
         if !self.is_leader(&raft) {
@@ -1733,6 +1745,28 @@ impl Cluster {
         Ok(Routed::Done(true))
     }
 
+    fn transfer_local(
+        &self,
+        db: &Arc<Database>,
+        cube: &str,
+        shard: u32,
+        (from, to): (u64, u64),
+        lease: Duration,
+    ) -> Result<Routed<()>> {
+        let Some(raft) = self.raft(db.name(), Some(shard)) else { return Ok(Routed::NotLeader(None)) };
+        if !self.is_leader(&raft) {
+            return Ok(Routed::NotLeader(self.raft_leader(&raft)));
+        }
+        let model = db.model();
+        let c = model.cube(cube)?;
+        if c.shard() != shard {
+            return Err(Error::invalid(format!("cube '{cube}' is on another shard")));
+        }
+        self.settle_owners(db.name(), shard)?;
+        db.transfer_cube(c, from, to, lease)?;
+        Ok(Routed::Done(()))
+    }
+
     /// Counts a write that was not confirmed in time as on its way to its
     /// cubes until it is applied here or cannot be any more: this node's
     /// member of the group has applied its log up to where it ended when
@@ -1926,16 +1960,23 @@ use saltydb_core::time::now_us;
 
 impl Remote for Cluster {
     fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
-        self.execute_as(database, shard, ops, 0)
+        self.execute_as(database, shard, ops, &saltydb_core::Holder::default())
     }
 
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: u64) -> Result<RemoteExecuted> {
+    fn execute_as(
+        &self,
+        database: &str,
+        shard: Option<u32>,
+        ops: Vec<Op>,
+        holder: &saltydb_core::Holder,
+    ) -> Result<RemoteExecuted> {
         let catalog = self.catalog_seen(database);
         let msg = Msg::Execute {
             db: database.into(),
             group: shard,
             ops: ops.clone(),
-            holder,
+            holder: holder.tx,
+            owns: holder.owns.clone(),
             catalog,
             user: saltydb_core::audit::acting(),
         };
@@ -2047,6 +2088,33 @@ impl Remote for Cluster {
             &msg,
             |m| match m {
                 Msg::Applied(kept) => Ok(Routed::Done(kept)),
+                Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
+                other => Err(io_err(format!("unexpected reply {other:?}"))),
+            },
+        )
+    }
+
+    fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
+        let msg = Msg::TransferCube {
+            db: database.into(),
+            cube: cube.into(),
+            shard,
+            from,
+            to,
+            lease_ms: lease.as_millis() as u64,
+        };
+        let registry = self.registry_hint();
+        self.route(
+            database,
+            Some(shard),
+            true,
+            || {
+                let db = self.database(&registry, database)?;
+                self.transfer_local(&db, cube, shard, (from, to), lease)
+            },
+            &msg,
+            |m| match m {
+                Msg::Ok => Ok(Routed::Done(())),
                 Msg::NotLeader { leader } => Ok(Routed::NotLeader(leader)),
                 other => Err(io_err(format!("unexpected reply {other:?}"))),
             },

@@ -76,10 +76,11 @@ pub trait Remote: Send + Sync {
     /// (`shard: None`, model changes) or a shard (cell writes). Returns once
     /// the group's leader has applied it.
     fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted>;
-    /// [`Self::execute`] on behalf of transaction `holder` (0: none): the
-    /// shard leader lets the writes of a cube's owner through and holds
-    /// other writers off while a cube is owned.
-    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: u64) -> Result<RemoteExecuted> {
+    /// [`Self::execute`] on behalf of a transaction (see [`Holder`]): the
+    /// shard leader lets the writes of a cube's owner through, holds other
+    /// writers off while a cube is owned, and refuses the writes of a
+    /// transaction to a cube it owned and owns there no more.
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
         let _ = holder;
         self.execute(database, shard, ops)
     }
@@ -104,6 +105,14 @@ pub trait Remote: Send + Sync {
     /// would take it again without a word. `false`: the cube is on another
     /// shard there by now (it has been moved, and its writers go there).
     fn renew_cube(&self, database: &str, shard: u32, cube: &str, holder: u64, lease: Duration) -> Result<bool>;
+    /// Passes a cube transaction `from` owns at the leader of `shard` to
+    /// transaction `to`, for `lease`, with no moment between in which
+    /// another writer could take it (a transaction that commits and goes
+    /// on). Fails if `from` does not own it there any more.
+    fn transfer_cube(&self, database: &str, shard: u32, cube: &str, from: u64, to: u64, lease: Duration) -> Result<()> {
+        let _ = (database, shard, from, to, lease);
+        Err(Error::invalid(format!("cube '{cube}' cannot be passed on at the leader of its shard")))
+    }
     /// A page of a cube's stored cells from the leader of its shard (see
     /// [`Cube::stored_cells_page`]).
     fn cube_cells(&self, database: &str, shard: u32, cube: &str, start: usize, limit: usize) -> Result<Vec<CellWrite>>;
@@ -365,7 +374,7 @@ mod apply;
 mod changes;
 mod moves;
 mod owners;
-pub use owners::ShardOwners;
+pub use owners::{Holder, ShardOwners};
 mod shards;
 mod snapshots;
 pub use shards::*;
@@ -420,6 +429,11 @@ pub struct Database {
     /// transactions running here (transaction, cube, shard): their leases
     /// are renewed while the transactions live (`spawn_lease_renewal`).
     owned_elsewhere: Mutex<Vec<(u64, String, u32)>>,
+    /// Cubes of a cluster's shards owned in this node's copy by transactions
+    /// running here, taken while this node led the shard (transaction,
+    /// cube, shard): renewed at the shard's leader once another node leads
+    /// it (`spawn_lease_renewal`), which took the ownership up for a lease.
+    owned_here: Mutex<Vec<(u64, String, u32)>>,
     /// Transactions of this node that owned cubes at the leaders of their
     /// shards and have ended, with when (see `ended_owners`).
     ended_elsewhere: Mutex<std::collections::VecDeque<(Instant, u64)>>,
@@ -802,6 +816,7 @@ impl Database {
             waits,
             broken: std::sync::OnceLock::new(),
             owned_elsewhere: Mutex::new(Vec::new()),
+            owned_here: Mutex::new(Vec::new()),
             ended_elsewhere: Mutex::new(std::collections::VecDeque::new()),
             remote_reads: AtomicU64::new(0),
         });
@@ -1044,7 +1059,8 @@ impl Database {
         // cube was: on the shard it had just left, as often as not.)
         let give_up = std::time::Instant::now() + MOVED_RETRY_FOR;
         let lsn = loop {
-            match remote.execute_as(self.name(), Some(shard), ops.clone(), CURRENT_HOLDER.with(|h| h.get())) {
+            let holder = CURRENT_HOLDER.with(|h| h.borrow().clone());
+            match remote.execute_as(self.name(), Some(shard), ops.clone(), &holder) {
                 Err(Error::Invalid(m)) if m.contains(MOVED) => {
                     if std::time::Instant::now() >= give_up {
                         return Err(Error::Invalid(m));
@@ -1089,13 +1105,14 @@ impl Database {
     /// Leader side of a shard transaction: validates it (so most errors are
     /// reported before consensus), waits while a cube it writes is owned by
     /// a transaction other than `holder` (a read-modify-write in progress,
-    /// here or on another node), and records what it depends on.
+    /// here or on another node), refuses it where `holder` owned a cube it
+    /// writes and owns it here no more, and records what it depends on.
     ///
     /// The cubes written count the write as on its way until what is
     /// returned with it is dropped: a transaction that comes to own one of
     /// them meanwhile waits for it (see `Cube::accept_write`). To be held
     /// until the write is applied here.
-    pub fn prepare_shard(&self, shard: u32, ops: &[Op], holder: u64) -> Result<(ShardWrite, WritesAccepted)> {
+    pub fn prepare_shard(&self, shard: u32, ops: &[Op], holder: &Holder) -> Result<(ShardWrite, WritesAccepted)> {
         let mut model = self.model();
         let mut incarnations = Vec::new();
         let mut accepted = WritesAccepted::default();
@@ -1104,7 +1121,23 @@ impl Database {
             match op {
                 Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => {
                     let (mut c, _) = validate_writes(&model, cube, cells, op.adds())?;
-                    if c.attribute_dimension().is_none() {
+                    if c.attribute_dimension().is_none() && holder.owns(cube) {
+                        // The holder's own cube: taken only while it owns it
+                        // here still (nobody else wrote it since it was read).
+                        model = self.model();
+                        c = model.cube(cube)?.clone();
+                        if c.shard() != shard {
+                            return Err(Error::invalid(format!("cube '{cube}' {MOVED}")));
+                        }
+                        if !c.accept_owned_write(holder.tx) {
+                            return Err(Error::invalid(format!(
+                                "cube '{cube}' is no longer held for the work that writes it (its lease ran out, or \
+                                 the node that leads the cube's shard since was not told of it); nothing of the \
+                                 work is written: do it again"
+                            )));
+                        }
+                        accepted.0.push(c.clone());
+                    } else if c.attribute_dimension().is_none() {
                         // Owned: wait in slices, and look the cube up again
                         // after every wait, the one that found it released
                         // too (a move replaces it, on another shard, and lets
@@ -1115,7 +1148,7 @@ impl Database {
                         // dropped when it was applied, and acknowledged.)
                         loop {
                             let slice = (std::time::Instant::now() + Duration::from_millis(200)).min(deadline);
-                            let released = match c.wait_released_for(holder, slice) {
+                            let released = match c.wait_released_for(holder.tx, slice) {
                                 Ok(()) => true,
                                 Err(Error::LockTimeout(_)) if std::time::Instant::now() < deadline => false,
                                 Err(e) => return Err(e),
@@ -1127,7 +1160,7 @@ impl Database {
                             }
                             // (Taken with the cube still unowned: an owner
                             // may have come between the wait and here.)
-                            if released && Arc::ptr_eq(&now, &c) && c.accept_write(holder) {
+                            if released && Arc::ptr_eq(&now, &c) && c.accept_write(holder.tx) {
                                 accepted.0.push(c.clone());
                                 break;
                             }
@@ -1882,7 +1915,7 @@ impl Database {
     /// [`Dimension::element_as_in`]), and a cell of an element that no
     /// longer stands so is left out, as on one node. Each step is atomic;
     /// the sequence is not.
-    fn commit_staged_on_cluster(&self, staged: &Model, ops: Vec<Op>, holder: u64) -> Result<u64> {
+    fn commit_staged_on_cluster(&self, staged: &Model, ops: Vec<Op>, holder: Holder) -> Result<u64> {
         // The shard leaders let the owner's writes through (see
         // [`Transaction::own`]).
         let _restore = RestoreHolder(CURRENT_HOLDER.with(|h| h.replace(holder)));
@@ -2312,16 +2345,17 @@ const MOVED: &str = "moved to another shard";
 thread_local! {
     /// The transaction whose writes the current thread commits through the
     /// cluster (0: none); see [`Remote::execute_as`].
-    static CURRENT_HOLDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CURRENT_HOLDER: std::cell::RefCell<Holder> = std::cell::RefCell::new(Holder::default());
 }
 
 /// Puts back the holder [`CURRENT_HOLDER`] had when it is dropped (a panic
 /// on the way included).
-struct RestoreHolder(u64);
+struct RestoreHolder(Holder);
 
 impl Drop for RestoreHolder {
     fn drop(&mut self) {
-        CURRENT_HOLDER.with(|h| h.set(self.0));
+        let was = std::mem::take(&mut self.0);
+        CURRENT_HOLDER.with(|h| *h.borrow_mut() = was);
     }
 }
 
@@ -2353,10 +2387,12 @@ fn not_started(thread: &str, error: Option<std::io::Error>) {
 ///
 /// The lease is what frees a cube whose owner's node died: it is short
 /// (`Engine.LockLeaseSeconds`), and a transaction that lives longer keeps
-/// its ownership by renewing it. A node that is cut off from a leader for
-/// longer than the lease loses its ownership there; its transaction's
-/// writes are still applied when it commits, but other writers of the cube
-/// are no longer held off meanwhile.
+/// its ownership by renewing it. So are the cubes taken in this node's
+/// copy while it led their shard, once another node leads it (the new
+/// leader took them up for a lease). A node that is cut off from a leader
+/// for longer than the lease loses its ownership there, and its
+/// transaction's writes to the cube are refused (see
+/// [`Database::prepare_shard`]): a renewal does not take a cube again.
 fn spawn_lease_renewal(db: Weak<Database>) {
     let started = std::thread::Builder::new().name("saltydb-leases".into()).spawn(move || loop {
         let Some(db) = db.upgrade() else { return };
@@ -2364,8 +2400,10 @@ fn spawn_lease_renewal(db: Weak<Database>) {
             return;
         }
         let lease = Duration::from_secs(db.config.engine.lock_lease_seconds.max(1));
-        let owned = db.owned_elsewhere.lock().clone();
-        if let Some(r) = db.remote.read().clone().filter(|_| !owned.is_empty()) {
+        let mut owned = db.owned_elsewhere.lock().clone();
+        let here = db.owned_here.lock().clone();
+        if let Some(r) = db.remote.read().clone().filter(|_| !owned.is_empty() || !here.is_empty()) {
+            owned.extend(here.into_iter().filter(|(_, _, shard)| !r.leads_shard(db.name(), *shard)));
             // (Another owner by now, or no leader: nothing to renew.) A
             // few at a time: each renewal is a round trip to the cube's
             // leader, and a transaction over many cubes of other nodes must

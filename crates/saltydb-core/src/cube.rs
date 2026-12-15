@@ -762,6 +762,18 @@ impl Cube {
         true
     }
 
+    /// Takes a write of transaction `holder` that owns the cube, on the
+    /// leader of its shard, only if `holder` owns it here still (its lease
+    /// not run out): counted as [`Self::accept_write`] counts.
+    pub(crate) fn accept_owned_write(&self, holder: u64) -> bool {
+        let owner = self.owner.lock();
+        if holder == 0 || Self::live_owner(&owner) != holder {
+            return false;
+        }
+        self.accepted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        true
+    }
+
     /// A write taken with [`Self::accept_write`] is applied, or will not be.
     pub(crate) fn write_done(&self) {
         let _owner = self.owner.lock();
@@ -777,6 +789,19 @@ impl Cube {
         if owner.0 == from {
             owner.0 = to;
         }
+    }
+
+    /// Passes the cube from owner `from` to `to`, for `lease`, if `from`
+    /// owns it still (its lease not run out): a transaction that commits
+    /// and goes on, owning the cube at the leader of its shard on another
+    /// node.
+    pub(crate) fn pass_owner(&self, from: u64, to: u64, lease: Option<std::time::Duration>) -> bool {
+        let mut owner = self.owner.lock();
+        if from == 0 || Self::live_owner(&owner) != from {
+            return false;
+        }
+        *owner = (to, lease.map(|l| std::time::Instant::now() + l));
+        true
     }
 
     pub(crate) fn release_owner(&self, tx: u64) {
