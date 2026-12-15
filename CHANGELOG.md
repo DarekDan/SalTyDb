@@ -8,6 +8,7 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ### Changed
 
+- Processes: a data source over the members of a dimension, or over a subset that lists its elements, makes each record's name when it is the record's turn, from the dimension as it was when the source was opened (every name was copied into a list before the first record: 200,000 members held 8.8 MB, now 0.02 MB, in the same time). A subset that is worked out from an expression gives its names as a list still.
 - REST: `GetPartition` with `$expand` renders each cell of its box as the answer is sent (every cell was rendered into one tree before the first byte: 10,000 cells with their members held 23.7 MB at most, now 0.26 MB, in less time); what cannot be expanded is refused before anything is sent, as before.
 - Requests: a body that comes in several pieces is put together in a block of the length the request states (`Content-Length`, no more than `MaxRequestBytes`), made once: grown as the pieces came, the block was up to twice the body and was held so until the request was answered (a body of 9 MB: 16.5 MB held at most, now 9.8 MB).
 

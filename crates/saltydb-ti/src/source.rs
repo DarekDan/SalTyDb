@@ -182,22 +182,35 @@ pub(crate) fn open(
             let subset = var_text(vars, program, "DatasourceDimensionSubset");
             let d = model.dimension(&name).map_err(|_| format!("Dimension \"{name}\" Not Found"))?;
             let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
-            let members: Vec<String> = if subset.is_empty() || subset.eq_ignore_ascii_case("All") {
-                h.members().map(|e| d.element_name(e).to_string()).collect()
-            } else {
-                let axis = saltydb_core::view::ViewAxis {
-                    dimension: d.name().to_string(),
-                    hierarchy: h.name().to_string(),
-                    subset: saltydb_core::view::SubsetRef::Named(subset.clone()),
-                };
-                if h.subset(&subset).is_none() {
-                    return Err(format!("Subset \"{subset}\" not found"));
+            let record = |i: usize, name: String| Ok(Record { line: i + 1, values: vec![Field::Text(name)] });
+            // Every member, or a subset's own list: a record's name is
+            // made when it is its turn, from the dimension as it was when
+            // the source was opened (every name was copied into a list
+            // before the first record).
+            let all = subset.is_empty() || subset.eq_ignore_ascii_case("All");
+            let listed = match h.subset(&subset) {
+                _ if all => h.members().len(),
+                Some(sub) if sub.expression.is_none() => sub.elements.len(),
+                Some(_) => {
+                    let axis = saltydb_core::view::ViewAxis {
+                        dimension: d.name().to_string(),
+                        hierarchy: h.name().to_string(),
+                        subset: saltydb_core::view::SubsetRef::Named(subset.clone()),
+                    };
+                    let members = axis_members(model, &axis);
+                    return Ok(Box::new(members.into_iter().enumerate().map(move |(i, m)| record(i, m))));
                 }
-                axis_members(model, &axis)
+                None => return Err(format!("Subset \"{subset}\" not found")),
             };
-            Ok(Box::new(
-                members.into_iter().enumerate().map(|(i, m)| Ok(Record { line: i + 1, values: vec![Field::Text(m)] })),
-            ))
+            let d = d.clone();
+            Ok(Box::new((0..listed).map(move |i| {
+                let h = d.default_hierarchy();
+                let name = match all {
+                    true => h.and_then(|h| h.member_at(i)).map(|e| d.element_name(e).to_string()),
+                    false => h.and_then(|h| h.subset(&subset)).and_then(|sub| sub.elements.get(i).cloned()),
+                };
+                record(i, name.unwrap_or_default())
+            })))
         }
         "ODBC" => {
             let user = var_text(vars, program, "DatasourceUsername");
