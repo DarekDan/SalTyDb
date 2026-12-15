@@ -775,8 +775,11 @@ pub struct Evaluator<'a> {
     rank_tables: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<RankTable>)>,
     /// `Order`, `TopCount` (in full) and `Filter` of such a set, the same
     /// way (a calculated member ordering a set of 20,000 sorted it at each
-    /// of 1,000 cells: 30 s).
-    kept_sets: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<Vec<Tuple>>)>,
+    /// of 1,000 cells: 30 s): the set, and the places in it of the result's
+    /// tuples in their order. (A copy of the result's tuples was kept, a
+    /// vector each, for every context it was worked out in: memory audit
+    /// 16.)
+    kept_sets: HashMap<KeptKey, (Arc<Vec<Tuple>>, Arc<[u32]>)>,
     /// The tuples `kept_sets` holds together (no more than `KEPT_TUPLES`).
     kept_tuples: usize,
     /// Whether all tuples of such a set are of the same hierarchies, by its
@@ -821,8 +824,21 @@ pub(super) const KEPT_TUPLES: usize = 1 << 21;
 
 enum Kept {
     Done(Vec<Tuple>),
-    Compute(Option<(KeptKey, Arc<Vec<Tuple>>)>, Vec<Tuple>),
+    /// The key to keep the result under, if it is to be kept, and the set
+    /// where it is held (not a copy of it).
+    Compute(Option<(KeptKey, Arc<Vec<Tuple>>)>, Arc<Vec<Tuple>>),
     Not,
+}
+
+/// The tuples of `set` at `places`, in that order, the first `upto` of
+/// them: moved out of a set of the caller's own, copied from one held
+/// elsewhere (those alone, not the set).
+fn placed(set: SetRead, places: &[u32], upto: usize) -> Vec<Tuple> {
+    let places = &places[..upto.min(places.len())];
+    match set {
+        SetRead::Own(mut tuples) => places.iter().map(|&i| std::mem::take(&mut tuples[i as usize])).collect(),
+        SetRead::Shared(tuples) => places.iter().map(|&i| tuples[i as usize].clone()).collect(),
+    }
 }
 
 /// The places and values of a set's tuples for `Rank`.

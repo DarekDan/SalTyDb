@@ -295,18 +295,21 @@ impl<'a> Evaluator<'a> {
     /// their own values; equal ones are in the hierarchy's order. Of tuples
     /// of several hierarchies the last one is ordered, within the others in
     /// their hierarchies' order.
+    /// Given the tuples and the value of each: the places of the tuples in
+    /// the order (the tuples themselves are not moved or copied).
     pub(super) fn order_hierarchically(
         &mut self,
-        keyed: Vec<(V, Tuple)>,
+        tuples: &[Tuple],
+        values: Vec<V>,
         key: &Expr,
         ctx: &[Mem],
         desc: bool,
-    ) -> Result<Vec<Tuple>> {
+    ) -> Result<Vec<u32>> {
         use std::cmp::Ordering;
         // A member the query made has no place in the hierarchy: the set
         // stays as it is.
-        if keyed.iter().any(|(_, t)| t.iter().any(|m| matches!(m.id, MId::Calc(_)))) {
-            return Ok(keyed.into_iter().map(|(_, t)| t).collect());
+        if tuples.iter().any(|t| t.iter().any(|m| matches!(m.id, MId::Calc(_)))) {
+            return Ok((0..tuples.len() as u32).collect());
         }
         // Each step of a path to a member, once: its value and its place.
         struct Step {
@@ -315,9 +318,9 @@ impl<'a> Evaluator<'a> {
         }
         let mut steps: Vec<Step> = Vec::new();
         let mut of: HashMap<(Tuple, MId), usize> = HashMap::default();
-        let mut paths: Vec<Vec<usize>> = Vec::with_capacity(keyed.len());
+        let mut paths: Vec<Vec<usize>> = Vec::with_capacity(tuples.len());
         let mut asked: Vec<(usize, Tuple)> = Vec::new();
-        for (value, t) in &keyed {
+        for (value, t) in values.iter().zip(tuples) {
             let Some((last, prefix)) = t.split_last() else {
                 paths.push(Vec::new());
                 continue;
@@ -357,14 +360,15 @@ impl<'a> Evaluator<'a> {
             let c = self.apply_tuple(ctx, &tuple);
             steps[i].value = self.eval_scalar(key, &c)?;
         }
-        let prefixes: Vec<Vec<Vec<usize>>> = keyed
+        let prefixes: Vec<Vec<Vec<usize>>> = tuples
             .iter()
-            .map(|(_, t)| t.iter().take(t.len().saturating_sub(1)).map(|m| self.natural_path(*m)).collect())
+            .map(|t| t.iter().take(t.len().saturating_sub(1)).map(|m| self.natural_path(*m)).collect())
             .collect();
-        let mut places: Vec<usize> = (0..keyed.len()).collect();
+        let mut places: Vec<u32> = (0..tuples.len() as u32).collect();
         places.sort_by(|a, b| {
-            prefixes[*a].cmp(&prefixes[*b]).then_with(|| {
-                let (x, y) = (&paths[*a], &paths[*b]);
+            let (a, b) = (*a as usize, *b as usize);
+            prefixes[a].cmp(&prefixes[b]).then_with(|| {
+                let (x, y) = (&paths[a], &paths[b]);
                 for (i, j) in x.iter().zip(y) {
                     if i == j {
                         continue;
@@ -377,8 +381,7 @@ impl<'a> Evaluator<'a> {
                 x.len().cmp(&y.len())
             })
         });
-        let mut tuples: Vec<Option<Tuple>> = keyed.into_iter().map(|(_, t)| Some(t)).collect();
-        Ok(places.into_iter().filter_map(|i| tuples[i].take()).collect())
+        Ok(places)
     }
 
     /// Where an element stands in its hierarchy.

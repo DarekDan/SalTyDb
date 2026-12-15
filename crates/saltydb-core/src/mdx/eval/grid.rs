@@ -11,11 +11,47 @@ type AxisWeights = rustc_hash::FxHashMap<(u16, ElementId), rustc_hash::FxHashMap
 /// then set a position at a time: made cell by cell they were a tenth of a
 /// million-cell grid, and more or less with how the compiler laid out the
 /// function they were made in.
+/// What the tuples of an axis set: per tuple, the positions of the cube
+/// and the element at each, one tuple after another in two arrays. (A
+/// vector a tuple before, of sixteen bytes a member: as much again as the
+/// axis's set itself, held beside it while the grid was read; memory audit
+/// 28.)
+#[derive(Default)]
+struct AxisSets {
+    /// (position, element) of every member of every tuple.
+    pairs: Vec<(u32, ElementId)>,
+    /// Where each tuple's end in `pairs`.
+    ends: Vec<u32>,
+}
+
+impl AxisSets {
+    fn with_capacity(tuples: usize, members: usize) -> Self {
+        AxisSets { pairs: Vec::with_capacity(tuples.saturating_mul(members)), ends: Vec::with_capacity(tuples) }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Ends the tuple whose members were added last (`None`: more members
+    /// than are counted).
+    fn end_tuple(&mut self) -> Option<()> {
+        self.ends.push(u32::try_from(self.pairs.len()).ok()?);
+        Some(())
+    }
+
+    #[inline]
+    fn tuple(&self, i: usize) -> &[(u32, ElementId)] {
+        let from = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.pairs[from..self.ends[i] as usize]
+    }
+}
+
 struct Coordinates<'s> {
     /// The context's elements.
     base: &'s [ElementId],
     /// Per axis and tuple: the positions it sets, and to what.
-    sets: &'s [Vec<Vec<(usize, ElementId)>>],
+    sets: &'s [AxisSets],
     /// Those of the first axis's tuples at the context, if they are many
     /// times in the grid.
     first: Vec<ElementId>,
@@ -29,24 +65,24 @@ impl<'s> Coordinates<'s> {
     /// coordinates are copied, not made each time.
     const COPIED_FROM: usize = 8;
 
-    fn new(base: &'s [ElementId], sets: &'s [Vec<Vec<(usize, ElementId)>>]) -> Self {
+    fn new(base: &'s [ElementId], sets: &'s [AxisSets]) -> Self {
         let mut this = Coordinates { base, sets, first: Vec::new(), at: vec![0; sets.len().max(1)] };
         let others = sets.iter().skip(1).fold(1usize, |acc, a| acc.saturating_mul(a.len()));
         if let Some(tuples) = sets.first().filter(|_| others >= Self::COPIED_FROM) {
             let mut first = Vec::new();
-            this.add_tuples(tuples, &mut first);
+            this.add_tuples(tuples, 0..tuples.len(), &mut first);
             this.first = first;
         }
         this
     }
 
-    fn add_tuples(&self, tuples: &[Vec<(usize, ElementId)>], flat: &mut Vec<ElementId>) {
-        flat.reserve(tuples.len() * self.base.len());
-        for set in tuples {
+    fn add_tuples(&self, tuples: &AxisSets, which: std::ops::Range<usize>, flat: &mut Vec<ElementId>) {
+        flat.reserve(which.len() * self.base.len());
+        for i in which {
             let at = flat.len();
             flat.extend_from_slice(self.base);
-            for &(p, e) in set {
-                flat[at + p] = e;
+            for &(p, e) in tuples.tuple(i) {
+                flat[at + p as usize] = e;
             }
         }
     }
@@ -55,20 +91,20 @@ impl<'s> Coordinates<'s> {
     #[inline(never)]
     fn add(&mut self, mut count: usize, flat: &mut Vec<ElementId>) {
         let n = self.base.len();
-        let width = self.sets.first().map_or(1, Vec::len);
+        let width = self.sets.first().map_or(1, AxisSets::len);
         while count > 0 {
             let run = (width - self.at[0]).min(count);
             let here = self.at[0]..self.at[0] + run;
             let from = flat.len();
             match self.sets.first() {
-                Some(tuples) if self.first.is_empty() => self.add_tuples(&tuples[here], flat),
+                Some(tuples) if self.first.is_empty() => self.add_tuples(tuples, here, flat),
                 Some(_) => flat.extend_from_slice(&self.first[here.start * n..here.end * n]),
                 None => flat.extend_from_slice(self.base),
             }
             let added = &mut flat[from..];
             for (axis, at) in self.sets.iter().zip(&self.at).skip(1) {
-                for &(p, e) in &axis[*at] {
-                    added[p..].iter_mut().step_by(n).for_each(|id| *id = e);
+                for &(p, e) in axis.tuple(*at) {
+                    added[p as usize..].iter_mut().step_by(n).for_each(|id| *id = e);
                 }
             }
             count -= run;
@@ -218,17 +254,18 @@ impl<'a> Evaluator<'a> {
         // Per axis tuple: the (position, element) it sets; a member of a
         // hierarchy outside the cube's dimensions or a calculated member
         // takes the general path.
-        let mut sets: Vec<Vec<Vec<(usize, ElementId)>>> = Vec::with_capacity(axes.len());
+        let mut sets: Vec<AxisSets> = Vec::with_capacity(axes.len());
         for a in axes.iter() {
-            let mut per_tuple = Vec::with_capacity(a.len());
+            let mut per_tuple = AxisSets::with_capacity(a.len(), a.first().map_or(0, |t| t.len()));
             for t in a {
-                let mut set = Vec::with_capacity(t.len());
                 for m in t {
                     let MId::Element(e) = m.id else { return Ok(None) };
                     let Some(p) = self.hiers[m.h as usize].pos else { return Ok(None) };
-                    set.push((p, e));
+                    per_tuple.pairs.push((p as u32, e));
                 }
-                per_tuple.push(set);
+                if per_tuple.end_tuple().is_none() {
+                    return Ok(None);
+                }
             }
             sets.push(per_tuple);
         }
@@ -372,9 +409,16 @@ impl<'a> Evaluator<'a> {
                 None => (0..a.len()).collect(),
             })
             .collect();
+        // (The tuples kept stay where they are and the others go: a copy
+        // of each kept one was made beside the whole axis, which is all of
+        // them where nothing is suppressed.)
         for (k, m) in keep.iter().enumerate() {
-            if m.is_some() {
-                axes[k] = kept[k].iter().map(|&i| axes[k][i].clone()).collect();
+            if let Some(m) = m {
+                let mut at = 0;
+                axes[k].retain(|_| {
+                    at += 1;
+                    m[at - 1]
+                });
             }
         }
         let out_total = kept.iter().fold(1usize, |acc, k| acc * k.len());
@@ -397,8 +441,8 @@ impl<'a> Evaluator<'a> {
             out.copy_from_slice(&base);
             let mut rest = place;
             for (k, tuples) in kept.iter().zip(&sets) {
-                for &(p, e) in &tuples[k[rest % k.len()]] {
-                    out[p] = e;
+                for &(p, e) in tuples.tuple(k[rest % k.len()]) {
+                    out[p as usize] = e;
                 }
                 rest /= k.len();
             }
@@ -711,23 +755,23 @@ impl<'a> Evaluator<'a> {
             let MId::Element(e) = m.id else { return Ok(None) };
             base.push(e);
         }
-        // What each tuple sets, and its calculated member if it has one.
-        struct Tup {
-            set: Vec<(usize, ElementId)>,
-            calc: Option<(u32, usize)>,
-        }
-        let mut tuples: Vec<Vec<Tup>> = Vec::with_capacity(axes.len());
+        // What each tuple sets (as in `element_grid`: two arrays an axis,
+        // not a vector a tuple), and the calculated members of the one axis
+        // that has them: which tuple, the member and its position.
+        let mut sets: Vec<AxisSets> = Vec::with_capacity(axes.len());
         let mut calc_axis: Option<usize> = None;
+        let mut calc_tuples: Vec<(usize, u32, usize)> = Vec::new();
         for (k, a) in axes.iter().enumerate() {
-            let mut per_tuple = Vec::with_capacity(a.len());
-            for t in a {
-                let mut tup = Tup { set: Vec::with_capacity(t.len()), calc: None };
+            let mut per_tuple = AxisSets::with_capacity(a.len(), a.first().map_or(0, |t| t.len()));
+            for (i, t) in a.iter().enumerate() {
+                let mut calc = false;
                 for m in t {
                     let Some(p) = self.hiers[m.h as usize].pos else { return Ok(None) };
                     match m.id {
-                        MId::Element(e) => tup.set.push((p, e)),
-                        MId::Calc(c) if tup.calc.is_none() && calc_axis.is_none_or(|x| x == k) => {
-                            tup.calc = Some((c, p));
+                        MId::Element(e) => per_tuple.pairs.push((p as u32, e)),
+                        MId::Calc(c) if !calc && calc_axis.is_none_or(|x| x == k) => {
+                            calc = true;
+                            calc_tuples.push((i, c, p));
                             calc_axis = Some(k);
                         }
                         // Calculated members on two axes, or two in a tuple:
@@ -735,15 +779,19 @@ impl<'a> Evaluator<'a> {
                         MId::Calc(_) => return Ok(None),
                     }
                 }
-                per_tuple.push(tup);
+                if per_tuple.end_tuple().is_none() {
+                    return Ok(None);
+                }
             }
-            tuples.push(per_tuple);
+            sets.push(per_tuple);
         }
         let Some(calc_axis) = calc_axis else { return Ok(None) };
+        // Per tuple of the calculated axis: its calculated member, if it has one.
+        let mut calc_of: Vec<Option<u32>> = vec![None; axes[calc_axis].len()];
         // The programs, per calculated member (its leaves as positions set).
         let mut programs: HashMap<u32, (BlockExpr, Vec<Vec<(usize, ElementId)>>)> = HashMap::default();
-        for tup in &tuples[calc_axis] {
-            let Some((c, p)) = tup.calc else { continue };
+        for (i, c, p) in calc_tuples {
+            calc_of[i] = Some(c);
             if programs.contains_key(&c) {
                 continue;
             }
@@ -759,19 +807,20 @@ impl<'a> Evaluator<'a> {
         // elements, then what the leaf sets: a leaf has the last word, also
         // over the other axes).
         struct Row {
-            set: Vec<(usize, ElementId)>,
+            /// The tuple of the calculated axis whose elements it sets.
+            tuple: usize,
             late: Vec<(usize, ElementId)>,
         }
         // Per tuple of the calculated axis: its row, or its first leaf's.
         let mut rows: Vec<Row> = Vec::new();
-        let mut row_of: Vec<usize> = Vec::with_capacity(tuples[calc_axis].len());
-        for tup in &tuples[calc_axis] {
+        let mut row_of: Vec<usize> = Vec::with_capacity(calc_of.len());
+        for (tuple, calc) in calc_of.iter().enumerate() {
             row_of.push(rows.len());
-            match tup.calc {
-                None => rows.push(Row { set: tup.set.clone(), late: Vec::new() }),
-                Some((c, _)) => {
-                    for leaf in &programs[&c].1 {
-                        rows.push(Row { set: tup.set.clone(), late: leaf.clone() });
+            match calc {
+                None => rows.push(Row { tuple, late: Vec::new() }),
+                Some(c) => {
+                    for leaf in &programs[c].1 {
+                        rows.push(Row { tuple, late: leaf.clone() });
                     }
                 }
             }
@@ -815,10 +864,10 @@ impl<'a> Evaluator<'a> {
             while done < read_total && done - from < batch {
                 let at = flat.len();
                 flat.extend_from_slice(&base);
-                for (k, a) in tuples.iter().enumerate() {
-                    let set = if k == calc_axis { &rows[idx[k]].set } else { &a[idx[k]].set };
-                    for &(p, e) in set {
-                        flat[at + p] = e;
+                for (k, a) in sets.iter().enumerate() {
+                    let tuple = if k == calc_axis { rows[idx[k]].tuple } else { idx[k] };
+                    for &(p, e) in a.tuple(tuple) {
+                        flat[at + p as usize] = e;
                     }
                 }
                 for &(p, e) in &rows[idx[calc_axis]].late {
@@ -860,11 +909,10 @@ impl<'a> Evaluator<'a> {
             // The cell's place among those read, with the calculated axis at 0.
             let others: usize =
                 idx.iter().enumerate().filter(|(k, _)| *k != calc_axis).map(|(k, i)| i * read_strides[k]).sum();
-            let tup = &tuples[calc_axis][idx[calc_axis]];
             let first = row_of[idx[calc_axis]];
-            match tup.calc {
+            match calc_of[idx[calc_axis]] {
                 None => Cell::Read(others + first * read_strides[calc_axis]),
-                Some((c, _)) => {
+                Some(c) => {
                     let v = run_block(&programs[&c].0, &|leaf| {
                         as_value(&read[others + (first + leaf) * read_strides[calc_axis]])
                     });
@@ -914,9 +962,16 @@ impl<'a> Evaluator<'a> {
                 None => (0..a.len()).collect(),
             })
             .collect();
+        // (The tuples kept stay where they are and the others go: a copy
+        // of each kept one was made beside the whole axis, which is all of
+        // them where nothing is suppressed.)
         for (k, m) in keep.iter().enumerate() {
-            if m.is_some() {
-                axes[k] = kept[k].iter().map(|&i| axes[k][i].clone()).collect();
+            if let Some(m) = m {
+                let mut at = 0;
+                axes[k].retain(|_| {
+                    at += 1;
+                    m[at - 1]
+                });
             }
         }
         // The dimensions, for the types of the cells' elements (a table of
@@ -1273,8 +1328,13 @@ mod tests {
     #[test]
     fn coordinates_in_stretches() {
         let base: Vec<ElementId> = vec![7, 8, 9, 10];
-        let axis = |positions: &[usize], len: usize| -> Vec<Vec<(usize, ElementId)>> {
-            (0..len).map(|t| positions.iter().map(|p| (*p, (100 * p + t) as ElementId)).collect()).collect()
+        let axis = |positions: &[usize], len: usize| -> AxisSets {
+            let mut sets = AxisSets::default();
+            for t in 0..len {
+                sets.pairs.extend(positions.iter().map(|p| (*p as u32, (100 * p + t) as ElementId)));
+                sets.end_tuple().unwrap();
+            }
+            sets
         };
         for sets in [
             vec![],
@@ -1285,12 +1345,12 @@ mod tests {
             vec![axis(&[3], 3), axis(&[1], 4), axis(&[0], 5)],
             vec![axis(&[], 1), axis(&[2], 3)],
         ] {
-            let total: usize = sets.iter().map(Vec::len).product();
+            let total: usize = sets.iter().map(AxisSets::len).product();
             let mut expect = Vec::new();
             for cell in 0..total {
                 let (mut ids, mut rest) = (base.clone(), cell);
                 for a in &sets {
-                    a[rest % a.len()].iter().for_each(|&(p, e)| ids[p] = e);
+                    a.tuple(rest % a.len()).iter().for_each(|&(p, e)| ids[p as usize] = e);
                     rest /= a.len();
                 }
                 expect.extend(ids);
