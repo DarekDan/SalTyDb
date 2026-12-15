@@ -66,7 +66,7 @@ fn a_write_that_waited_for_an_owner_finds_the_cube_moved() {
     db.own_cube(&owned, 7, Duration::from_secs(1), None).unwrap();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
     std::thread::scope(|s| {
-        let waiting = s.spawn(|| db.prepare_shard(0, &ops, 0).map(|_| ()));
+        let waiting = s.spawn(|| db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).map(|_| ()));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!waiting.is_finished(), "the write did not wait for the owner");
         to_shard_1(&db, "C");
@@ -85,7 +85,7 @@ fn a_write_waiting_for_an_owner_that_stays_finds_the_cube_moved() {
     db.own_cube(&owned, 7, Duration::from_secs(1), None).unwrap();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
     std::thread::scope(|s| {
-        let waiting = s.spawn(|| db.prepare_shard(0, &ops, 0).map(|_| ()));
+        let waiting = s.spawn(|| db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).map(|_| ()));
         to_shard_1(&db, "C");
         // (The old cube stays owned: the write finds the cube elsewhere.)
         let e = refused(waiting.join().unwrap());
@@ -103,14 +103,17 @@ fn only_the_owner_writes_a_cube_that_is_owned() {
     db.own_cube(&c, 7, Duration::from_secs(1), None).unwrap();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
     let began = Instant::now();
-    assert!(matches!(db.prepare_shard(0, &ops, 0), Err(saltydb_core::Error::LockTimeout(_))));
+    assert!(matches!(
+        db.prepare_shard(0, &ops, &saltydb_core::Holder::default()),
+        Err(saltydb_core::Error::LockTimeout(_))
+    ));
     assert!(began.elapsed() >= Duration::from_millis(900), "{:?}", began.elapsed());
-    let (write, accepted) = db.prepare_shard(0, &ops, 7).unwrap();
+    let (write, accepted) = db.prepare_shard(0, &ops, &saltydb_core::Holder { tx: 7, owns: vec![] }).unwrap();
     apply(&db, &write, &ops).unwrap();
     drop(accepted);
     assert_eq!(num(&db, "C", &["a", "v"]), 5.0);
     db.release_cube(&c, 7);
-    db.prepare_shard(0, &ops, 0).unwrap();
+    db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
 }
 
 /// A transaction that comes to own a cube waits for the writes the leader
@@ -121,7 +124,7 @@ fn a_new_owner_waits_for_the_writes_on_their_way() {
     let db = sharded();
     let c = db.model().cube("C").unwrap().clone();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
-    let (write, accepted) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (write, accepted) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     let owns = AtomicBool::new(false);
     std::thread::scope(|s| {
         let owner = s.spawn(|| {
@@ -132,7 +135,7 @@ fn a_new_owner_waits_for_the_writes_on_their_way() {
         std::thread::sleep(Duration::from_millis(150));
         assert!(!owns.load(Ordering::Acquire), "the cube was owned with a write on its way");
         // (Not taken either: the owner to be is ahead of it.)
-        assert!(db.prepare_shard(0, &ops, 0).is_err());
+        assert!(db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).is_err());
         apply(&db, &write, &ops).unwrap();
         assert!(!owns.load(Ordering::Acquire), "the write's writer had not been answered");
         drop(accepted);
@@ -149,10 +152,10 @@ fn an_owner_that_gives_up_waiting_lets_go() {
     let db = sharded();
     let c = db.model().cube("C").unwrap().clone();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
-    let (_write, accepted) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (_write, accepted) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     assert!(matches!(db.own_cube(&c, 9, Duration::from_millis(200), None), Err(saltydb_core::Error::LockTimeout(_))));
     let began = Instant::now();
-    let (_w, second) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (_w, second) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
     drop((accepted, second));
     // (Nothing on its way now: owned at once.)
@@ -167,7 +170,7 @@ fn writes_that_fail_are_not_left_on_their_way() {
     let c = db.model().cube("C").unwrap().clone();
     // (To a total: refused when it is checked, after `C` was taken.)
     let ops = vec![set(&db, "C", &["a", "v"], 1.0), set(&db, "D", &["Tot", "v"], 1.0)];
-    assert!(db.prepare_shard(0, &ops, 0).is_err());
+    assert!(db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).is_err());
     db.own_cube(&c, 9, Duration::from_millis(200), None).unwrap();
     db.release_cube(&c, 9);
 }
@@ -191,7 +194,7 @@ fn a_cube_is_kept_only_for_who_owns_it() {
     std::thread::sleep(Duration::from_millis(400));
     // Lapsed: a writer is let in, and the owner that was is told so.
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
-    db.prepare_shard(0, &ops, 0).unwrap();
+    db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     refused(db.renew_cube(&c, 7, lease));
     // Another owner since: the same.
     db.own_cube(&c, 8, Duration::from_secs(1), Some(lease)).unwrap();
@@ -206,7 +209,7 @@ fn a_cube_is_kept_only_for_who_owns_it() {
 fn a_write_applied_after_its_cube_left_is_refused() {
     let db = sharded();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
-    let (write, accepted) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (write, accepted) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     drop(accepted);
     to_shard_1(&db, "C");
     let e = refused(apply(&db, &write, &ops));
@@ -224,7 +227,10 @@ fn a_write_of_several_cubes_of_which_one_left() {
     let sets = vec![set(&db, "D", &["a", "v"], 3.0), set(&db, "C", &["a", "v"], 5.0)];
     let adds = vec![add_to(&db, "D", &["b", "v"], 2.0), set(&db, "C", &["a", "v"], 5.0)];
     let only_left = vec![add_to(&db, "C", &["b", "v"], 2.0)];
-    let taken: Vec<_> = [&sets, &adds, &only_left].iter().map(|ops| db.prepare_shard(0, ops, 0).unwrap().0).collect();
+    let taken: Vec<_> = [&sets, &adds, &only_left]
+        .iter()
+        .map(|ops| db.prepare_shard(0, ops, &saltydb_core::Holder::default()).unwrap().0)
+        .collect();
     to_shard_1(&db, "C");
     let e = refused(apply(&db, &taken[0], &sets));
     assert!(e.to_string().contains("moved to another shard"), "{e}");
@@ -247,8 +253,8 @@ fn a_write_of_several_cubes_of_which_one_left() {
 fn a_write_applied_after_its_cube_was_deleted_writes_nothing() {
     let db = sharded();
     let ops = vec![set(&db, "C", &["a", "v"], 5.0)];
-    let (first, _) = db.prepare_shard(0, &ops, 0).unwrap();
-    let (second, _) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (first, _) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
+    let (second, _) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     db.execute(vec![Op::DeleteCube { name: "C".into() }]).unwrap();
     apply(&db, &first, &ops).unwrap();
     // (A cube's incarnation is its creation time, in milliseconds.)
@@ -261,7 +267,7 @@ fn a_write_applied_after_its_cube_was_deleted_writes_nothing() {
     apply(&db, &second, &ops).unwrap();
     assert_eq!(num(&db, "C", &["a", "v"]), 0.0);
     // A write taken for the cube as it is now is written.
-    let (third, _) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (third, _) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     apply(&db, &third, &ops).unwrap();
     assert_eq!(num(&db, "C", &["a", "v"]), 5.0);
 }
@@ -278,7 +284,7 @@ fn cells_of_elements_deleted_meanwhile_are_left_out() {
             CellWrite { coords: ids(&db, "C", &["b", "v"]), value: CellValue::Number(6.0) },
         ],
     }];
-    let (write, _) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (write, _) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     db.execute(vec![delete("A", "", "a")]).unwrap();
     apply(&db, &write, &ops).unwrap();
     assert_eq!(num(&db, "C", &["b", "v"]), 6.0);
@@ -291,7 +297,7 @@ fn cells_of_elements_deleted_meanwhile_are_left_out() {
 fn an_entry_applied_again_is_not_added_again() {
     let db = sharded();
     let ops = vec![add_to(&db, "C", &["a", "v"], 2.0)];
-    let (write, _) = db.prepare_shard(0, &ops, 0).unwrap();
+    let (write, _) = db.prepare_shard(0, &ops, &saltydb_core::Holder::default()).unwrap();
     let lsn = db.applied_lsn(Some(0)) + 1;
     for _ in 0..3 {
         db.apply_shard_entry(0, lsn, saltydb_core::time::now_us(), &write, &ops).unwrap().unwrap();
@@ -452,7 +458,7 @@ fn the_switch_waits_for_the_copy_on_a_node_that_holds_the_shard() {
     // The copy, taken by the shard's leader and not applied here yet.
     let cells = db.model().cube("C").unwrap().stored_cells_page(0, 1000).unwrap();
     let page = vec![Op::WriteCells { cube: staged.clone(), cells }];
-    let (write, _) = db.prepare_shard(1, &page, 0).unwrap();
+    let (write, _) = db.prepare_shard(1, &page, &saltydb_core::Holder::default()).unwrap();
     let pages = db.applied_lsn(Some(1)) + 1;
     let switch = vec![Op::MoveCube { cube: "C".into(), staged, pages }];
     let lsn = db.last_lsn() + 1;

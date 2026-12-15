@@ -167,7 +167,9 @@ impl Transaction<'_> {
         let c = self.model.cube(cube)?.clone();
         self.own(&c)?;
         let key = NameKey::new(c.name());
-        if !self.locked.contains(&key) && self.owned.iter().any(|o| NameKey::new(o.name()) == key) {
+        if !self.locked.contains(&key)
+            && self.owned.iter().chain(&self.owned_remote).any(|o| NameKey::new(o.name()) == key)
+        {
             self.locked.push(key);
         }
         Ok(())
@@ -250,8 +252,14 @@ impl Transaction<'_> {
                 if let Some(r) = &remote {
                     r.settle_owners(self.db.name(), c.shard())?;
                 }
-                c.acquire_owner_watched(self.id, wait, None, Some(&self.db.waits))?;
+                self.db.own_settled(c, self.id, wait, None, Some(&self.db.waits))?;
                 self.owned.push(c.clone());
+                // A cube of a cluster's shard this node leads: renewed at
+                // the shard's leader once another node leads it (see
+                // `spawn_lease_renewal`).
+                if remote.is_some() && committed.is_some() && !c.name().starts_with('}') {
+                    self.db.owned_here.lock().push((self.id, c.name().to_string(), c.shard()));
+                }
             }
         }
         Ok(())
@@ -652,6 +660,26 @@ impl Transaction<'_> {
             next.locked.push(NameKey::new(cube.name()));
             next.owned.push(cube);
         }
+        // The cubes asked for by name at the leaders of their shards on
+        // other nodes, passed on there as this one ended (see `Drop`).
+        let passed: Vec<(String, u32)> = {
+            let elsewhere = self.db.owned_elsewhere.lock();
+            elsewhere.iter().filter(|(tx, _, _)| *tx == id).map(|(_, c, s)| (c.clone(), *s)).collect()
+        };
+        for (name, shard) in passed {
+            match next.model.cube(&name).ok().filter(|c| c.shard() == shard) {
+                Some(c) => {
+                    next.locked.push(NameKey::new(c.name()));
+                    next.owned_remote.push(c.clone());
+                }
+                None => {
+                    self.db.owned_elsewhere.lock().retain(|(tx, c, _)| !(*tx == id && *c == name));
+                    if let Some(r) = self.db.remote.read().clone() {
+                        let _ = r.unlock_cube(self.db.name(), shard, &name, id);
+                    }
+                }
+            }
+        }
         // (The stand-in holds nothing: it ends here.)
         *self = next;
         done
@@ -690,7 +718,17 @@ impl Transaction<'_> {
             let cache_limit = db.config.engine.consolidation_cache_entries.max(1);
             let ops = for_cluster(&self.base, std::mem::take(&mut self.ops), cache_limit, self.now)?;
             let model = std::mem::take(&mut self.model);
-            return db.commit_staged_on_cluster(&model, ops, self.id);
+            // The cubes it owns, as the database has them (not those it
+            // makes: nobody else has had them).
+            let committed = db.model();
+            let owns = self
+                .owned
+                .iter()
+                .chain(&self.owned_remote)
+                .filter(|c| committed.cube(c.name()).is_ok())
+                .map(|c| c.name().to_string())
+                .collect();
+            return db.commit_staged_on_cluster(&model, ops, Holder { tx: self.id, owns });
         }
         // Only cell writes and no model change since the transaction began:
         // the model stays as it is, so model changes are only held off
@@ -1549,13 +1587,39 @@ impl Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         let mut released = Vec::new();
+        let mut passed = Vec::new();
         for c in self.owned.drain(..) {
             match self.heir {
-                Some(heir) if self.locked.contains(&NameKey::new(c.name())) => c.transfer_owner(self.id, heir),
+                Some(heir) if self.locked.contains(&NameKey::new(c.name())) => {
+                    c.transfer_owner(self.id, heir);
+                    passed.push(c);
+                }
                 _ => {
                     c.release_owner(self.id);
                     released.push(c);
                 }
+            }
+        }
+        let cluster = self.db.remote.read().clone();
+        if cluster.is_some() {
+            let mut here = self.db.owned_here.lock();
+            if let Some(heir) = self.heir {
+                for (tx, cube, _) in here.iter_mut() {
+                    if *tx == self.id && passed.iter().any(|c| c.name() == cube) {
+                        *tx = heir;
+                    }
+                }
+            }
+            here.retain(|(tx, _, _)| *tx != self.id);
+        }
+        // Passed on in this node's copy, on a node that leads the shard no
+        // longer: at the leader too, which took the ownership up (renewed
+        // for the heir from here on). (Passed here only, the leader kept
+        // it for this transaction, and its lease ran out.)
+        let lease = Duration::from_secs(self.db.config.engine.lock_lease_seconds.max(1));
+        if let (Some(r), Some(heir)) = (&cluster, self.heir) {
+            for c in passed.iter().filter(|c| !r.leads_shard(self.db.name(), c.shard())) {
+                let _ = r.transfer_cube(self.db.name(), c.shard(), c.name(), self.id, heir, lease);
             }
         }
         // A cube owned here as the leader of its shard, on a node that
@@ -1564,7 +1628,7 @@ impl Drop for Transaction<'_> {
         // told, it held the cube for a lease, and every writer of the cube
         // waited for a transaction that had ended.)
         let mut told = false;
-        let remote = if released.is_empty() { None } else { self.db.remote.read().clone() };
+        let remote = if released.is_empty() { None } else { cluster.clone() };
         if let Some(r) = remote {
             let model = self.db.model();
             for c in released {
@@ -1593,11 +1657,32 @@ impl Drop for Transaction<'_> {
             released.notify_all();
         }
         if !self.owned_remote.is_empty() {
-            self.db.owned_elsewhere.lock().retain(|(tx, _, _)| *tx != self.id);
-            if let Some(r) = self.db.remote.read().clone() {
+            // Those asked for by name pass to the heir at the leader (see
+            // `commit_and_continue`), with no moment between in which
+            // another writer could take them; the others are given up. (A
+            // node that cannot be reached lets the lease lapse.)
+            let kept: Vec<Arc<Cube>> = match (&cluster, self.heir) {
+                (Some(r), Some(heir)) => self
+                    .owned_remote
+                    .iter()
+                    .filter(|c| self.locked.contains(&NameKey::new(c.name())))
+                    .filter(|c| r.transfer_cube(self.db.name(), c.shard(), c.name(), self.id, heir, lease).is_ok())
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            {
+                let mut elsewhere = self.db.owned_elsewhere.lock();
+                elsewhere.retain(|(tx, _, _)| *tx != self.id);
+                if let Some(heir) = self.heir {
+                    elsewhere.extend(kept.iter().map(|c| (heir, c.name().to_string(), c.shard())));
+                }
+            }
+            if let Some(r) = &cluster {
                 for c in self.owned_remote.drain(..) {
-                    // A node that cannot be reached lets the lease lapse.
-                    let _ = r.unlock_cube(self.db.name(), c.shard(), c.name(), self.id);
+                    if !kept.iter().any(|k| Arc::ptr_eq(k, &c)) {
+                        let _ = r.unlock_cube(self.db.name(), c.shard(), c.name(), self.id);
+                    }
                 }
             }
         }

@@ -568,14 +568,16 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             Cluster::refuse_while_held(&held, &db, group)?;
             cluster.receive_piece(&db, group, raft, id, offset, data.0, end)?
         }
-        Msg::Execute { db, group, ops, holder, catalog, user } => {
+        Msg::Execute { db, group, ops, holder, owns, catalog, user } => {
             let db = cluster.database(registry, &db)?;
             // (A shard's write: the catalog's own changes are proposed
             // where they are applied.)
             if group.is_some() {
                 db.await_catalog(catalog)?;
             }
-            match saltydb_core::audit::acting_as(user, || cluster.write_local(&db, group, ops, holder))? {
+            match saltydb_core::audit::acting_as(user, || {
+                cluster.write_local(&db, group, ops, &saltydb_core::Holder { tx: holder, owns })
+            })? {
                 Routed::Done(r) => Msg::Executed(r),
                 Routed::NotLeader(leader) => Msg::NotLeader { leader },
             }
@@ -602,6 +604,13 @@ pub(super) fn answer(registry: &Weak<Registry>, cluster: &Cluster, msg: Msg) -> 
             let db = cluster.database(registry, &db)?;
             match cluster.renew_local(&db, &cube, shard, holder, Duration::from_millis(lease_ms))? {
                 Routed::Done(kept) => Msg::Applied(kept),
+                Routed::NotLeader(leader) => Msg::NotLeader { leader },
+            }
+        }
+        Msg::TransferCube { db, cube, shard, from, to, lease_ms } => {
+            let db = cluster.database(registry, &db)?;
+            match cluster.transfer_local(&db, &cube, shard, (from, to), Duration::from_millis(lease_ms))? {
+                Routed::Done(()) => Msg::Ok,
                 Routed::NotLeader(leader) => Msg::NotLeader { leader },
             }
         }

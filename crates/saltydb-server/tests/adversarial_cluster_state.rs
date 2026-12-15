@@ -2673,7 +2673,7 @@ fn requests_of_a_peer_that_name_what_is_not_there_are_answered() {
         json!({ "ExecuteMdx": { "db": DB, "mdx": "SELECT FROM WHERE", "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
         json!({ "ExecuteMdx": { "db": DB, "mdx": cell_q("Nowhere", "R0", "Sales"), "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
         json!({ "ExecuteMdx": { "db": "Nowhere", "mdx": cell_q("K0", "R0", "Sales"), "strict_names": false, "identity": null, "sandbox": null, "session_subsets": [], "catalog": 0 } }),
-        json!({ "Execute": { "db": "Nowhere", "group": null, "ops": [], "holder": 0, "user": null, "catalog": 0 } }),
+        json!({ "Execute": { "db": "Nowhere", "group": null, "ops": [], "holder": 0, "owns": [], "user": null, "catalog": 0 } }),
         json!("Ok"),
         json!({ "ClockAt": 5 }),
         json!({ "Count": 1 }),
