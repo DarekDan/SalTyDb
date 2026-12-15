@@ -167,3 +167,71 @@ async fn a_body_that_stops_arriving_ends_its_request() {
     receive_into(body(&["all ", "of it"], true), &file, idle).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "all of it");
 }
+
+/// The room made for a body from the length its request states counts
+/// against its user's share before it is made: a request that states more
+/// than the share has left gets room for what came only, and the room made
+/// is what is held until the request ends (not only the bytes that came).
+#[tokio::test]
+async fn the_room_made_for_a_stated_length_counts_against_the_share_first() {
+    let kib = 1 << 10;
+    let quarter: &'static str = "x".repeat(256 * kib).leak();
+    let budget = Arc::new(bodies::BodyBudget::new(2, 1 << 20));
+    // The length stated is made whole at the second piece, and held whole
+    // (the body said 1 MiB and sent half of it).
+    let mut hold = budget.hold("db", "bo", true);
+    let half = receive(body(&[quarter, quarter], true), Some(1 << 20), 1 << 20, None, &mut hold).await;
+    assert!(matches!(&half, Ok(b) if b.len() == 512 * kib));
+    assert_eq!(budget.held_by("db", "bo"), 1 << 20);
+    drop((half, hold));
+    assert_eq!(budget.held_by("db", "bo"), 0);
+    // With 1.5 MiB of the user's 2 MiB held by another body, the 1 MiB
+    // stated does not fit: room for what came only, which does.
+    let mut other = budget.hold("db", "bo", true);
+    assert!(other.grow_to(1536 * kib));
+    let mut hold = budget.hold("db", "bo", true);
+    let half = receive(body(&[quarter, quarter], true), Some(1 << 20), 1 << 20, None, &mut hold).await;
+    assert!(matches!(&half, Ok(b) if b.len() == 512 * kib));
+    assert_eq!(budget.held_by("db", "bo"), 2048 * kib);
+    drop(hold);
+    // What came past the share is refused, the room or not.
+    let mut hold = budget.hold("db", "bo", true);
+    let three = receive(body(&[quarter, quarter, quarter], true), Some(1 << 20), 1 << 20, None, &mut hold).await;
+    assert!(matches!(three, Err(Receive::OverBudget)));
+    drop((hold, other));
+    assert_eq!(budget.held_by("db", "bo"), 0);
+}
+
+/// The room made for a body that comes in pieces is the length its request
+/// states, made once (no more than the largest body), or, past or without
+/// one, twice what it held: the block a body is put together in ends as
+/// long as the body, and holds no more than the body on the way when its
+/// length is stated.
+#[test]
+fn the_room_made_for_a_body_is_its_stated_length_made_once() {
+    let largest = 64 << 20;
+    for stated in [None, Some(largest), Some(9_000_000), Some(1 << 40), Some(10)] {
+        for piece in [7usize, 1000, 16 << 10, 400 << 10] {
+            let (mut came, mut room, mut most, mut made_times) = (piece, piece, piece, 0);
+            while came < stated.unwrap_or(20 << 20).min(largest) {
+                came += piece;
+                if came > room {
+                    let made = room_for(came, room, stated, largest);
+                    assert!(made >= came && made <= largest.max(came), "{stated:?} {piece} {came} {made}");
+                    match stated {
+                        Some(s) if s >= came && came <= largest => assert_eq!(made, s.min(largest), "{piece} {came}"),
+                        _ => assert!(made <= 2 * came, "{stated:?} {piece} {came} {made}"),
+                    }
+                    // (The piece kept as it came is let go once copied.)
+                    most = most.max(made + if made_times == 0 { piece } else { room });
+                    room = made;
+                    made_times += 1;
+                }
+            }
+            if let Some(stated) = stated.filter(|&s| s <= largest && s > piece && s % piece == 0) {
+                assert_eq!((room, made_times), (stated, 1), "{piece}");
+                assert!(most <= stated + piece, "{piece} {most}");
+            }
+        }
+    }
+}
