@@ -715,12 +715,12 @@ fn a_cube_given_up_at_a_new_leader_is_given_up_once_it_has_taken_the_ownerships_
     std::thread::scope(|s| {
         let given_up = s.spawn(|| cluster.unlock_local(&db, "K", 5).map(|_| ()));
         std::thread::sleep(Duration::from_millis(300));
-        db.adopt_owners(0, &[("K".to_string(), 5, 13_000)]);
+        db.adopt_owners(0, &saltydb_core::ShardOwners { owned: vec![("K".to_string(), 5, 13_000)], ended: vec![] });
         cluster.settled.lock().insert(key.clone(), term);
         drop(taking_up);
         given_up.join().unwrap().unwrap();
     });
-    assert_eq!(db.owners_of_shard(0), vec![]);
+    assert_eq!(db.owners_of_shard(0), saltydb_core::ShardOwners::default());
     drop(registry);
 }
 
@@ -736,11 +736,11 @@ fn a_cube_let_go_while_a_new_leader_asks_the_other_nodes_stays_let_go() {
     let (registry, cluster, db) = one_node_with_a_cube(dir.path());
     let c = db.model().cube("K").unwrap().clone();
     db.own_cube(&c, 5, Duration::ZERO, None).unwrap();
-    assert_eq!(db.owners_of_shard(0), vec![("K".to_string(), 5, 15_000)]);
+    assert_eq!(db.owners_of_shard(0).owned, vec![("K".to_string(), 5, 15_000)]);
     cluster.take_up_owners(&db, 0, || {
         db.release_cube(&c, 5);
         Vec::new()
     });
-    assert_eq!(db.owners_of_shard(0), vec![]);
+    assert_eq!(db.owners_of_shard(0), saltydb_core::ShardOwners::default());
     drop(registry);
 }

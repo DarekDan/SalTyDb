@@ -219,7 +219,9 @@ cubes that exceed one machine.
   An owner gives its cube up at the shard's leader only, so a node that led the shard before
   may still have the ownership in its copy: with what it knows owned, each node tells which of
   its transactions have ended (for two leases), and the new leader takes none of those up and
-  lets go of the ones its own copy has. A transaction that took a cube on the node that led
+  lets go of the ones its own copy has. Only a transaction's own node tells that it has ended,
+  in a list of its own: an ownership told with no time left may be of a transaction that lives
+  on. A transaction that took a cube on the node that led
   the shard, and ends when another node leads it, gives the cube up at that node. (A leader
   that held the cube of an ended transaction kept every writer of the cube waiting for the
   rest of the lease.)

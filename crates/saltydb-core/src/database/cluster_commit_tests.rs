@@ -743,15 +743,15 @@ fn a_new_leader_does_not_take_up_the_cubes_of_transactions_that_have_ended() {
     let db = region(dir.path(), true);
     let lease = Duration::from_secs(15);
     // Told by a leader of before, and ended as its node tells.
-    db.adopt_owners(0, &[("Sales".into(), 77, 13_000), (String::new(), 77, 0)]);
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), 77, 13_000)], ended: vec![77] });
     assert_eq!(owner_of(&db, "Sales"), None);
     // In this node's own copy, from when it led the shard before.
     let c = db.model().cube("Sales").unwrap().clone();
     db.own_cube(&c, 78, Duration::ZERO, Some(lease)).unwrap();
-    db.adopt_owners(0, &[(String::new(), 78, 0)]);
+    db.adopt_owners(0, &ShardOwners { owned: vec![], ended: vec![78] });
     assert_eq!(owner_of(&db, "Sales"), None);
     // (One no node tells ended.)
-    db.adopt_owners(0, &[("Sales".into(), 79, 13_000), (String::new(), 77, 0)]);
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), 79, 13_000)], ended: vec![77] });
     assert_eq!(owner_of(&db, "Sales"), Some(79));
     db.release_cube(&c, 79);
 
@@ -763,12 +763,12 @@ fn a_new_leader_does_not_take_up_the_cubes_of_transactions_that_have_ended() {
     let id = t.id();
     t.lock_cube("Sales").unwrap();
     assert_eq!(*elsewhere.owner.lock(), id);
-    assert_eq!(db.owners_of_shard(0), vec![("Sales".to_string(), id, 15_000)]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners { owned: vec![("Sales".to_string(), id, 15_000)], ended: vec![] });
     drop(t);
     assert_eq!(*elsewhere.owner.lock(), 0);
-    assert_eq!(db.owners_of_shard(0), vec![(String::new(), id, 0)]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners { owned: vec![], ended: vec![id] });
     // Its own ended transactions are not taken up by this node either.
-    db.adopt_owners(0, &[("Sales".into(), id, 13_000)]);
+    db.adopt_owners(0, &ShardOwners { owned: vec![("Sales".into(), id, 13_000)], ended: vec![] });
     assert_eq!(owner_of(&db, "Sales"), None);
 }
 
@@ -810,7 +810,7 @@ fn a_cube_taken_by_the_leader_is_given_up_at_the_node_that_leads_since() {
     t.lock_cube("Sales").unwrap();
     drop(t);
     assert_eq!(*elsewhere.given_up.lock(), vec![]);
-    assert_eq!(db.owners_of_shard(0), vec![]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners::default());
 
     let mut t = db.begin();
     let id = t.id();
@@ -820,5 +820,26 @@ fn a_cube_taken_by_the_leader_is_given_up_at_the_node_that_leads_since() {
     drop(t);
     assert_eq!(owner_of(&db, "Sales"), None);
     assert_eq!(*elsewhere.given_up.lock(), vec![("Sales".to_string(), id)]);
-    assert_eq!(db.owners_of_shard(0), vec![(String::new(), id, 0)]);
+    assert_eq!(db.owners_of_shard(0), ShardOwners { owned: vec![], ended: vec![id] });
+}
+
+/// Only a transaction's own node tells that it has ended. An ownership a
+/// node that led the shard before tells with no time left (its lease runs
+/// out within the millisecond) is not taken for an ended transaction: the
+/// transaction may live on, owning its cubes at the shard's leader. (Taken
+/// for ended, this node let go of the cube its own copy held for the
+/// transaction and did not take up what the transaction's node told owned:
+/// another writer got the cube while the transaction still wrote it.)
+#[test]
+fn an_ownership_told_with_no_time_left_is_not_taken_for_an_ended_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    let c = db.model().cube("Sales").unwrap().clone();
+    db.own_cube(&c, 77, Duration::ZERO, Some(Duration::from_secs(15))).unwrap();
+    let told = ShardOwners { owned: vec![("Sales".into(), 77, 0), ("Sales".into(), 77, 15_000)], ended: vec![] };
+    db.adopt_owners(0, &told);
+    assert_eq!(owner_of(&db, "Sales"), Some(77), "the cube of a transaction that lives on was let go");
+    db.release_cube(&c, 77);
+    db.adopt_owners(0, &told);
+    assert_eq!(owner_of(&db, "Sales"), Some(77), "what its node told owned was not taken up");
 }
