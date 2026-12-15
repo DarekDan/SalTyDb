@@ -240,7 +240,49 @@ impl Database {
     /// Makes transaction `holder` (on another node) the owner of a cube here,
     /// the leader of its shard (see [`Remote::lock_cube`]).
     pub fn own_cube(&self, cube: &Cube, holder: u64, wait: Duration, lease: Option<Duration>) -> Result<()> {
-        cube.acquire_owner(holder, wait, lease)
+        self.own_settled(cube, holder, wait, lease, None)
+    }
+
+    /// Makes transaction `tx` the owner of `cube` here (see
+    /// [`Cube::acquire_owner_watched`]), and then waits, within the same
+    /// `wait`, until no writes of a two-phase transaction to the cube stay
+    /// prepared on this node: what the owner reads of the cube has them.
+    /// (They counted as on their way only until the prepare was applied: an
+    /// owner read the cube without them, their commit put them in, and the
+    /// owner's write on what it had read took them out again.) Not had in
+    /// time: given up again, and refused with `LockTimeout`.
+    pub(super) fn own_settled(
+        &self,
+        cube: &Cube,
+        tx: u64,
+        wait: Duration,
+        lease: Option<Duration>,
+        waits: Option<&crate::deadlock::Waits>,
+    ) -> Result<()> {
+        let deadline = Instant::now() + wait;
+        let had = cube.owner() == tx;
+        cube.acquire_owner_watched(tx, wait, lease, waits)?;
+        if had {
+            return Ok(());
+        }
+        let _waiting = crate::cancel::waiting_for(|| format!("the prepared writes to cube '{}'", cube.name()));
+        while self.has_prepared_writes(cube.name()) {
+            let cancelled = crate::cancel::check();
+            if cancelled.is_err() || Instant::now() >= deadline {
+                cube.release_owner(tx);
+                cancelled?;
+                return Err(Error::LockTimeout(cube.name().to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    /// Whether a two-phase transaction's writes to cube `name` are prepared
+    /// on this node and not yet committed or aborted.
+    fn has_prepared_writes(&self, name: &str) -> bool {
+        let key = NameKey::new(name);
+        self.model().prepared.values().any(|p| p.writes.iter().any(|w| NameKey::new(&w.cube) == key))
     }
 
     /// Keeps a cube for the transaction that owns it here (see

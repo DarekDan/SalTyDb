@@ -252,7 +252,7 @@ impl Transaction<'_> {
                 if let Some(r) = &remote {
                     r.settle_owners(self.db.name(), c.shard())?;
                 }
-                c.acquire_owner_watched(self.id, wait, None, Some(&self.db.waits))?;
+                self.db.own_settled(c, self.id, wait, None, Some(&self.db.waits))?;
                 self.owned.push(c.clone());
                 // A cube of a cluster's shard this node leads: renewed at
                 // the shard's leader once another node leads it (see

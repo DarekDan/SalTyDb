@@ -16,15 +16,20 @@ impl Remote for OneNode {
     // (The holder a commit names, as a node's client sends it: none with a
     // plain `execute`.)
     fn execute_as(&self, _: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        // (Entries applied one at a time, as a group's log takes them: two
+        // at once took the same position, and one of them was lost.)
+        static APPLYING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let db = self.db.lock().upgrade().unwrap();
         if let Some(shard) = shard {
             let (write, accepted) = db.prepare_shard(shard, &ops, holder)?;
+            let _applying = APPLYING.lock();
             let lsn = db.applied_lsn(Some(shard)) + 1;
             let lsn = db.apply_shard_entry(shard, lsn, now_ms() * 1000, &write, &ops)??;
             drop(accepted);
             return Ok(RemoteExecuted { lsn, catalog_lsn: write.catalog_lsn });
         }
         let ops = db.prepare_catalog(ops)?;
+        let _applying = APPLYING.lock();
         let lsn = db.last_lsn() + 1;
         let lsn = db.apply_catalog_entry(lsn, now_ms() * 1000, &ops)??;
         Ok(RemoteExecuted { lsn, catalog_lsn: lsn })
@@ -102,13 +107,13 @@ fn region(dir: &Path, cluster: bool) -> Arc<Database> {
 /// [`region`], with its configuration changed by `tune` first.
 fn region_with(dir: &Path, cluster: bool, tune: impl FnOnce(&mut DatabaseConfig)) -> Arc<Database> {
     let mut c = DatabaseConfig::in_dir("D", dir);
-    tune(&mut c);
     c.storage.sync_mode = SyncMode::Never;
     c.sharding.shards = 1;
     if cluster {
         c.sharding.role =
             Some(crate::config::ClusterRole { node: 1, local_shards: vec![0], catalog: true, follower_reads: false });
     }
+    tune(&mut c);
     let db = Database::open(c).unwrap();
     if cluster {
         db.set_remote(Arc::new(OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) }));
@@ -1200,4 +1205,185 @@ fn a_commit_in_two_phases_of_a_transaction_that_lost_its_cube_is_refused() {
     assert_eq!(db.prepared_transactions(), 0);
     led.leads.store(true, Ordering::Release);
     assert_eq!(units(&db, "North"), 7.0);
+}
+
+/// Shard 0 led by this node, whose commits of two-phase transactions wait
+/// until `go` is set (`reached`: one is waiting).
+struct CommitHeld {
+    node: OneNode,
+    reached: AtomicBool,
+    go: AtomicBool,
+}
+
+impl Remote for CommitHeld {
+    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+        if ops.iter().any(|o| matches!(o, Op::CommitTx { .. })) {
+            self.reached.store(true, Ordering::Release);
+            while !self.go.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.node.execute(database, shard, ops)
+    }
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        self.node.execute_as(database, shard, ops, holder)
+    }
+    fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
+        self.node.lock_cube(d, s, c, h, w, l)
+    }
+    fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
+        self.node.unlock_cube(d, s, c, h)
+    }
+    fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
+        self.node.renew_cube(d, s, c, h, l)
+    }
+    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
+        self.node.cube_cells(d, s, c, a, b)
+    }
+    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
+        self.node.cube_cell_count(d, s, c)
+    }
+    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
+        self.node.shard_applied_everywhere(d, s, i)
+    }
+    fn read_cells(&self, d: &str, s: u32, c: &str, x: Places) -> Result<Vec<CellValue>> {
+        self.node.read_cells(d, s, c, x)
+    }
+    fn serves_reads(&self, _: &str, _: u32) -> bool {
+        true
+    }
+    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
+        self.node.leader_committed(d, s)
+    }
+    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
+        self.node.leaf_cells(d, s, c, u)
+    }
+}
+
+/// A transaction that comes to own a cube while another transaction's
+/// writes to it are prepared (a commit in two phases, decided and not yet
+/// committed on the cube's shard) waits for them: what it reads of the cube
+/// has them, and its write on what it read keeps them. (The prepared writes
+/// counted as on their way only until the prepare was applied: the owner
+/// read the cube without the increment, the commit put it in, and the
+/// owner's write on what it had read took it out again.) A transaction
+/// that asks for the cube at the leader while writes to it stay prepared
+/// waits for them too, and gives up once its wait runs out.
+#[test]
+fn a_cube_owned_while_writes_to_it_are_prepared_waits_for_their_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| c.engine.lock_wait_seconds = 2);
+    let held = Arc::new(CommitHeld {
+        node: OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) },
+        reached: AtomicBool::new(false),
+        go: AtomicBool::new(false),
+    });
+    db.set_remote(held.clone());
+    // (Let go if the test fails before it lets the commit go itself.)
+    struct Go<'a>(&'a AtomicBool);
+    impl Drop for Go<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    std::thread::scope(|s| {
+        let _go = Go(&held.go);
+        let committing = s.spawn(|| {
+            let mut t = db.begin();
+            t.execute(vec![add("Region", "Mid")]).unwrap();
+            let north = at(&t, "Sales", &["North", "Units"]);
+            t.write_one("Sales", north, CellValue::Number(4.0), true).unwrap();
+            t.commit().unwrap();
+        });
+        while !held.reached.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(db.prepared_transactions(), 1);
+        // Asked for at the leader by another node's transaction: not had
+        // while the writes stay prepared.
+        let c = db.model().cube("Sales").unwrap().clone();
+        let asked = db.own_cube(&c, 77, Duration::from_millis(300), Some(Duration::from_secs(15)));
+        assert!(matches!(asked, Err(Error::LockTimeout(_))), "owned over prepared writes: {asked:?}");
+        assert_eq!(owner_of(&db, "Sales"), None);
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            held.go.store(true, Ordering::Release);
+        });
+        let mut t = db.begin();
+        t.lock_cube("Sales").unwrap();
+        let c = t.model().cube("Sales").unwrap().clone();
+        let north = at(&t, "Sales", &["North", "Units"]);
+        let read = t.read_cell(&c, &north).unwrap().as_number().unwrap_or(0.0);
+        committing.join().unwrap();
+        t.write_one("Sales", north, CellValue::Number(read + 1.0), false).unwrap();
+        t.commit().unwrap();
+    });
+    assert_eq!(db.prepared_transactions(), 0);
+    assert_eq!(units(&db, "North"), 5.0, "the prepared increment was lost");
+}
+
+/// Two transactions that commit in two phases at once, each owning the
+/// cube of one shard and incrementing the cube the other owns: each
+/// shard's leader waits for the other owner, the waits run out, and both
+/// commits are refused with nothing of either committed or left prepared
+/// (neither holds the other up beyond its wait). Run again one after the
+/// other, both go through.
+#[test]
+fn two_commits_in_two_phases_waiting_on_each_others_cube_both_give_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region_with(dir.path(), true, |c| {
+        c.engine.lock_wait_seconds = 1;
+        c.sharding.shards = 2;
+        c.sharding.role = Some(crate::config::ClusterRole {
+            node: 1,
+            local_shards: vec![0, 1],
+            catalog: true,
+            follower_reads: false,
+        });
+    });
+    let _led = Led::of(&db, true);
+    db.execute(vec![Op::CreateCube { name: "Costs".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
+        .unwrap();
+    let shard = |c: &str| db.model().cube(c).unwrap().shard();
+    if shard("Costs") == shard("Sales") {
+        db.move_cube("Costs", 1 - shard("Sales")).unwrap();
+    }
+    assert_ne!(shard("Costs"), shard("Sales"));
+    let run = |mine: &str, theirs: &str, both: Option<&std::sync::Barrier>| {
+        let mut t = db.begin();
+        t.lock_cube(mine).unwrap();
+        let north = at(&t, mine, &["North", "Units"]);
+        t.write_one(mine, north.clone(), CellValue::Number(1.0), false).unwrap();
+        t.write_one(theirs, north, CellValue::Number(10.0), true).unwrap();
+        if let Some(both) = both {
+            both.wait();
+        }
+        t.commit()
+    };
+    let both = std::sync::Barrier::new(2);
+    let began = std::time::Instant::now();
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run("Sales", "Costs", Some(&both)));
+        let b = s.spawn(|| run("Costs", "Sales", Some(&both)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    // (One whose wait runs out a little later than the other's may find
+    // the other ended, and commit: never both.)
+    assert!(matches!(a, Ok(_) | Err(Error::LockTimeout(_))), "{a:?}");
+    assert!(matches!(b, Ok(_) | Err(Error::LockTimeout(_))), "{b:?}");
+    assert!(a.is_err() || b.is_err(), "both commits went through");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert_eq!(db.prepared_transactions(), 0);
+    let north = |c: &str| db.read_cell(c, &["North".into(), "Units".into()]).unwrap().as_number().unwrap_or(0.0);
+    let seen = match (a.is_ok(), b.is_ok()) {
+        (true, _) => (1.0, 10.0),
+        (_, true) => (10.0, 1.0),
+        _ => (0.0, 0.0),
+    };
+    assert_eq!((north("Sales"), north("Costs")), seen);
+    run("Sales", "Costs", None).unwrap();
+    run("Costs", "Sales", None).unwrap();
+    // (The second wrote its own cube over the first one's increment.)
+    assert_eq!((north("Sales"), north("Costs")), (11.0, 1.0));
+    assert_eq!(db.prepared_transactions(), 0);
 }
