@@ -124,6 +124,45 @@ fn files_of(path: &std::path::Path) -> Vec<PathBuf> {
     aside
 }
 
+/// When a file of the log was put aside, by its name
+/// (`<stem>-20261215T102030Z-000000000042.ndjson`), in seconds since the
+/// Unix epoch.
+fn put_aside_at(path: &std::path::Path, file: &std::path::Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    let name = file.file_name()?.to_str()?;
+    let stamp = name.strip_prefix(stem)?.strip_prefix('-')?.split('-').next()?.as_bytes();
+    if stamp.len() != 16 || stamp[8] != b'T' || stamp[15] != b'Z' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<u32> {
+        let digits = &stamp[r];
+        digits.iter().all(u8::is_ascii_digit).then(|| digits.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0')))
+    };
+    let (y, m, d) = (i64::from(num(0..4)?), num(4..6)?, num(6..8)?);
+    let (h, min, sec) = (num(9..11)?, num(11..13)?, num(13..15)?);
+    let day = crate::time::days_from_civil(y, m, d);
+    if crate::time::civil_from_days(day) != (y, m, d) || h > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    u64::try_from(day * 86_400 + i64::from(h * 3600 + min * 60 + sec)).ok()
+}
+
+/// Deletes the files of the log put aside more than `keep_days` before
+/// `now` (seconds since the Unix epoch; `keep_days` 0: none), by the time
+/// in their names: a rewrite puts its copies in place of the files, with the
+/// times of new files. Files whose names hold no time are left.
+fn prune_aside(path: &std::path::Path, keep_days: u32, now: u64) {
+    if keep_days == 0 {
+        return;
+    }
+    let keep = u64::from(keep_days) * 86_400;
+    for old in files_of(path).into_iter().filter(|p| p != path) {
+        if put_aside_at(path, &old).is_some_and(|at| now.saturating_sub(at) > keep) {
+            let _ = fs::remove_file(&old);
+        }
+    }
+}
+
 /// The copy a rewrite writes of one of the log's files, beside it.
 fn rewritten_copy(file: &std::path::Path) -> PathBuf {
     file.with_extension("ndjson.rewritten")
@@ -318,15 +357,7 @@ impl<T: Numbered> Log<T> {
             Ok(()) => w.len = 0,
             Err(e) => tracing::warn!(error = %e, "the audit log could not be put aside: it goes on growing"),
         }
-        if self.keeping.keep_days > 0 {
-            let keep = std::time::Duration::from_secs(u64::from(self.keeping.keep_days) * 86_400);
-            for old in files_of(&self.path).into_iter().filter(|p| *p != self.path) {
-                let age = fs::metadata(&old).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-                if age.is_some_and(|a| a > keep) {
-                    let _ = fs::remove_file(&old);
-                }
-            }
-        }
+        prune_aside(&self.path, self.keeping.keep_days, crate::time::now_secs());
     }
 
     /// Copies every file of the log into `dir`, with no entry being written
@@ -698,6 +729,42 @@ mod chain_tests {
         assert_eq!((changed, first), (12, Some(0)));
         assert_eq!(verify(&path), Ok(12));
         assert_eq!(log.read(|e| e.user == "erased").len(), 12);
+    }
+
+    /// Regression (robustness X15): files of the log put aside were deleted
+    /// after `Engine.AuditLogKeepDays` by the time they were last written,
+    /// and a rewrite (ForgetUser) puts new files in their place: those
+    /// outlived the days kept. They go by the time in their names, whatever
+    /// their times; files whose names hold none are left.
+    #[test]
+    fn files_put_aside_are_deleted_by_the_time_in_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let aside = |stamp: &str, id: u32| dir.path().join(format!("{stem}-{stamp}-{id:012}.ndjson"));
+        let now = 1_797_336_000; // 2026-12-15T12:00:00Z
+        let names = [
+            aside("20261114T115959Z", 1),
+            aside("20261114T120001Z", 2),
+            aside("20261215T110000Z", 3),
+            aside("20261131T000000Z", 4),
+            aside("20261114", 5),
+            dir.path().join(format!("{stem}-old.ndjson")),
+            path.clone(),
+        ];
+        for f in &names {
+            fs::write(f, "").unwrap();
+        }
+        // (The newest by name written long ago, the oldest just now.)
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        let file = fs::OpenOptions::new().write(true).open(&names[2]).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(long_ago)).unwrap();
+        drop(file);
+        prune_aside(&path, 31, now);
+        let left: Vec<bool> = names.iter().map(|f| f.exists()).collect();
+        assert_eq!(left, [false, true, true, true, true, true, true]);
+        prune_aside(&path, 0, now + 1_000 * 86_400);
+        assert!(names[1].exists(), "0: kept");
     }
 
     /// Entries rewritten where they lie, across the files the log was put

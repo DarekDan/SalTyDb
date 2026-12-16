@@ -223,14 +223,16 @@ fn check_administrators(registry: &Registry) -> Result<(), String> {
 /// optional human-readable console output.
 fn init_logging(cfg: &Config) -> Result<tracing_appender::non_blocking::WorkerGuard, String> {
     std::fs::create_dir_all(&cfg.logging.directory).map_err(|e| format!("cannot create log directory: {e}"))?;
-    let mut appender = tracing_appender::rolling::RollingFileAppender::builder()
+    let appender = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("saltydb-events.ndjson");
-    // (Today's file and the days before it.)
-    if cfg.logging.keep_days > 0 {
-        appender = appender.max_log_files(cfg.logging.keep_days as usize);
-    }
-    let appender = appender.build(&cfg.logging.directory).map_err(|e| format!("cannot open the event log: {e}"))?;
+        .filename_prefix(saltydb_server::logs::EVENT_LOG_PREFIX)
+        .build(&cfg.logging.directory)
+        .map_err(|e| format!("cannot open the event log: {e}"))?;
+    // (Today's file and the days before it, by the dates in their names:
+    // pruned by the files' times, a file ForgetUser had rewritten was kept
+    // as a new one.)
+    let appender =
+        saltydb_server::logs::PrunedEventLog::new(appender, cfg.logging.directory.clone(), cfg.logging.keep_days);
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let base = cfg.logging.level.clone();
     // One filter for both outputs, which `Loggers` changes while the server runs.
