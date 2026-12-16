@@ -1,6 +1,11 @@
 //! Processes and chores through REST: definitions kept as sent, error logs,
 //! files, debugging, chores' times, documents, message log.
 
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 
 pub fn process(s: &Server, name: &str, prolog: &str) {
@@ -8,7 +13,7 @@ pub fn process(s: &Server, name: &str, prolog: &str) {
 }
 
 pub fn run(s: &Server, name: &str) -> Value {
-    s.ok("POST", &format!("Processes('{name}')/tm1.ExecuteWithReturn?$expand=ErrorLogFile"), json!({}))
+    s.ok("POST", &format!("Processes('{name}')/{SCHEMA_ALIAS}.ExecuteWithReturn?$expand=ErrorLogFile"), json!({}))
 }
 
 /// A definition of every part comes back as it was sent, after a change of
@@ -72,7 +77,7 @@ fn a_clean_run_has_no_log() {
     assert_eq!(r["ErrorLogFile"], Value::Null);
 }
 
-/// `tm1.Execute` tells a run that was aborted or rolled back by its status
+/// `<alias>.Execute` tells a run that was aborted or rolled back by its status
 /// (400 on the reference server).
 #[test]
 fn execute_tells_failures_apart() {
@@ -87,7 +92,7 @@ fn execute_tells_failures_apart() {
         ("NoCube", "CellPutN(1, 'Nope', 'a', 'v');", false),
     ] {
         process(&s, name, code);
-        let a = s.post(&format!("Processes('{name}')/tm1.Execute"), json!({}));
+        let a = s.post(&format!("Processes('{name}')/{SCHEMA_ALIAS}.Execute"), json!({}));
         assert_eq!(a.status < 300, good, "{name}: {} {}", a.status, a.text);
     }
 }
@@ -106,7 +111,7 @@ fn the_number_of_error_logs() {
 fn execute_of_a_process_that_does_not_compile() {
     let s = serve();
     process(&s, "Wrong", "x = ;");
-    assert_eq!(s.post("Processes('Wrong')/tm1.Execute", json!({})).status, 400);
+    assert_eq!(s.post(concat!("Processes('Wrong')/", schema_alias!(), ".Execute"), json!({})).status, 400);
 }
 
 /// A document is written, read by a process, changed and deleted.
@@ -117,7 +122,7 @@ fn a_document_is_a_file_to_a_process() {
     s.ok(
         "POST",
         "Contents('Blobs')/Contents",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "in.csv", "Name": "in.csv" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "in.csv", "Name": "in.csv" }),
     );
     let put_doc = |t: &str| {
         s.send_text(
@@ -147,7 +152,7 @@ fn a_document_stays_in_its_folder() {
     for name in ["../evil", "..\\evil", "a/b", "C:evil", "/evil"] {
         let a = s.post(
             "Contents('Blobs')/Contents",
-            json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": name, "Name": name }),
+            json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": name, "Name": name }),
         );
         let p = s.dir.path().parent().unwrap().join("evil.blb");
         assert!(a.status >= 400 || !p.exists(), "{name}");
@@ -208,7 +213,7 @@ fn a_chore_runs_its_tasks_in_order() {
     s.ok("POST", "Processes", json!({ "Name": "Set", "PrologProcedure": "CellPutN(CellGetN('C','a','v') * 10 + pN, 'C', 'a', 'v');", "Parameters": [{ "Name": "pN", "Value": 0, "Type": "Numeric", "Prompt": "" }] }));
     let task = |i: usize, n: i32| json!({ "Step": i, "Process@odata.bind": "Processes('Set')", "Parameters": [{ "Name": "pN", "Value": n }] });
     s.ok("POST", "Chores", json!({ "Name": "C", "StartTime": "2031-01-01T00:00:00Z", "Frequency": "P1DT00H00M00S", "Tasks": [task(0, 1), task(1, 2), task(2, 3)] }));
-    assert_eq!(s.post("Chores('C')/tm1.Execute", json!({})).status, 204);
+    assert_eq!(s.post(concat!("Chores('C')/", schema_alias!(), ".Execute"), json!({})).status, 204);
     assert_eq!(cell(&s, "a", "v"), 123);
 }
 
@@ -218,7 +223,7 @@ fn a_process_of_letters_beyond_ascii() {
     let s = serve();
     small(&s);
     process(&s, "Žluť", "CellPutS('Ωmega 漢字 🚢', 'C', 'a', 's');");
-    let a = s.post("Processes('%C5%BDlu%C5%A5')/tm1.ExecuteWithReturn", json!({}));
+    let a = s.post(concat!("Processes('%C5%BDlu%C5%A5')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert_eq!(a.body["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{}", a.text);
     assert_eq!(cell(&s, "a", "s"), "Ωmega 漢字 🚢");
 }

@@ -2,6 +2,11 @@
 //! chore runs at its start time and then every `Frequency`; a deactivated one
 //! stops) and process debugging sessions.
 
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,7 +90,7 @@ fn active_chores_run_on_schedule() {
         assert!(Instant::now() < deadline, "the chore did not run twice");
         std::thread::sleep(Duration::from_millis(200));
     }
-    ok(call(&base, "POST", "Chores('Every')/tm1.Deactivate", json!({})));
+    ok(call(&base, "POST", concat!("Chores('Every')/", schema_alias!(), ".Deactivate"), json!({})));
     std::thread::sleep(Duration::from_millis(800));
     let stopped = count(&base);
     std::thread::sleep(Duration::from_millis(2000));
@@ -114,7 +119,7 @@ fn process_debugging_over_rest() {
     let ctx = ok(call(
         &base,
         "POST",
-        &format!("Processes('Main')/tm1.Debug{exp}"),
+        &format!("Processes('Main')/{SCHEMA_ALIAS}.Debug{exp}"),
         json!({ "Parameters": [{ "Name": "pN", "Value": 5 }] }),
     ));
     assert_eq!(
@@ -124,37 +129,37 @@ fn process_debugging_over_rest() {
     assert_eq!((ctx["Status"].as_str(), ctx["CallStack"][0]["LineNumber"].as_u64()), (Some("Paused"), Some(1)));
     let id = ctx["ID"].as_str().unwrap().to_string();
     let p = format!("ProcessDebugContexts('{id}')");
-    let ctx = ok(call(&base, "POST", &format!("{p}/tm1.StepOver{exp}"), json!({})));
+    let ctx = ok(call(&base, "POST", &format!("{p}/{SCHEMA_ALIAS}.StepOver{exp}"), json!({})));
     let vars = ctx["CallStack"][0]["Variables"].as_array().unwrap();
     assert!(vars.iter().any(|v| v["Name"] == "X" && v["Value"] == 5), "{vars:?}");
     let bp = ok(call(
         &base,
         "POST",
         &format!("{p}/Breakpoints"),
-        json!({ "@odata.type": "#ibm.tm1.api.v1.ProcessDebugContextLineBreakpoint", "ID": 1, "Enabled": true, "HitMode": "BreakAlways",
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".ProcessDebugContextLineBreakpoint"), "ID": 1, "Enabled": true, "HitMode": "BreakAlways",
                 "HitCount": 0, "Expression": "", "ProcessName": "Child", "Procedure": "Prolog", "LineNumber": 2 }),
     ));
-    assert_eq!(bp["@odata.type"], "#ibm.tm1.api.v1.ProcessDebugContextLineBreakpoint");
+    assert_eq!(bp["@odata.type"], concat!("#", type_namespace!(), ".ProcessDebugContextLineBreakpoint"));
     ok(call(
         &base,
         "POST",
         &format!("{p}/Breakpoints"),
-        json!({ "@odata.type": "#ibm.tm1.api.v1.ProcessDebugContextDataBreakpoint", "ID": 2, "Enabled": true, "HitMode": "BreakAlways",
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".ProcessDebugContextDataBreakpoint"), "ID": 2, "Enabled": true, "HitMode": "BreakAlways",
                 "HitCount": 0, "Expression": "", "VariableName": "y" }),
     ));
-    let ctx = ok(call(&base, "POST", &format!("{p}/tm1.Continue{exp}"), json!({})));
+    let ctx = ok(call(&base, "POST", &format!("{p}/{SCHEMA_ALIAS}.Continue{exp}"), json!({})));
     assert_eq!(ctx["CurrentBreakpoint"]["ID"], 1);
     assert_eq!(ctx["CallStack"].as_array().unwrap().len(), 2, "child frame on top of the caller's");
     assert_eq!(ctx["CallStack"][0]["Process"]["Name"], "Child");
-    let ctx = ok(call(&base, "POST", &format!("{p}/tm1.Continue{exp}"), json!({})));
+    let ctx = ok(call(&base, "POST", &format!("{p}/{SCHEMA_ALIAS}.Continue{exp}"), json!({})));
     assert_eq!(
         (ctx["CurrentBreakpoint"]["ID"].as_u64(), ctx["CallStack"][0]["Procedure"].as_str()),
         (Some(2), Some("Epilog"))
     );
-    let ctx = ok(call(&base, "POST", &format!("{p}/tm1.Continue{exp}"), json!({})));
+    let ctx = ok(call(&base, "POST", &format!("{p}/{SCHEMA_ALIAS}.Continue{exp}"), json!({})));
     assert_eq!(ctx["Status"], "Complete");
     assert_eq!(ctx["Result"]["ProcessExecuteStatusCode"], "CompletedSuccessfully");
-    let (status, _) = call(&base, "POST", &format!("{p}/tm1.Continue"), json!({}));
+    let (status, _) = call(&base, "POST", &format!("{p}/{SCHEMA_ALIAS}.Continue"), json!({}));
     assert_eq!(status, 400, "a completed run cannot continue");
     let list = ok(call(&base, "GET", &format!("{p}/Breakpoints"), json!({})));
     assert_eq!(list["value"].as_array().unwrap().len(), 2);
@@ -196,7 +201,9 @@ fn cancel_a_running_process() {
         json!({ "Name": "Spin", "PrologProcedure": "CellPutN(7, 'C', 'n', 'v');\r\ni = 0;\r\nWHILE(i < 1000000000);\r\n i = i + 1;\r\nEND;\r\n" }),
     ));
     let b = base.clone();
-    let running = std::thread::spawn(move || call(&b, "POST", "Processes('Spin')/tm1.ExecuteWithReturn", json!({})));
+    let running = std::thread::spawn(move || {
+        call(&b, "POST", concat!("Processes('Spin')/", schema_alias!(), ".ExecuteWithReturn"), json!({}))
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     let id = loop {
         let (_, list) = call(&base, "GET", "Threads", json!({}));
@@ -213,7 +220,7 @@ fn cancel_a_running_process() {
         assert!(Instant::now() < deadline, "the process never showed up in Threads");
         std::thread::sleep(Duration::from_millis(50));
     };
-    let (status, _) = call(&base, "POST", &format!("Threads({id})/tm1.CancelOperation"), json!({}));
+    let (status, _) = call(&base, "POST", &format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"), json!({}));
     assert_eq!(status, 204);
     let (status, body) = running.join().unwrap();
     assert_eq!((status, body["error"]["code"].as_str()), (500, Some("174")));
@@ -223,7 +230,7 @@ fn cancel_a_running_process() {
         !list["value"].as_array().unwrap().iter().any(|t| t["ID"].as_u64() == Some(id)),
         "finished work leaves the list"
     );
-    let (status, _) = call(&base, "POST", "Threads(999999)/tm1.CancelOperation", json!({}));
+    let (status, _) = call(&base, "POST", concat!("Threads(999999)/", schema_alias!(), ".CancelOperation"), json!({}));
     assert_eq!(status, 404);
 }
 
@@ -251,7 +258,7 @@ END;
         json!({ "Name": "Starter", "PrologProcedure": "RunProcess('Spin');
 " }),
     ));
-    ok(call(&base, "POST", "Processes('Starter')/tm1.ExecuteWithReturn", json!({})));
+    ok(call(&base, "POST", concat!("Processes('Starter')/", schema_alias!(), ".ExecuteWithReturn"), json!({})));
     let listed = |base: &str| {
         let (_, list) = call(base, "GET", "Threads", json!({}));
         list["value"]
@@ -269,7 +276,7 @@ END;
         assert!(Instant::now() < deadline, "the started process never showed up in Threads");
         std::thread::sleep(Duration::from_millis(20));
     };
-    let (status, _) = call(&base, "POST", &format!("Threads({id})/tm1.CancelOperation"), json!({}));
+    let (status, _) = call(&base, "POST", &format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"), json!({}));
     assert_eq!(status, 204);
     let deadline = Instant::now() + Duration::from_secs(10);
     while listed(&base).is_some() {
@@ -325,7 +332,10 @@ fn sessions_by_number() {
     // This very request is the session's running thread.
     assert!(mine["Threads"][0]["Function"].as_str().unwrap().starts_with("GET /api/v1/Sessions"), "{mine}");
     assert!(!list.to_string().contains(cookie.split('=').nth(1).unwrap()), "cookies are never listed");
-    let r = http::post(&format!("{base}/Sessions({number})/tm1.Close")).header("Cookie", &cookie).send("{}").unwrap();
+    let r = http::post(&format!("{base}/Sessions({number})/{SCHEMA_ALIAS}.Close"))
+        .header("Cookie", &cookie)
+        .send("{}")
+        .unwrap();
     assert_eq!(r.status(), 204);
     assert_eq!(get("ActiveSession").0, 401, "a closed session's cookie no longer works");
 }

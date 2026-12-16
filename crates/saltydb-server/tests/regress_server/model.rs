@@ -2,6 +2,11 @@
 //! requests that fail, copies, sort settings, drill-through, picklists,
 //! locks, rules, bulk additions.
 
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::runs::{process, run};
 use crate::*;
 
@@ -30,8 +35,8 @@ fn views_that_cannot_be_are_refused() {
     small(&s);
     s.ok("POST", "Cubes", cube("D", &["A", "M"]));
     let entry = |d: &str, e: &str| json!({ "Subset": { "Hierarchy@odata.bind": format!("Dimensions('{d}')/Hierarchies('{d}')"), "Elements@odata.bind": [format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('{e}')")] } });
-    let native = |columns: Vec<Value>, rows: Vec<Value>| json!({ "@odata.type": "#ibm.tm1.api.v1.NativeView", "Name": "N", "Columns": columns, "Rows": rows, "Titles": [] });
-    let query = |q: &str| json!({ "@odata.type": "#ibm.tm1.api.v1.MDXView", "Name": "Q", "MDX": q });
+    let native = |columns: Vec<Value>, rows: Vec<Value>| json!({ "@odata.type": concat!("#", type_namespace!(), ".NativeView"), "Name": "N", "Columns": columns, "Rows": rows, "Titles": [] });
+    let query = |q: &str| json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "Q", "MDX": q });
     let (a, m) = (|| entry("A", "a"), || entry("M", "v"));
     for views in ["Cubes('C')/Views", "Cubes('C')/PrivateViews"] {
         for (body, code) in [
@@ -49,8 +54,10 @@ fn views_that_cannot_be_are_refused() {
         }
         s.ok("POST", views, native(vec![m()], vec![a()]));
         s.ok("POST", views, query("SELECT {[A].[A].[nope]} ON 0 FROM [c]"));
-        let r =
-            s.patch(&format!("{views}('Q')"), json!({ "@odata.type": "#ibm.tm1.api.v1.MDXView", "MDX": "SELECT {" }));
+        let r = s.patch(
+            &format!("{views}('Q')"),
+            json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "MDX": "SELECT {" }),
+        );
         assert_eq!((r.status, &r.body["error"]["code"]), (400, &json!("248")), "{}", r.text);
         assert!(s.get(&format!("{views}('Q')")).body["MDX"].as_str().unwrap().contains("nope"));
     }
@@ -68,7 +75,10 @@ fn a_thousand_elements_in_one_request() {
     assert_eq!(s.get(&format!("{H}/Elements/$count")).text, "1001");
     assert_eq!(s.get(&format!("{H}/Edges/$count")).text, "1000");
     let updates: Vec<Value> = (0..1000).map(|i| json!({ "Tuple": [format!("e{i}"), "v"], "Value": 1 })).collect();
-    assert_eq!(s.post("Cubes('C')/tm1.UpdateCells", json!({ "Updates": updates })).status, 204);
+    assert_eq!(
+        s.post(concat!("Cubes('C')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates })).status,
+        204
+    );
     // 333 x 1 + 333 x 2
     assert_eq!(cell(&s, "T", "v"), 999);
 }
@@ -82,16 +92,16 @@ fn a_copied_dimension_is_its_own() {
     s.ok("POST", &format!("{H}/ElementAttributes"), json!({ "Name": "Col", "Type": "String" }));
     s.ok(
         "POST",
-        "Cubes('}ElementAttributes_A')/tm1.Update",
+        concat!("Cubes('}ElementAttributes_A')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["a", "Col"] }], "Value": "red" }),
     );
-    let a = s.post("Dimensions('A')/tm1.SaveAs", json!({ "Name": "B" }));
+    let a = s.post(concat!("Dimensions('A')/", schema_alias!(), ".SaveAs"), json!({ "Name": "B" }));
     assert_eq!(a.status, 201, "{}", a.text);
     let b = "Dimensions('B')/Hierarchies('B')";
     assert_eq!(s.get(&format!("{b}/Elements('a')?$select=Attributes/Col")).body["Attributes"]["Col"], "red");
     assert_eq!(s.delete(&format!("{b}/Elements('a')")).status, 204);
     assert_eq!(s.get(&format!("{H}/Elements('a')?$select=Attributes/Col")).body["Attributes"]["Col"], "red");
-    assert!(s.post("Dimensions('A')/tm1.SaveAs", json!({ "Name": "B" })).status >= 400);
+    assert!(s.post(concat!("Dimensions('A')/", schema_alias!(), ".SaveAs"), json!({ "Name": "B" })).status >= 400);
 }
 
 /// `SetComponent` moves a weight, adds a component, and refuses a circle.
@@ -102,7 +112,7 @@ fn set_component_adds_and_reweights() {
     put(&s, "a", "v", 10);
     let set = |p: &str, c: &str, w: f64| {
         s.post(
-            &format!("{H}/Elements('{p}')/tm1.SetComponent"),
+            &format!("{H}/Elements('{p}')/{SCHEMA_ALIAS}.SetComponent"),
             json!({ "Element@odata.bind": format!("{H}/Elements('{c}')"), "Weight": w }),
         )
     };
@@ -124,7 +134,7 @@ fn set_element_shares_a_leaf() {
     s.ok("POST", "Dimensions('A')/Hierarchies", hierarchy("Alt", "X:C a", "X>a"));
     put(&s, "b", "v", 4);
     let a = s.post(
-        "Dimensions('A')/Hierarchies('Alt')/tm1.SetElement",
+        concat!("Dimensions('A')/Hierarchies('Alt')/", schema_alias!(), ".SetElement"),
         json!({ "Element@odata.bind": format!("{H}/Elements('b')") }),
     );
     assert_eq!(a.status, 204, "{}", a.text);
@@ -140,7 +150,7 @@ fn a_picklist_follows_its_subset() {
     s.ok("POST", "Dimensions('M')/Hierarchies('M')/ElementAttributes", json!({ "Name": "Picklist", "Type": "String" }));
     s.ok(
         "POST",
-        "Cubes('}ElementAttributes_M')/tm1.Update",
+        concat!("Cubes('}ElementAttributes_M')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["s", "Picklist"] }], "Value": "subset:A:Pick" }),
     );
     let list = || {
@@ -164,7 +174,7 @@ fn a_trace_says_how_a_cell_gets_its_value() {
     put(&s, "a", "v", 2);
     s.ok("PATCH", "Cubes('C')", json!({ "Rules": "['w'] = N: ['v'] * 3;" }));
     let trace = |a: &str, m: &str| {
-        s.ok("POST", "Cubes('C')/tm1.TraceCellCalculation", json!({ "Tuple@odata.bind": [format!("{H}/Elements('{a}')"), format!("Dimensions('M')/Hierarchies('M')/Elements('{m}')")] }))
+        s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".TraceCellCalculation"), json!({ "Tuple@odata.bind": [format!("{H}/Elements('{a}')"), format!("Dimensions('M')/Hierarchies('M')/Elements('{m}')")] }))
     };
     let (t, u, w) = (trace("a", "v"), trace("Tot", "v"), trace("a", "w"));
     assert_eq!((&t["Type"], &t["Value"]), (&json!("Simple"), &json!(2)));
@@ -178,9 +188,9 @@ fn a_trace_says_how_a_cell_gets_its_value() {
 fn a_locked_cube_is_unchanged() {
     let s = serve();
     small(&s);
-    assert_eq!(s.post("Cubes('C')/tm1.Lock", json!({})).status, 204);
-    assert!(s.post("Cubes('C')/tm1.Update", update("a", "v", 1)).status >= 400);
-    assert_eq!(s.post("Cubes('C')/tm1.Unlock", json!({})).status, 204);
+    assert_eq!(s.post(concat!("Cubes('C')/", schema_alias!(), ".Lock"), json!({})).status, 204);
+    assert!(s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 1)).status >= 400);
+    assert_eq!(s.post(concat!("Cubes('C')/", schema_alias!(), ".Unlock"), json!({})).status, 204);
     put(&s, "a", "v", 1);
     assert_eq!(cell(&s, "a", "v"), 1);
 }
@@ -223,7 +233,7 @@ fn an_unknown_language_gives_the_plain_attribute() {
     s.ok("POST", &format!("{H}/ElementAttributes"), json!({ "Name": "Caption", "Type": "Alias" }));
     s.ok(
         "POST",
-        "Cubes('}ElementAttributes_A')/tm1.Update",
+        concat!("Cubes('}ElementAttributes_A')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["a", "Caption"] }], "Value": "First" }),
     );
     let a = s.send(
@@ -262,8 +272,16 @@ fn values_that_are_no_plain_numbers() {
     let at =
         json!(["Dimensions('A')/Hierarchies('A')/Elements('a')", "Dimensions('M')/Hierarchies('M')/Elements('v')"]);
     let write = |value: Value| {
-        s.ok("POST", "Cubes('C')/tm1.Update", json!({ "Cells": [{ "Tuple@odata.bind": at }], "Value": 9 }));
-        s.post("Cubes('C')/tm1.Update", json!({ "Cells": [{ "Tuple@odata.bind": at }], "Value": value })).status
+        s.ok(
+            "POST",
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple@odata.bind": at }], "Value": 9 }),
+        );
+        s.post(
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple@odata.bind": at }], "Value": value }),
+        )
+        .status
     };
     for (value, status, expect) in [
         (Value::Null, 204, Value::Null),
@@ -277,9 +295,16 @@ fn values_that_are_no_plain_numbers() {
         assert_eq!((write(value.clone()), cell(&s, "a", "v")), (status, expect), "{value}");
     }
     // A change without a value is none.
-    assert_eq!(s.post("Cubes('C')/tm1.UpdateCells", json!({ "Updates": [{ "Tuple@odata.bind": at }] })).status, 400);
+    assert_eq!(
+        s.post(
+            concat!("Cubes('C')/", schema_alias!(), ".UpdateCells"),
+            json!({ "Updates": [{ "Tuple@odata.bind": at }] })
+        )
+        .status,
+        400
+    );
     let cleared = json!({ "Updates": [{ "Tuple@odata.bind": at, "Value": null }] });
-    assert_eq!(s.post("Cubes('C')/tm1.UpdateCells", cleared).status, 204);
+    assert_eq!(s.post(concat!("Cubes('C')/", schema_alias!(), ".UpdateCells"), cleared).status, 204);
     assert_eq!(cell(&s, "a", "v"), Value::Null);
 }
 
@@ -300,7 +325,11 @@ fn values_out_of_a_picklist() {
     let at =
         json!(["Dimensions('A')/Hierarchies('A')/Elements('a')", "Dimensions('M')/Hierarchies('M')/Elements('v')"]);
     let write = |value: Value| {
-        s.post("Cubes('C')/tm1.Update", json!({ "Cells": [{ "Tuple@odata.bind": at }], "Value": value })).status
+        s.post(
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple@odata.bind": at }], "Value": value }),
+        )
+        .status
     };
     assert_eq!((write(json!(8)), cell(&s, "a", "v")), (400, json!(7)));
     assert_eq!((write(json!(1)), cell(&s, "a", "v")), (204, json!(1)));
@@ -311,8 +340,10 @@ fn values_out_of_a_picklist() {
     let cs = s.post("ExecuteMDX", json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])" }));
     assert_eq!(cs.status, 201);
     let id = cs.body["ID"].as_str().unwrap().to_string();
-    let refused =
-        s.post(&format!("Cellsets('{id}')/tm1.UpdateCells"), json!({ "Updates": [{ "Ordinal": 0, "Value": 8 }] }));
+    let refused = s.post(
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
+        json!({ "Updates": [{ "Ordinal": 0, "Value": 8 }] }),
+    );
     assert_eq!(refused.status, 400);
     assert_eq!(refused.body["error"]["code"], "278");
     assert_eq!(refused.body["error"]["message"], "ValueNotInPickList");
@@ -343,7 +374,7 @@ fn rules_given_to_be_checked() {
     let s = serve();
     small(&s);
     let errors = |body: Value| {
-        let a = s.ok("POST", "Cubes('C')/tm1.CheckRules", body);
+        let a = s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".CheckRules"), body);
         a["value"].as_array().unwrap().len()
     };
     assert_eq!(errors(json!({ "Rules": "['v'] = N: nope;" })), 1);

@@ -1,6 +1,10 @@
 //! Malformed, huge, deeply nested and odd requests: each is refused (or
 //! taken) without a panic, and the server answers as before afterwards.
 
+use saltydb_core::name_prefix;
+use saltydb_server::sandbox_header;
+use saltydb_server::schema_alias;
+
 use crate::*;
 
 fn srv() -> Arc<Server> {
@@ -40,7 +44,7 @@ fn json_array_body() {
 #[test]
 fn json_string_body() {
     let s = srv();
-    refused(&s, "POST", "Cubes('C')/tm1.Update", b(r#""abc""#));
+    refused(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), b(r#""abc""#));
 }
 
 #[test]
@@ -65,7 +69,7 @@ fn json_duplicate_keys() {
 fn json_nested_arrays_100k_deep() {
     let s = srv();
     let body = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
-    refused(&s, "POST", "Cubes('C')/tm1.Update", Some(body));
+    refused(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), Some(body));
 }
 
 #[test]
@@ -82,7 +86,7 @@ fn json_nested_value_inside_a_cell_write() {
     refused(
         &s,
         "POST",
-        "Cubes('C')/tm1.Update",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
         Some(format!(r#"{{"Cells":[{{"Tuple":["a","v"]}}],"Value":{deep}}}"#)),
     );
 }
@@ -125,7 +129,12 @@ fn json_invalid_utf8_bytes() {
 #[test]
 fn value_overflowing_number() {
     let s = srv();
-    endured(&s, "POST", "Cubes('C')/tm1.Update", b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":1e999}"#));
+    endured(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":1e999}"#),
+    );
     let v = cell(&s, "a", "v");
     assert!(v.is_number() || v.is_null(), "{v}");
 }
@@ -136,7 +145,7 @@ fn value_huge_integer() {
     endured(
         &s,
         "POST",
-        "Cubes('C')/tm1.Update",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
         b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":123456789012345678901234567890123456789012345678901234567890}"#),
     );
     let _ = cell(&s, "a", "v");
@@ -145,25 +154,45 @@ fn value_huge_integer() {
 #[test]
 fn value_nan_literal_is_refused() {
     let s = srv();
-    refused(&s, "POST", "Cubes('C')/tm1.Update", b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":NaN}"#));
+    refused(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":NaN}"#),
+    );
 }
 
 #[test]
 fn value_as_object_is_refused() {
     let s = srv();
-    refused(&s, "POST", "Cubes('C')/tm1.Update", b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":{"x":1}}"#));
+    refused(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":{"x":1}}"#),
+    );
 }
 
 #[test]
 fn value_as_array_is_refused() {
     let s = srv();
-    refused(&s, "POST", "Cubes('C')/tm1.Update", b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":[1,2]}"#));
+    refused(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":[1,2]}"#),
+    );
 }
 
 #[test]
 fn value_as_bool() {
     let s = srv();
-    endured(&s, "POST", "Cubes('C')/tm1.Update", b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":true}"#));
+    endured(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        b(r#"{"Cells":[{"Tuple":["a","v"]}],"Value":true}"#),
+    );
 }
 
 #[test]
@@ -173,7 +202,7 @@ fn value_megabyte_text_into_a_numeric_cell() {
     endured(
         &s,
         "POST",
-        "Cubes('C')/tm1.Update",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
         Some(json!({ "Cells": [{ "Tuple": ["a", "v"] }], "Value": big }).to_string()),
     );
 }
@@ -184,7 +213,7 @@ fn value_longest_text_survives_restart_and_longer_is_refused() {
     // (5 bytes a repeat: 13107 of them fill the 65535 bytes a text cell holds.)
     let big: String = "é漢".repeat(13_107);
     put(&s, "a", "s", big.clone());
-    let a = s.post("Cubes('C')/tm1.Update", update("b", "s", "é漢".repeat(200_000)));
+    let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update("b", "s", "é漢".repeat(200_000)));
     assert_eq!(a.status, 400, "{}", a.text);
     let s = s.restart();
     assert_eq!(cell(&s, "a", "s"), json!(big));
@@ -222,7 +251,7 @@ fn tuple_too_short() {
     refused(
         &s,
         "POST",
-        "Cubes('C')/tm1.Update",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
         Some(json!({ "Cells": [{ "Tuple": ["a"] }], "Value": 1 }).to_string()),
     );
 }
@@ -233,7 +262,7 @@ fn tuple_too_long() {
     refused(
         &s,
         "POST",
-        "Cubes('C')/tm1.Update",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
         Some(json!({ "Cells": [{ "Tuple": ["a", "v", "v"] }], "Value": 1 }).to_string()),
     );
 }
@@ -241,33 +270,43 @@ fn tuple_too_long() {
 #[test]
 fn tuple_of_an_unknown_element() {
     let s = srv();
-    refused(&s, "POST", "Cubes('C')/tm1.Update", Some(update("ghost", "v", 1).to_string()));
+    refused(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), Some(update("ghost", "v", 1).to_string()));
 }
 
 #[test]
 fn tuple_of_empty_names() {
     let s = srv();
-    refused(&s, "POST", "Cubes('C')/tm1.Update", Some(update("", "", 1).to_string()));
+    refused(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), Some(update("", "", 1).to_string()));
 }
 
 #[test]
 fn update_without_cells() {
     let s = srv();
-    endured(&s, "POST", "Cubes('C')/tm1.Update", Some(json!({ "Cells": [], "Value": 1 }).to_string()));
-    endured(&s, "POST", "Cubes('C')/tm1.Update", Some(json!({ "Value": 1 }).to_string()));
+    endured(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        Some(json!({ "Cells": [], "Value": 1 }).to_string()),
+    );
+    endured(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), Some(json!({ "Value": 1 }).to_string()));
 }
 
 #[test]
 fn update_cells_empty() {
     let s = srv();
-    endured(&s, "POST", "Cubes('C')/tm1.UpdateCells", Some(json!({ "Updates": [] }).to_string()));
+    endured(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".UpdateCells"),
+        Some(json!({ "Updates": [] }).to_string()),
+    );
 }
 
 #[test]
 fn update_cells_with_one_bad_cell_writes_none() {
     let s = small_server();
     let a = s.post(
-        "Cubes('C')/tm1.UpdateCells",
+        concat!("Cubes('C')/", schema_alias!(), ".UpdateCells"),
         json!({ "Updates": [
             { "Tuple@odata.bind": bind(&[("A", "a"), ("M", "v")]), "Value": 5 },
             { "Tuple@odata.bind": bind(&[("A", "ghost"), ("M", "v")]), "Value": 6 },
@@ -300,7 +339,7 @@ fn update_cells_fifty_thousand_in_one_request() {
         }
     }
     let body = json!({ "Updates": updates }).to_string();
-    let a = raw(&s, "POST", "Cubes('Big')/tm1.UpdateCells", Some(body));
+    let a = raw(&s, "POST", concat!("Cubes('Big')/", schema_alias!(), ".UpdateCells"), Some(body));
     assert!(a.status < 300, "{}", a.text);
     let v = values(&s, "SELECT {[R].[R].[All]} ON 0 FROM [Big] WHERE ([K].[K].[k7])");
     assert_eq!(v, vec![json!(1000)]);
@@ -313,7 +352,12 @@ fn spread_codes_that_make_no_sense() {
     put(&s, "b", "v", 2);
     let s = Arc::new(s);
     for code in ["P", "PX", "R-1", "S1e308", "P1e999", "GR", "~", "P 5 5", "LS*0", "RP%", "C", "P-0", "PNaN"] {
-        endured(&s, "POST", "Cubes('C')/tm1.Update", Some(update("Tot", "v", code).to_string()));
+        endured(
+            &s,
+            "POST",
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+            Some(update("Tot", "v", code).to_string()),
+        );
     }
     let tot = num(&s, "Tot", "v");
     assert!(tot.is_finite(), "{tot}");
@@ -394,7 +438,11 @@ fn element_names_with_mdx_brackets_are_queried() {
     s.ok("POST", "Dimensions", json!({ "Name": "B", "Hierarchies": [{ "Name": "B", "Elements": [{ "Name": "x]y" }, { "Name": "[z" }, { "Name": "q.r" }] }] }));
     s.ok("POST", "Dimensions", dimension("M", "v", ""));
     s.ok("POST", "Cubes", cube("Br", &["B", "M"]));
-    s.ok("POST", "Cubes('Br')/tm1.Update", json!({ "Cells": [{ "Tuple": ["x]y", "v"] }], "Value": 3 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('Br')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["x]y", "v"] }], "Value": 3 }),
+    );
     assert_eq!(values(&s, "SELECT {[B].[B].[x]]y]} ON 0 FROM [Br] WHERE ([M].[M].[v])"), vec![json!(3)]);
     let a = s.post("ExecuteMDX", json!({ "MDX": "SELECT {[B].[B].[x]y]} ON 0 FROM [Br]" }));
     assert_ne!(a.status, 0);
@@ -418,7 +466,10 @@ fn cube_of_the_same_dimension_twice() {
     let s = srv();
     endured(&s, "POST", "Cubes", Some(cube("Twice", &["A", "A"]).to_string()));
     if s.get("Cubes('Twice')").status == 200 {
-        let a = s.post("Cubes('Twice')/tm1.Update", json!({ "Cells": [{ "Tuple": ["a", "b"] }], "Value": 1 }));
+        let a = s.post(
+            concat!("Cubes('Twice')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple": ["a", "b"] }], "Value": 1 }),
+        );
         survived(&s, &a, "a write to a cube of one dimension twice");
     }
 }
@@ -443,7 +494,11 @@ fn cube_of_sixty_four_dimensions() {
     survived(&s, &a, "a wide cube");
     if a.status == 201 {
         let tuple: Vec<&str> = (0..64).map(|i| if i % 2 == 0 { "x" } else { "y" }).collect();
-        s.ok("POST", "Cubes('Wide')/tm1.Update", json!({ "Cells": [{ "Tuple": tuple }], "Value": 2 }));
+        s.ok(
+            "POST",
+            concat!("Cubes('Wide')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple": tuple }], "Value": 2 }),
+        );
         let where_: Vec<String> = (1..64).map(|i| format!("[D{i}].[D{i}].[T]")).collect();
         let q = format!("SELECT {{[D0].[D0].[T]}} ON 0 FROM [Wide] WHERE ({})", where_.join(","));
         let v = timed(&s, 60, "a total over 64 dimensions", move |s| values(s, &q));
@@ -528,7 +583,11 @@ fn hierarchy_chain_five_thousand_levels_deep() {
     );
     s.ok("POST", "Dimensions", dimension("M", "v", ""));
     s.ok("POST", "Cubes", cube("DeepC", &["Deep", "M"]));
-    s.ok("POST", "Cubes('DeepC')/tm1.Update", json!({ "Cells": [{ "Tuple": ["leaf", "v"] }], "Value": 7 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('DeepC')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["leaf", "v"] }], "Value": 7 }),
+    );
     let q = format!("SELECT {{[Deep].[Deep].[L{}]}} ON 0 FROM [DeepC] WHERE ([M].[M].[v])", n - 1);
     let v = timed(&s, 60, "a total 5000 levels up", move |s| values(s, &q));
     assert_eq!(v, vec![json!(7)]);
@@ -537,7 +596,7 @@ fn hierarchy_chain_five_thousand_levels_deep() {
     for (p, q) in [
         (
             "ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
-            "{TM1SUBSETALL([Deep].[Deep])}".to_string(),
+            concat!("{", name_prefix!(), "SUBSETALL([Deep].[Deep])}").to_string(),
         ),
         (
             "ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
@@ -545,7 +604,7 @@ fn hierarchy_chain_five_thousand_levels_deep() {
         ),
         (
             "ExecuteMDX?$expand=Cells($select=Value)",
-            "SELECT {TM1SUBSETALL([Deep].[Deep])} ON 0 FROM [DeepC]".to_string(),
+            concat!("SELECT {", name_prefix!(), "SUBSETALL([Deep].[Deep])} ON 0 FROM [DeepC]").to_string(),
         ),
     ] {
         let body = json!({ "MDX": q }).to_string();
@@ -567,7 +626,11 @@ fn hierarchy_one_parent_of_a_hundred_thousand_children() {
     assert_eq!(a.status, 201, "{}", a.text);
     s.ok("POST", "Dimensions", dimension("M", "v", ""));
     s.ok("POST", "Cubes", cube("FlatC", &["Flat", "M"]));
-    s.ok("POST", "Cubes('FlatC')/tm1.Update", json!({ "Cells": [{ "Tuple": ["c99999", "v"] }], "Value": 1 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('FlatC')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["c99999", "v"] }], "Value": 1 }),
+    );
     assert_eq!(values(&s, "SELECT {[Flat].[Flat].[P]} ON 0 FROM [FlatC] WHERE ([M].[M].[v])"), vec![json!(1)]);
 }
 
@@ -678,7 +741,12 @@ fn unknown_http_method() {
 fn sandbox_header_naming_no_sandbox() {
     let s = srv();
     let a = timed(&s, 30, "unknown sandbox", |s| {
-        s.send("POST", "Cubes('C')/tm1.Update", &[("TM1-Sandbox", "NoSuchBox")], &update("a", "v", 1))
+        s.send(
+            "POST",
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+            &[(sandbox_header!(), "NoSuchBox")],
+            &update("a", "v", 1),
+        )
     });
     survived(&s, &a, "an unknown sandbox");
     assert!(a.status >= 400, "{}", a.text);
@@ -700,7 +768,7 @@ fn text_plain_content_type() {
     let a = timed(&s, 30, "text/plain", |s| {
         s.send_text(
             "POST",
-            "Cubes('C')/tm1.Update",
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
             &[("Content-Type", "text/plain")],
             Some(&update("a", "v", 1).to_string()),
         )
@@ -714,7 +782,7 @@ fn gzip_encoding_of_a_body_not_gzipped() {
     let a = timed(&s, 30, "bad gzip", |s| {
         s.send_text(
             "POST",
-            "Cubes('C')/tm1.Update",
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
             &[("Content-Encoding", "gzip")],
             Some(&update("a", "v", 1).to_string()),
         )
@@ -760,7 +828,7 @@ fn batch_inside_a_batch() {
 fn batch_of_two_thousand_parts() {
     let s = srv();
     let parts: Vec<Value> = (0..2000)
-        .map(|i| json!({ "id": i.to_string(), "method": "POST", "url": "Cubes('C')/tm1.Update", "headers": { "Content-Type": "application/json" }, "body": update(if i % 2 == 0 { "a" } else { "b" }, "v", i) }))
+        .map(|i| json!({ "id": i.to_string(), "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update"), "headers": { "Content-Type": "application/json" }, "body": update(if i % 2 == 0 { "a" } else { "b" }, "v", i) }))
         .collect();
     let a = endured(&s, "POST", "$batch", Some(json!({ "requests": parts }).to_string()));
     if a.status == 200 {

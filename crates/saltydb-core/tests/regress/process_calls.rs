@@ -3,6 +3,10 @@
 //! server made of it (`process_calls.json`, read from it call by call). Every
 //! run is rolled back, so that each call finds what the first found.
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 use saltydb_core::Op;
 use saltydb_ti::{self as ti, ParamValue, Parameter, Process, Status, VarKind};
 
@@ -188,12 +192,12 @@ fn views_of_many_cells_are_zeroed_out_and_read() {
     let whole = [1, 150, 300].map(|j| (45_150_000 + 300 * j) as f64);
     assert_eq!(columns("big"), whole);
     let leaves = |cube: &str| {
-        format!("SELECT {{TM1FILTERBYLEVEL(TM1SUBSETALL([bA]), 0)}} ON 0, {{TM1SUBSETALL([bB])}} ON 1 FROM [{cube}]")
+        format!("SELECT {{{NAME_PREFIX}FILTERBYLEVEL({NAME_PREFIX}SUBSETALL([bA]), 0)}} ON 0, {{{NAME_PREFIX}SUBSETALL([bB])}} ON 1 FROM [{cube}]")
     };
     // Read as a source: 90,000 records, each cell once.
     let mut p = Process::new("Reader");
     p.data_source = ti::DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), ti::SourceValue::Text("big".into())),
             ("view".into(), ti::SourceValue::Text("src".into())),

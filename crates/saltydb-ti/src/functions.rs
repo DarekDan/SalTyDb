@@ -33,7 +33,7 @@ pub struct Spec {
 }
 
 macro_rules! builtins {
-    ($( $op:ident $name:literal $args:expr => $ret:expr; )*) => {
+    ($( $op:ident $name:tt $args:expr => $ret:expr; )*) => {
         /// What a function does.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Builtin { Pure, $( $op, )* }
@@ -335,7 +335,7 @@ builtins! {
     // The sandbox the run's cell functions work in ('' is the base data)
     ServerActiveSandboxSet "ServerActiveSandboxSet" Fixed(&[S]) => VOID;
     ServerActiveSandboxGet "ServerActiveSandboxGet" Fixed(&[]) => STR;
-    ClientUser "TM1User" Fixed(&[]) => STR;
+    ClientUser { crate::compat::CLIENT_USER } Fixed(&[]) => STR;
     // The run's cell functions use the active sandbox only while this is 1.
     GetUseActiveSandboxProperty "GetUseActiveSandboxProperty" Fixed(&[]) => NUM;
     SetUseActiveSandboxProperty "SetUseActiveSandboxProperty" Fixed(&[N]) => VOID;

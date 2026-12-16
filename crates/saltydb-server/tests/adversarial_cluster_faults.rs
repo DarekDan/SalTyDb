@@ -20,6 +20,11 @@
 //! nodes agree which), and nothing else is an answer to a well-formed
 //! write while nodes fail.
 
+use saltydb_server::schema_alias;
+
+use saltydb_core::compat::NAME_PREFIX;
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::free_port;
 use saltydb_server::testkit::http::{self, Answered};
 use std::io::{Read, Write};
@@ -303,7 +308,7 @@ impl Node {
     /// The `Sales` of every leaf of Region, in the order of the leaves.
     fn leaves(&self, cube: &str) -> Option<Vec<Value>> {
         self.try_mdx(&format!(
-            "SELECT {{TM1FILTERBYLEVEL(TM1SUBSETALL([Region].[Region]), 0)}} ON 0 FROM [{cube}] WHERE ([Measure].[Measure].[Sales])"
+            "SELECT {{{NAME_PREFIX}FILTERBYLEVEL({NAME_PREFIX}SUBSETALL([Region].[Region]), 0)}} ON 0 FROM [{cube}] WHERE ([Measure].[Measure].[Sales])"
         ))
     }
 
@@ -320,7 +325,7 @@ impl Node {
     }
 
     fn write(&self, cube: &str, region: &str, m: &str, v: f64) -> (u16, Value) {
-        self.call("POST", &format!("/Cubes('{cube}')/tm1.Update"), Some(update(region, m, json!(v))))
+        self.call("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), Some(update(region, m, json!(v))))
     }
 
     /// The node's view of the cluster.
@@ -342,7 +347,7 @@ impl Node {
     fn run(&self, process: &str, params: Value) -> Told {
         let (s, b) = self.call(
             "POST",
-            &format!("/Processes('{process}')/tm1.ExecuteWithReturn"),
+            &format!("/Processes('{process}')/{SCHEMA_ALIAS}.ExecuteWithReturn"),
             Some(json!({ "Parameters": params })),
         );
         match (s, b["ProcessExecuteStatusCode"].as_str()) {
@@ -874,7 +879,7 @@ impl Ledger {
             let n = fleet.n(via[s % via.len()]);
             n.ok_again(
                 "POST",
-                &format!("/Cubes('{cube}')/tm1.Update"),
+                &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
                 update(&format!("R{s}"), "Sales", json!(s + 1)),
             );
             self.made.push(s);
@@ -1342,10 +1347,10 @@ fn a_node_that_was_behind_cannot_lead_the_writes_away() {
 fn a_stale_node_alone_serves_nothing() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 1, 30);
-    fleet.n(0).ok("POST", "/Cubes('K0')/tm1.Update", update("R0", "Units", json!(1)));
+    fleet.n(0).ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Units", json!(1)));
     fleet.all_own("K0", "R0", "Units", 1.0);
     fleet.stop(2);
-    fleet.n(0).ok_again("POST", "/Cubes('K0')/tm1.Update", update("R0", "Units", json!(2)));
+    fleet.n(0).ok_again("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Units", json!(2)));
     fleet.stop(0);
     fleet.stop(1);
     let c = fleet.start(2);
@@ -1425,12 +1430,12 @@ fn a_text_and_a_model_change_survive_their_leader() {
     let n = fleet.n(leader);
     n.ok(
         "POST",
-        "/Cubes('Notes')/tm1.Update",
+        concat!("/Cubes('Notes')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": cell("Remark") }], "Value": "late delivery" }),
     );
     n.ok(
         "POST",
-        "/Cubes('Notes')/tm1.Update",
+        concat!("/Cubes('Notes')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": cell("Amount") }], "Value": 12.5 }),
     );
     fleet.n(cat).ok("POST", "/Dimensions('Region')/Hierarchies('Region')/Elements", json!({ "Name": "Annex" }));
@@ -1534,7 +1539,7 @@ fn leaders_cut_off_one_after_another_under_writers() {
     ledger.check(&fleet, "K0");
 }
 
-/// Requests that write five cells each (`tm1.UpdateCells`) while the
+/// Requests that write five cells each (`<alias>.UpdateCells`) while the
 /// leader stops: of every request all five cells are there or none, on
 /// each node's own copy; all five of an acknowledged one.
 #[test]
@@ -1558,8 +1563,11 @@ fn many_cell_writes_while_the_leader_stops_are_whole() {
                         let updates: Vec<Value> = (g * 5..g * 5 + 5)
                             .map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 }))
                             .collect();
-                        let (s, b) =
-                            n.call("POST", "/Cubes('K0')/tm1.UpdateCells", Some(json!({ "Updates": updates })));
+                        let (s, b) = n.call(
+                            "POST",
+                            concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"),
+                            Some(json!({ "Updates": updates })),
+                        );
                         for slot in g * 5..g * 5 + 5 {
                             ledger.note(slot, s, &b);
                         }
@@ -1748,7 +1756,7 @@ fn a_leader_cut_off_from_the_majority_commits_nothing() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 1, 10);
     let leader = fleet.leader(Some(fleet.shard("K0")));
-    fleet.n(leader).ok("POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(5)));
+    fleet.n(leader).ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(5)));
     fleet.isolate(leader);
     let old = fleet.n(leader);
     let began = Instant::now();
@@ -1763,8 +1771,16 @@ fn a_leader_cut_off_from_the_majority_commits_nothing() {
             assert_eq!(s, 503, "a model change through a node without a majority: {b}");
         });
         let via = fleet.others(leader);
-        fleet.n(via[0]).ok_again("POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(222)));
-        fleet.n(via[1]).ok_again("POST", "/Cubes('K0')/tm1.Update", update("R2", "Sales", json!(3)));
+        fleet.n(via[0]).ok_again(
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update("R1", "Sales", json!(222)),
+        );
+        fleet.n(via[1]).ok_again(
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update("R2", "Sales", json!(3)),
+        );
     });
     assert!(began.elapsed() < Duration::from_secs(30), "the answers took {:?}", began.elapsed());
     fleet.rejoin(leader);
@@ -1790,11 +1806,15 @@ fn a_leader_cut_off_answers_no_read_from_the_past() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 1, 10);
     let leader = fleet.leader(Some(fleet.shard("K0")));
-    fleet.n(leader).ok("POST", "/Cubes('K0')/tm1.Update", update("R1", "Units", json!(1)));
+    fleet.n(leader).ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Units", json!(1)));
     fleet.all_own("K0", "R1", "Units", 1.0);
     fleet.isolate(leader);
     let via = fleet.others(leader);
-    fleet.n(via[0]).ok_again("POST", "/Cubes('K0')/tm1.Update", update("R1", "Units", json!(2)));
+    fleet.n(via[0]).ok_again(
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+        update("R1", "Units", json!(2)),
+    );
     // (The write was acknowledged by a new leader, elected no sooner than
     // the old one's lease ran out.)
     let old = fleet.n(leader);
@@ -1821,10 +1841,14 @@ fn a_follower_cut_off_answers_nothing_from_the_past() {
     let shard = fleet.shard("K0");
     let (leader, cat) = (fleet.leader(Some(shard)), fleet.leader(None));
     let follower = (0..3).rev().find(|i| *i != leader && *i != cat).unwrap();
-    fleet.n(leader).ok("POST", "/Cubes('K0')/tm1.Update", update("R1", "Units", json!(1)));
+    fleet.n(leader).ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Units", json!(1)));
     fleet.all_own("K0", "R1", "Units", 1.0);
     fleet.isolate(follower);
-    fleet.n(leader).ok_again("POST", "/Cubes('K0')/tm1.Update", update("R1", "Units", json!(2)));
+    fleet.n(leader).ok_again(
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+        update("R1", "Units", json!(2)),
+    );
     std::thread::sleep(Duration::from_millis(1200));
     let lone = fleet.n(follower);
     let mut ledger = Ledger::default();
@@ -1867,7 +1891,11 @@ fn a_cut_off_leader_restarted_with_an_uncommitted_tail_drops_it() {
         fleet.stop(leader);
         fleet.start(leader);
         let via = fleet.others(leader);
-        fleet.n(via[0]).ok_again("POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(222)));
+        fleet.n(via[0]).ok_again(
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update("R1", "Sales", json!(222)),
+        );
     });
     drop(old);
     fleet.rejoin(leader);
@@ -2123,7 +2151,11 @@ fn a_snapshot_cut_off_half_way_is_sent_again() {
     // Many cells in one write, so that the snapshot is not a small one.
     let updates: Vec<Value> =
         (100..900).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
-    fleet.n(0).ok_again("POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    fleet.n(0).ok_again(
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": updates }),
+    );
     ledger.made.extend(100..900);
     ledger.fill_again(&fleet, &[0, 1], "K0", 0..20);
     fleet.purged_shard("K0");
@@ -2161,7 +2193,11 @@ fn a_follower_stopped_while_it_takes_a_snapshot() {
     fleet.stop(2);
     let updates: Vec<Value> =
         (100..900).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
-    fleet.n(0).ok_again("POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    fleet.n(0).ok_again(
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": updates }),
+    );
     ledger.made.extend(100..900);
     ledger.fill_again(&fleet, &[0, 1], "K0", 0..20);
     fleet.purged_shard("K0");
@@ -2194,7 +2230,11 @@ fn snapshot_transfers_given_up_for_new_leaders_leave_nothing_behind() {
     fleet.stop(2);
     let updates: Vec<Value> =
         (100..900).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
-    fleet.n(0).ok_again("POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    fleet.n(0).ok_again(
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": updates }),
+    );
     ledger.made.extend(100..900);
     ledger.fill_again(&fleet, &[0, 1], "K0", 0..20);
     fleet.purged_shard("K0");
@@ -2256,32 +2296,36 @@ fn a_snapshot_carries_texts_rules_and_sandbox_cells_of_several_shards() {
     };
     a.ok_again(
         "POST",
-        "/Cubes('Notes')/tm1.Update",
+        concat!("/Cubes('Notes')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": field("Remark") }], "Value": "held at the dock" }),
     );
     a.ok_again(
         "POST",
-        "/Cubes('Notes')/tm1.Update",
+        concat!("/Cubes('Notes')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": field("Amount") }], "Value": 12.5 }),
     );
     a.ok_again("PATCH", "/Cubes('K1')", json!({ "Rules": "['Units'] = N: ['Sales'] * 2;\n" }));
-    a.ok_again("POST", "/Cubes('K1')/tm1.Update", update("R1", "Sales", json!(21)));
-    a.ok_again("POST", "/Cubes('K2')/tm1.Update", update("R2", "Sales", json!(3)));
+    a.ok_again("POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(21)));
+    a.ok_again("POST", concat!("/Cubes('K2')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(3)));
     a.ok_again("POST", "/Sandboxes", json!({ "Name": "Plan" }));
-    a.ok_again("POST", "/Cubes('K2')/tm1.Update?!sandbox=Plan", update("R2", "Sales", json!(7)));
+    a.ok_again(
+        "POST",
+        concat!("/Cubes('K2')/", schema_alias!(), ".Update?!sandbox=Plan"),
+        update("R2", "Sales", json!(7)),
+    );
     // Entries enough for snapshots of the catalog and of every shard.
     for i in 0..8 {
         a.ok_again("POST", "/Dimensions", dim(&format!("Spare{i}"), &["x"]));
         for k in ["K0", "K1", "K2"] {
             a.ok_again(
                 "POST",
-                &format!("/Cubes('{k}')/tm1.Update"),
+                &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"),
                 update(&format!("R{}", 10 + i), "Sales", json!(i + 1)),
             );
         }
         a.ok_again(
             "POST",
-            "/Cubes('Notes')/tm1.Update",
+            concat!("/Cubes('Notes')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": field("Amount") }], "Value": 12.5 }),
         );
     }
@@ -2361,16 +2405,16 @@ fn a_cube_made_again_behind_a_snapshot_keeps_none_of_its_old_cells() {
     let fleet = Fleet::snapshotting(3, 3);
     fleet.model(3, 2, 30);
     let a = fleet.n(0);
-    a.ok("POST", "/Cubes('K1')/tm1.Update", update("R1", "Sales", json!(5)));
-    a.ok("POST", "/Cubes('K1')/tm1.Update", update("R2", "Sales", json!(6)));
+    a.ok("POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(5)));
+    a.ok("POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(6)));
     fleet.all_own("K1", "R2", "Sales", 6.0);
     fleet.stop(2);
     a.ok_again("DELETE", "/Cubes('K1')", json!({}));
     a.ok_again("POST", "/Cubes", cube("K1"));
-    a.ok_again("POST", "/Cubes('K1')/tm1.Update", update("R3", "Sales", json!(9)));
+    a.ok_again("POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R3", "Sales", json!(9)));
     for i in 0..8 {
         a.ok_again("POST", "/Dimensions", dim(&format!("Spare{i}"), &["x"]));
-        a.ok_again("POST", "/Cubes('K1')/tm1.Update", update("R4", "Sales", json!(i + 1)));
+        a.ok_again("POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R4", "Sales", json!(i + 1)));
     }
     fleet.purged(fleet.leader(None), "catalog");
     fleet.purged_shard("K1");
@@ -2687,7 +2731,7 @@ fn rebalancing_under_writers_while_a_node_is_down() {
     // One heavy cube and two empty ones: something to move.
     let updates: Vec<Value> =
         (400..900).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Units"), "Value": s + 1 })).collect();
-    fleet.n(0).ok("POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    fleet.n(0).ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     fleet.stop(2);
     let mut answer = (0, Value::Null);
     let ledger = storm(&fleet, &[0, 1], "K1", 0, 300, || {
@@ -2787,7 +2831,7 @@ fn pairs(fleet: &Fleet, via: &[usize], batch: bool, tail: u64, during: impl FnOn
                         let r = format!("R{k}");
                         let t = if batch {
                             let part = |id: &str, cube: &str| {
-                                json!({ "id": id, "atomicityGroup": "g", "method": "POST", "url": format!("Cubes('{cube}')/tm1.Update"),
+                                json!({ "id": id, "atomicityGroup": "g", "method": "POST", "url": format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
                                     "headers": { "Content-Type": "application/json" }, "body": update(&r, "Sales", json!(k + 1)) })
                             };
                             let (s, b) = n.call("POST", "/$batch", Some(json!({ "requests": [part("1", "K0"), part("2", "K1")] })));
@@ -2942,7 +2986,7 @@ fn failed_runs_over_two_shards_leave_nothing_while_a_leader_is_cut_off() {
                     while !stop.load(Ordering::Relaxed) && k < 300 {
                         let params = json!([{ "Name": "pRegion", "Value": format!("R{k}") }, { "Name": "pValue", "Value": k + 1 },
                             { "Name": "pFail", "Value": 1 + k % 2 }]);
-                        let (s, b) = n.call("POST", "/Processes('Pair')/tm1.ExecuteWithReturn", Some(json!({ "Parameters": params })));
+                        let (s, b) = n.call("POST", concat!("/Processes('Pair')/", schema_alias!(), ".ExecuteWithReturn"), Some(json!({ "Parameters": params })));
                         assert!(
                             b["ProcessExecuteStatusCode"] != "CompletedSuccessfully",
                             "a run that fails said it completed: {s} {b}"
@@ -2997,7 +3041,7 @@ fn a_model_change_and_a_cell_write_in_one_transaction_while_the_catalog_leader_s
                         let requests = json!([
                             { "id": "1", "atomicityGroup": "g", "method": "POST", "url": "Dimensions('Measure')/Hierarchies('Measure')/Elements",
                               "headers": { "Content-Type": "application/json" }, "body": { "Name": format!("Extra{k}") } },
-                            { "id": "2", "atomicityGroup": "g", "method": "POST", "url": "Cubes('K0')/tm1.Update",
+                            { "id": "2", "atomicityGroup": "g", "method": "POST", "url": concat!("Cubes('K0')/", schema_alias!(), ".Update"),
                               "headers": { "Content-Type": "application/json" }, "body": update(&format!("R{k}"), "Sales", json!(k + 1)) },
                         ]);
                         let (s, b) = n.call("POST", "/$batch", Some(json!({ "requests": requests })));
@@ -3088,7 +3132,7 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
             }
             let name = format!("Known{k}");
             a.ok_again("POST", "/Cubes", cube(&name));
-            a.ok_again("POST", &format!("/Cubes('{name}')/tm1.Update"), update("R0", "Units", json!(1)));
+            a.ok_again("POST", &format!("/Cubes('{name}')/{SCHEMA_ALIAS}.Update"), update("R0", "Units", json!(1)));
             known.entry(fleet.shard(&name)).or_insert(name);
         }
     }
@@ -3112,7 +3156,7 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
             for i in 0..12 {
                 a.ok_again(
                     "POST",
-                    &format!("/Cubes('{base}')/tm1.Update"),
+                    &format!("/Cubes('{base}')/{SCHEMA_ALIAS}.Update"),
                     update(&format!("R{i}"), "Units", json!(run * 100 + i)),
                 );
             }
@@ -3128,7 +3172,7 @@ fn a_cube_made_while_a_node_was_down_arrives_whole_when_the_shards_snapshot_come
             a.ok_again("POST", "/Cubes", cube(&name));
             let shard = fleet.shard(&name);
             // (Its group starts with its first write.)
-            a.ok_again("POST", &format!("/Cubes('{name}')/tm1.Update"), update("R0", "Units", json!(1)));
+            a.ok_again("POST", &format!("/Cubes('{name}')/{SCHEMA_ALIAS}.Update"), update("R0", "Units", json!(1)));
             let leader = fleet.leader(Some(shard));
             if leader != cat && leader != away {
                 made = Some((name, shard, leader));
@@ -3246,7 +3290,7 @@ fn a_node_stopped_while_it_installs_a_snapshot_of_runs_starts_again() {
     for i in 0..12 {
         a.ok_again(
             "POST",
-            "/Cubes('Grid')/tm1.Update",
+            concat!("/Cubes('Grid')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": cell("R7", "S9") }], "Value": 0.5 + f64::from(i) }),
         );
     }

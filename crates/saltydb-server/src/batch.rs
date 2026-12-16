@@ -694,14 +694,18 @@ mod intake_tests {
     /// tree of the whole payload gives.
     #[test]
     fn bodies_of_a_batch_are_the_bytes_received() {
-        let text = r#"{"requests": [
-            {"id": "1", "method": "post", "url": "Cubes('c')/tm1.Update", "body": { "Cells" : [ {"Tuple@odata.bind": ["a"]} ], "Value": 1.50 },
+        let text = concat!(
+            r#"{"requests": [
+            {"id": "1", "method": "post", "url": "Cubes('c')/"#,
+            crate::schema_alias!(),
+            r#".Update", "body": { "Cells" : [ {"Tuple@odata.bind": ["a"]} ], "Value": 1.50 },
              "headers": {"if-match": "*", "IF-NONE-MATCH": "x"}, "atomicityGroup": "g", "extra": [1, 2]},
             {"id": "2", "method": "GET", "url": "Cubes", "dependsOn": ["g", 7, "1"], "atomicityGroup": 5, "headers": [1]},
             {"id": "3", "method": "Put", "url": "Contents('a')", "body": "line \"one\"\né"},
             {"id": "4", "method": "DELETE", "url": "Cubes('c')", "body": null},
             {"id": "5", "method": "PATCH", "url": "Cubes('c')", "body": [1, 2e3, "x"]}
-        ], "other": true}"#;
+        ], "other": true}"#
+        );
         let got = borrowed_requests(text.as_bytes(), 10).expect("well formed");
         let old = owned_requests(text.as_bytes(), 10).ok().expect("well formed");
         assert_eq!(got.len(), 5);
@@ -779,7 +783,11 @@ mod intake_random_tests {
     /// changes: parts dropped, doubled, moved, characters put in.)
     #[test]
     fn bodies_taken_as_received_are_what_the_tree_gives() {
-        let seed_text = r#"{"requests":[{"id":"1","method":"post","url":"Cubes('c')/tm1.Update","body":{"Cells":[{"Tuple@odata.bind":["a"]}],"Value":1.50,"n":null},"headers":{"If-Match":"*"},"atomicityGroup":"g","dependsOn":[]},{"id":"2","method":"GET","url":"Cubes","dependsOn":["g","1"],"body":"te\"xté"},{"id":"3","method":"PATCH","url":"u","body":[1,-2e3,true,{"a":{"b":[]}}]},{"id":"4","method":"DELETE","url":"u","body":null}]}"#;
+        let seed_text = concat!(
+            r#"{"requests":[{"id":"1","method":"post","url":"Cubes('c')/"#,
+            crate::schema_alias!(),
+            r#".Update","body":{"Cells":[{"Tuple@odata.bind":["a"]}],"Value":1.50,"n":null},"headers":{"If-Match":"*"},"atomicityGroup":"g","dependsOn":[]},{"id":"2","method":"GET","url":"Cubes","dependsOn":["g","1"],"body":"te\"xté"},{"id":"3","method":"PATCH","url":"u","body":[1,-2e3,true,{"a":{"b":[]}}]},{"id":"4","method":"DELETE","url":"u","body":null}]}"#
+        );
         let pieces = [
             "{",
             "}",

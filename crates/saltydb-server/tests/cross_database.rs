@@ -2,6 +2,10 @@
 //! as the caller's user in the target database, with that database's rights,
 //! where the target takes the caller's database's users for its own.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_core::config::SyncMode;
 use saltydb_server::config::Config;
 use saltydb_server::config::{DatabaseConfig, SecurityMode};
@@ -69,7 +73,7 @@ fn cross_database_queries_use_the_target_rights() {
     adm(
         "b",
         "POST",
-        "Cubes('C')/tm1.Update",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('R')/Hierarchies('R')/Elements('r1')", "Dimensions('M')/Hierarchies('M')/Elements('v')"] }], "Value": 5 }),
     );
     adm("a", "POST", "Users", json!({ "Name": "u", "Password": "p" }));
@@ -118,7 +122,7 @@ fn cross_database_queries_use_the_target_rights() {
         adm(
             "b",
             "POST",
-            "Cubes('%7DCubeSecurity')/tm1.Update",
+            concat!("Cubes('%7DCubeSecurity')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('}Cubes')/Hierarchies('}Cubes')/Elements('C')", "Dimensions('}Groups')/Hierarchies('}Groups')/Elements('G')"] }], "Value": v }),
         );
     };
@@ -131,12 +135,13 @@ fn cross_database_queries_use_the_target_rights() {
     assert_eq!((s, &v["Cells"][0]["Value"]), (201, &json!(5)), "{v}");
     let id = v["ID"].as_str().unwrap().to_string();
     let update = json!({ "Updates": [{ "Ordinal": 0, "Value": 7 }] });
-    let (s, v) = call(&base, "a", Some(U), "POST", &format!("Cellsets('{id}')/tm1.UpdateCells"), update.clone());
+    let (s, v) =
+        call(&base, "a", Some(U), "POST", &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"), update.clone());
     assert_eq!((s, v["error"]["code"].as_str()), (400, Some("144")), "{v}");
 
     // WRITE in b: the write-back lands in b.
     level("WRITE");
-    let (s, v) = call(&base, "a", Some(U), "POST", &format!("Cellsets('{id}')/tm1.UpdateCells"), update);
+    let (s, v) = call(&base, "a", Some(U), "POST", &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"), update);
     assert_eq!(s, 204, "{v}");
     let v = adm(
         "b",
@@ -194,7 +199,7 @@ fn cube_tuples_reach_other_databases() {
         adm(
             db,
             "POST",
-            &format!("Cubes('{cube}')/tm1.Update"),
+            &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": tuple }], "Value": value }),
         );
     };
@@ -334,7 +339,7 @@ fn cubes_named_in_expressions_keep_their_security() {
             dims.iter().map(|(d, e)| format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('{e}')")).collect();
         adm(
             "POST",
-            &format!("Cubes('{}')/tm1.Update", cube.replace('}', "%7D")),
+            &format!("Cubes('{}')/{SCHEMA_ALIAS}.Update", cube.replace('}', "%7D")),
             json!({ "Cells": [{ "Tuple@odata.bind": tuple }], "Value": value }),
         );
     };

@@ -1781,7 +1781,7 @@ impl<'a> Evaluator<'a> {
                     ))
                 }
             }
-            Func::Drilldownmember | Func::Tm1drilldownmember => {
+            Func::Drilldownmember | Func::ExtDrilldownmember => {
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let recursive = args
@@ -1951,30 +1951,30 @@ impl<'a> Evaluator<'a> {
                 let within = self.mdepth(m) >= target;
                 V::Member(self.parallel_period(m, target, n).or(within.then_some(m)))
             }
-            Func::Tm1subsettoset => {
+            Func::ExtSubsettoset => {
                 need(2)?;
                 let h = match self.eval(&args[0], ctx, None)? {
                     V::Hier(h) => h,
                     V::Member(Some(m)) => m.h,
-                    _ => return Err(err("TM1SubsetToSet() expects a hierarchy")),
+                    _ => return Err(err(format!("{}SubsetToSet() expects a hierarchy", crate::compat::NAME_PREFIX))),
                 };
                 let name = Self::text(&self.eval_scalar(&args[1], ctx)?);
                 // A scope argument ("PUBLIC" / "PRIVATE") is accepted; private subsets win.
                 let subset = self.find_subset(h, &name).ok_or_else(|| Error::not_found("Subset", name.clone()))?;
                 V::Set(self.subset_set(h, &subset, limit)?)
             }
-            Func::Tm1subsetall => {
+            Func::ExtSubsetall => {
                 need(1)?;
                 let v = self.eval(&args[0], ctx, None)?;
                 let h = match v {
                     V::Hier(h) => h,
                     V::Member(Some(m)) => m.h,
-                    _ => return Err(err("TM1SubsetAll() expects a hierarchy")),
+                    _ => return Err(err(format!("{}SubsetAll() expects a hierarchy", crate::compat::NAME_PREFIX))),
                 };
                 let s = self.h(h).members().map(|e| vec![Mem::el(h, e)]).collect();
                 V::Set(self.secure(s, limit))
             }
-            Func::Tm1filterbylevel => {
+            Func::ExtFilterbylevel => {
                 need(2)?;
                 // (Under a limit the set is asked for as far as is needed:
                 // see `pull_first`.)
@@ -1982,7 +1982,11 @@ impl<'a> Evaluator<'a> {
                 let mut set = self.eval_set(&args[0], ctx, ask)?;
                 let mut levels = Vec::new();
                 for a in &args[1..] {
-                    levels.push(place_asked(Self::num(&self.eval_scalar(a, ctx)?), "TM1FILTERBYLEVEL", 191)? as u32);
+                    levels.push(place_asked(
+                        Self::num(&self.eval_scalar(a, ctx)?),
+                        &crate::compat::FILTER_BY_LEVEL.to_ascii_uppercase(),
+                        191,
+                    )? as u32);
                 }
                 let s = loop {
                     let got = set.len();
@@ -2000,7 +2004,7 @@ impl<'a> Evaluator<'a> {
                 };
                 V::Set(self.secure(s, limit))
             }
-            Func::Tm1filterbypattern => {
+            Func::ExtFilterbypattern => {
                 need(2)?;
                 let set = self.eval_set(&args[0], ctx, None)?;
                 let pattern = Self::text(&self.eval_scalar(&args[1], ctx)?);
@@ -2023,7 +2027,7 @@ impl<'a> Evaluator<'a> {
                 V::Set(self.secure(s, limit))
             }
             // The member at an index (from 0) of a member or a tuple.
-            Func::Tm1member => {
+            Func::ExtMember => {
                 need(2)?;
                 let i = Self::num(&self.eval_scalar(&args[1], ctx)?);
                 let t: Tuple = match self.eval(&args[0], ctx, None)? {
@@ -2031,18 +2035,18 @@ impl<'a> Evaluator<'a> {
                     V::Member(None) | V::Empty => vec![],
                     V::Tuple(t) => t,
                     V::Set(s) if s.len() <= 1 => s.into_iter().next().unwrap_or_default(),
-                    _ => return Err(err("TM1Member expects a member or a tuple")),
+                    _ => return Err(err(format!("{}Member expects a member or a tuple", crate::compat::NAME_PREFIX))),
                 };
                 V::Member(if i < 0.0 { None } else { t.get(i as usize).copied() })
             }
-            Func::Tm1sort | Func::Tm1sortbyindex => {
+            Func::ExtSort | Func::ExtSortbyindex => {
                 need(1)?;
                 let mut set = self.eval_set(&args[0], ctx, None)?;
                 let desc = match args.get(1) {
                     Some(a) => Self::flag(&self.eval(a, ctx, None)?).as_deref() == Some("DESC"),
                     None => false,
                 };
-                if lname == "tm1sort" {
+                if lname == crate::compat::SORT {
                     set.sort_by_key(|t| t.first().map(|m| self.member_name(*m).to_lowercase()).unwrap_or_default());
                 } else {
                     set.sort_by_key(|t| match t.first().map(|m| (m.h, m.id)) {

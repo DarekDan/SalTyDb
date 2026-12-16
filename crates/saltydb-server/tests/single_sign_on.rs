@@ -11,6 +11,8 @@
 //! and takes the user's name and groups from the claims the configuration
 //! names.
 
+use saltydb_server::schema_alias;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -239,7 +241,7 @@ impl Site {
                 ok(site.as_admin("POST", "Groups", json!({ "Name": g })));
                 ok(site.as_admin(
                     "POST",
-                    "Cubes('%7DDimensionSecurity')/tm1.UpdateCells",
+                    concat!("Cubes('%7DDimensionSecurity')/", schema_alias!(), ".UpdateCells"),
                     json!({ "Updates": [{ "Tuple": [DIMENSION, g], "Value": "READ" }] }),
                 ));
             }

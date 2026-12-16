@@ -236,7 +236,7 @@ mod tests {
     }
 }
 
-/// A `*` / `?` pattern, compared without case: MDX `TM1FilterByPattern` and
+/// A `*` / `?` pattern, compared without case: MDX `compat::FILTER_BY_PATTERN` and
 /// the processes' `WildcardFileSearch`. The pattern is lowercased once, not
 /// at every member it is compared with.
 pub struct Wildcard(Vec<char>);

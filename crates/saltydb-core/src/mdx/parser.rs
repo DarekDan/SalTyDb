@@ -466,7 +466,7 @@ impl<'a> P<'a> {
                 } else {
                     false
                 };
-                let ignore_bad_tuples = self.is_word("TM1IGNORE_BADTUPLES");
+                let ignore_bad_tuples = self.is_word(crate::compat::IGNORE_BAD_TUPLES);
                 if ignore_bad_tuples {
                     self.bump();
                 }

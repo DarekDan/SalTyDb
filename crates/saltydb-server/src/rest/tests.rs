@@ -46,7 +46,7 @@ fn a_failed_run_is_never_answered_again() {
     let missing = || Error::not_found("Dimension", "D");
     assert!(not_found(&Reply::from(exists()), &req("Dimensions")));
     assert!(not_found(&Reply::from(missing()), &req("Dimensions")));
-    let run = req("Processes('p')/tm1.ExecuteWithReturn");
+    let run = req(concat!("Processes('p')/", crate::schema_alias!(), ".ExecuteWithReturn"));
     assert!(!not_found(&crate::process::ran(exists()), &run));
     assert!(!not_found(&crate::process::ran(missing()), &run));
     assert!(!not_found(&crate::process::ran(Error::invalid("x")), &req("ExecuteMDX")));

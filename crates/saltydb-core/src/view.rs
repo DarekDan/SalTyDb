@@ -290,7 +290,9 @@ impl ViewAxis {
     pub fn set_mdx(&self) -> String {
         let nothing = || format!("HEAD({{{}.DEFAULTMEMBER}}, 0)", self.hier());
         match &self.subset {
-            SubsetRef::Named(n) => format!("{{TM1SubsetToSet({}, \"{}\")}}", self.hier(), quote(n)),
+            SubsetRef::Named(n) => {
+                format!("{{{}SubsetToSet({}, \"{}\")}}", crate::compat::NAME_PREFIX, self.hier(), quote(n))
+            }
             SubsetRef::Elements(e) => {
                 let items = e.iter().map(|x| format!("{}.[{}]", self.hier(), esc(x)));
                 format!("{{{}}}", std::iter::once(nothing()).chain(items).collect::<Vec<_>>().join(", "))
@@ -351,7 +353,9 @@ impl ViewAxis {
             e = items.remove(0);
         }
         let of = match &e {
-            crate::mdx::ast::Expr::Call { name, args } if name.eq_ignore_ascii_case("tm1subsetall") => args.first(),
+            crate::mdx::ast::Expr::Call { name, args } if name.eq_ignore_ascii_case(crate::compat::SUBSET_ALL) => {
+                args.first()
+            }
             crate::mdx::ast::Expr::Method { target, name, args: None } if name.eq_ignore_ascii_case("members") => {
                 Some(&**target)
             }
@@ -503,7 +507,7 @@ impl NativeView {
                 "{()}".to_string()
             } else {
                 let sets: Vec<String> = entries.iter().map(ViewAxis::set_mdx).collect();
-                format!("TM1IGNORE_BADTUPLES {}", sets.join(" * "))
+                format!("{} {}", crate::compat::IGNORE_BAD_TUPLES, sets.join(" * "))
             }
         };
         let ne = |b: bool| if b { "NON EMPTY " } else { "" };
@@ -564,7 +568,11 @@ mod tests {
         };
         assert_eq!(
             v.to_mdx("C"),
-            "SELECT TM1IGNORE_BADTUPLES {HEAD({[M].[M].DEFAULTMEMBER}, 0), [M].[M].[X], [M].[M].[Y]]]} ON 0, NON EMPTY TM1IGNORE_BADTUPLES {TM1SubsetToSet([R].[R], \"Leaves\")} * {[P].[P].Members} ON 1 FROM [C] WHERE ([V].[V].[Act])"
+            format!(
+                "SELECT {IGNORE} {{HEAD({{[M].[M].DEFAULTMEMBER}}, 0), [M].[M].[X], [M].[M].[Y]]]}} ON 0, NON EMPTY {IGNORE} {{{NAME_PREFIX}SubsetToSet([R].[R], \"Leaves\")}} * {{[P].[P].Members}} ON 1 FROM [C] WHERE ([V].[V].[Act])",
+                IGNORE = crate::compat::IGNORE_BAD_TUPLES,
+                NAME_PREFIX = crate::compat::NAME_PREFIX
+            )
         );
     }
 }

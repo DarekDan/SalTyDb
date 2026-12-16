@@ -2,6 +2,8 @@
 //! checkpoint, and from a checkpoint with a log after it; logs cut short;
 //! repeated reopening.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewExtract, ViewKind, ViewTitle};
 use saltydb_core::{AttrValue, AttributeKind, Op};
 
@@ -87,7 +89,11 @@ fn structure_changes() {
         |db, how| {
             // 1 + 100 x 0.5
             assert_eq!(num(db, "C", &["Tot", "v"]), 51.0, "{how}");
-            assert_eq!(axis(db, "SELECT {TM1SUBSETALL([A].[A])} ON 0 FROM [C]", 0), "c Tot a b", "{how}");
+            assert_eq!(
+                axis(db, concat!("SELECT {", name_prefix!(), "SUBSETALL([A].[A])} ON 0 FROM [C]"), 0),
+                "c Tot a b",
+                "{how}"
+            );
         },
     );
 }
@@ -177,8 +183,16 @@ fn subsets() {
             let h = m.dimension("A").unwrap().hierarchy("A").unwrap().clone();
             let names: Vec<_> = h.subsets().map(|s| s.name.clone()).collect();
             assert_eq!(names.len(), 2, "{how}");
-            assert_eq!(axis(db, "SELECT {TM1SUBSETTOSET([A].[A],\"St\")} ON 0 FROM [C]", 0), "c a", "{how}");
-            assert_eq!(axis(db, "SELECT {TM1SUBSETTOSET([A].[A],\"Dy\")} ON 0 FROM [C]", 0), "a b c", "{how}");
+            assert_eq!(
+                axis(db, concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[A],\"St\")} ON 0 FROM [C]"), 0),
+                "c a",
+                "{how}"
+            );
+            assert_eq!(
+                axis(db, concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[A],\"Dy\")} ON 0 FROM [C]"), 0),
+                "a b c",
+                "{how}"
+            );
         },
     );
 }

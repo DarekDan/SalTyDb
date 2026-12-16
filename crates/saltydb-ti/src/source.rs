@@ -156,7 +156,7 @@ pub(crate) fn open(
             })))
         }
         // Type names as migrated process definitions carry them.
-        "TM1CUBEVIEW" | "VIEW" => {
+        crate::compat::CUBE_VIEW_SOURCE | "VIEW" => {
             let cube = model.cube(&name).map_err(|_| format!("Cube \"{name}\" Not Found"))?.clone();
             let view = var_text(vars, program, "DatasourceCubeview");
             if let Ok(v) = model.view(&cube, &view) {
@@ -178,7 +178,7 @@ pub(crate) fn open(
                 Ok(Record { line: i + 1, values })
             })))
         }
-        "TM1DIMENSIONSUBSET" | "SUBSET" => {
+        crate::compat::SUBSET_SOURCE | "SUBSET" => {
             let subset = var_text(vars, program, "DatasourceDimensionSubset");
             let d = model.dimension(&name).map_err(|_| format!("Dimension \"{name}\" Not Found"))?;
             let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
@@ -336,8 +336,11 @@ pub(crate) fn slots(program: &Program, process: &Process) -> Slots {
             let text = p.source(process).to_ascii_lowercase();
             text.contains("svalue") || text.contains("expand")
         }),
-        value: matches!(process.data_source.kind.to_ascii_uppercase().as_str(), "TM1CUBEVIEW" | "VIEW")
-            .then(|| (program.slot("NValue"), program.slot("SValue"), program.slot("Value_Is_String"))),
+        value: matches!(
+            process.data_source.kind.to_ascii_uppercase().as_str(),
+            crate::compat::CUBE_VIEW_SOURCE | "VIEW"
+        )
+        .then(|| (program.slot("NValue"), program.slot("SValue"), program.slot("Value_Is_String"))),
     }
 }
 

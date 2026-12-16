@@ -1,6 +1,12 @@
 //! Large cellsets are streamed (written cell by cell as the response is
 //! sent): the streamed JSON matches what the regular rendering gives.
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 
@@ -60,7 +66,8 @@ fn large_cellsets_are_streamed() {
             json!({ "Tuple@odata.bind": [format!("Dimensions('R')/Hierarchies('R')/Elements('R{}')", i / cols), format!("Dimensions('C')/Hierarchies('C')/Elements('C{}')", i % cols)], "Value": i })
         })
         .collect();
-    let (s, _) = call(&base, "POST", "Cubes('Big')/tm1.UpdateCells", json!({ "Updates": updates }));
+    let (s, _) =
+        call(&base, "POST", concat!("Cubes('Big')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     assert!(s < 300, "{s}");
     let mdx = json!({ "MDX": "SELECT {[C].[C].Members} ON 0, {[R].[R].Members} ON 1 FROM [Big]" });
     let (s, v) =
@@ -97,7 +104,7 @@ fn large_cellsets_are_streamed() {
     assert_eq!(v["Cells"].as_array().map(Vec::len), Some(rows * cols));
     assert_eq!(v["Cells"][21]["Value"], json!(21));
     // The compact format, streamed: a cell is the array of its values.
-    let compact = "$format=application/json;tm1.compact=v0";
+    let compact = concat!("$format=application/json;", schema_alias!(), ".compact=v0");
     let (s, v) =
         call(&base, "POST", &format!("ExecuteMDX?$expand=Cells($select=Ordinal,Value)&{compact}"), mdx.clone());
     assert_eq!(s, 201);
@@ -127,7 +134,7 @@ fn large_cellsets_are_streamed() {
     let (s, v) = call(
         &base,
         "GET",
-        &format!("Cellsets('{id}')/tm1.GetPartition(Begin={begin},End={end})?$select=Ordinal"),
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin={begin},End={end})?$select=Ordinal"),
         Value::Null,
     );
     assert_eq!(s, 200);
@@ -137,15 +144,19 @@ fn large_cellsets_are_streamed() {
     let (_, v) = call(
         &base,
         "GET",
-        &format!("Cellsets('{id}')/tm1.GetPartition(Begin=14,End=14)?$select=Ordinal,Value&{compact}"),
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=14,End=14)?$select=Ordinal,Value&{compact}"),
         Value::Null,
     );
     assert_eq!(v["value"], json!([[14, 14]]));
-    let (s, _) =
-        call(&base, "GET", &format!("Cellsets('{id}')/tm1.GetPartition(Begin=0,End={})", rows * cols), Value::Null);
+    let (s, _) = call(
+        &base,
+        "GET",
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.GetPartition(Begin=0,End={})", rows * cols),
+        Value::Null,
+    );
     assert_eq!(s, 400);
     // A call cut short is a bad request too, not a failure of the server.
-    for cut in ["tm1.GetPartition(", "tm1.GetPartition(Begin=0"] {
+    for cut in [concat!(schema_alias!(), ".GetPartition("), concat!(schema_alias!(), ".GetPartition(Begin=0")] {
         let (s, _) = call(&base, "GET", &format!("Cellsets('{id}')/{cut}"), Value::Null);
         assert_eq!(s, 400, "{cut}");
     }
@@ -185,11 +196,15 @@ fn large_cellsets_are_streamed() {
         &base,
         "POST",
         "Cubes('Big')/Views",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.MDXView", "Name": "all", "MDX": mdx["MDX"] }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "all", "MDX": mdx["MDX"] }),
     );
     assert_eq!(s, 201);
-    let (s, v) =
-        call(&base, "POST", "Cubes('Big')/Views('all')/tm1.Execute?$expand=Cells($select=Ordinal,Value)", json!({}));
+    let (s, v) = call(
+        &base,
+        "POST",
+        concat!("Cubes('Big')/Views('all')/", schema_alias!(), ".Execute?$expand=Cells($select=Ordinal,Value)"),
+        json!({}),
+    );
     assert_eq!(s, 201);
     assert_eq!(v["Cells"].as_array().map(Vec::len), Some(rows * cols));
     assert_eq!(v["Cells"][7], json!({ "Ordinal": 7, "Value": 7 }));
@@ -341,8 +356,8 @@ fn rest_cellset_times() {
             println!("{label}: headers after {first:?}, {:.1} MB in {:?}", n as f64 / 1e6, t.elapsed());
         }
     };
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([R].[R])}, 0)}";
-    let cols = "{TM1FILTERBYLEVEL({TM1SUBSETALL([C].[C])}, 0)}";
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([R].[R])}, 0)}");
+    let cols = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([C].[C])}, 0)}");
     fetch(
         "40K cells, values",
         &format!("SELECT {{HEAD({cols}, 20)}} ON 0, {rows} ON 1 FROM [Big]"),
@@ -385,8 +400,12 @@ fn rest_cellset_times() {
         &grid,
         "?$expand=Cells($select=Value)&$format=application/json;odata.metadata=none",
     );
-    fetch("1M cells, values, compact", &grid, "?$expand=Cells($select=Value)&$format=application/json;tm1.compact=v0");
-    fetch("1M cells, values and axes, compact", &grid, "?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value)&$format=application/json;tm1.compact=v0");
+    fetch(
+        "1M cells, values, compact",
+        &grid,
+        concat!("?$expand=Cells($select=Value)&$format=application/json;", schema_alias!(), ".compact=v0"),
+    );
+    fetch("1M cells, values and axes, compact", &grid, concat!("?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value)&$format=application/json;", schema_alias!(), ".compact=v0"));
     // Eight 1M-cell queries: one after another, and as one batch (whose
     // reads run in parallel).
     let small = "?$expand=Cells($select=Value;$top=1)&$format=application/json;odata.metadata=none";
@@ -415,7 +434,7 @@ fn rest_cellset_times() {
         println!("eight 1M-cell queries: one by one {one_by_one:?}, as one batch {:?}", t.elapsed());
     }
     // Four of them with all their cells in the answer (compact).
-    let full = "?$expand=Cells($select=Value)&$format=application/json;tm1.compact=v0";
+    let full = concat!("?$expand=Cells($select=Value)&$format=application/json;", schema_alias!(), ".compact=v0");
     let read_all = |r: http::Response| {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut r.into_reader(), &mut bytes).unwrap();
@@ -464,11 +483,19 @@ fn rest_cellset_times() {
     for (label, query) in [
         (
             "partition of 250K cells",
-            "tm1.GetPartition(Begin=0,End=499999)?$select=Value&$format=application/json;odata.metadata=none",
+            concat!(
+                schema_alias!(),
+                ".GetPartition(Begin=0,End=499999)?$select=Value&$format=application/json;odata.metadata=none"
+            ),
         ),
         (
             "partition of 250K cells, compact",
-            "tm1.GetPartition(Begin=0,End=499999)?$select=Value&$format=application/json;tm1.compact=v0",
+            concat!(
+                schema_alias!(),
+                ".GetPartition(Begin=0,End=499999)?$select=Value&$format=application/json;",
+                schema_alias!(),
+                ".compact=v0"
+            ),
         ),
     ] {
         for _ in 0..3 {
@@ -511,7 +538,7 @@ fn rest_cellset_times() {
         "?$expand=Cells($select=Value)&$format=application/json;odata.metadata=none",
     );
     let t = std::time::Instant::now();
-    http::post(&format!("{base}/Sandboxes('S')/tm1.Publish"))
+    http::post(&format!("{base}/Sandboxes('S')/{SCHEMA_ALIAS}.Publish"))
         .header("Content-Type", "application/json")
         .send("{}")
         .unwrap();
@@ -604,7 +631,7 @@ fn rest_bulk_times() {
         let t = std::time::Instant::now();
         let axis = saltydb_core::mdx::execute_set_with(
             &db.model(),
-            "{TM1SUBSETALL([R].[R])}",
+            concat!("{", name_prefix!(), "SUBSETALL([R].[R])}"),
             Default::default(),
             &saltydb_core::mdx::AllowAll,
             None,
@@ -612,7 +639,7 @@ fn rest_bulk_times() {
         .unwrap();
         println!("set expression in the engine: {} tuples in {:?}", axis.tuples.len(), t.elapsed());
     }
-    mdx_members("set expression, 200K members", "{TM1SUBSETALL([R].[R])}");
+    mdx_members("set expression, 200K members", concat!("{", name_prefix!(), "SUBSETALL([R].[R])}"));
     {
         let t = std::time::Instant::now();
         for i in 0..20 {
@@ -658,7 +685,7 @@ fn rest_bulk_times() {
         let body = json!({ "Updates": updates }).to_string();
         for _ in 0..2 {
             let t = std::time::Instant::now();
-            let r = http::post(&format!("{base}/Cubes('Big')/tm1.UpdateCells"))
+            let r = http::post(&format!("{base}/Cubes('Big')/{SCHEMA_ALIAS}.UpdateCells"))
                 .header("Content-Type", "application/json")
                 .send(&body)
                 .unwrap();
@@ -714,8 +741,12 @@ fn elements_listed_match_the_general_rendering() {
             ]
         })
         .collect();
-    let (s, b) =
-        call(&base, "POST", "Cubes('}ElementAttributes_Tagged')/tm1.UpdateCells", json!({ "Updates": updates }));
+    let (s, b) = call(
+        &base,
+        "POST",
+        concat!("Cubes('}ElementAttributes_Tagged')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": updates }),
+    );
     assert!(s < 300, "{s} {b}");
     for d in ["Plain", "Tagged"] {
         for query in ["", "$select=Name", "$select=name,Level,Index", "$select=Attributes,Name,Type,UniqueName"] {
@@ -981,7 +1012,7 @@ fn rest_concurrent_durable_writes() {
                             let body = json!({ "Cells": [{ "Tuple@odata.bind": [format!("Dimensions('R')/Hierarchies('R')/Elements('R{w}')"), "Dimensions('C')/Hierarchies('C')/Elements('C0')"] }], "Value": 1 }).to_string();
                             let mut n = 0;
                             while std::time::Instant::now() < end {
-                                let r = agent.post(&format!("{base}/Cubes('W')/tm1.Update")).header("Content-Type", "application/json").send(&body).unwrap();
+                                let r = agent.post(&format!("{base}/Cubes('W')/{SCHEMA_ALIAS}.Update")).header("Content-Type", "application/json").send(&body).unwrap();
                                 assert_eq!(r.status(), 204);
                                 n += 1;
                             }
@@ -1028,7 +1059,7 @@ fn cells_are_written_by_their_names() {
         { "Tuple": ["R0", "C1"], "Value": 5 },
         { "Tuple@odata.bind": ["Dimensions('R')/Hierarchies('R')/Elements('R2')", "Dimensions('C')/Hierarchies('C')/Elements('C2')"], "Value": 7 },
     ] });
-    let (s, _) = call(&base, "POST", "Cubes('Named')/tm1.UpdateCells", updates);
+    let (s, _) = call(&base, "POST", concat!("Cubes('Named')/", schema_alias!(), ".UpdateCells"), updates);
     assert!(s < 300, "{s}");
     let value = |r: &str, c: &str| {
         let mdx = json!({ "MDX": format!("SELECT {{[C].[C].[{c}]}} ON 0, {{[R].[R].[{r}]}} ON 1 FROM [Named]") });
@@ -1040,7 +1071,8 @@ fn cells_are_written_by_their_names() {
         json!([{ "Tuple": ["R0"], "Value": 1 }]),
         json!([{ "Tuple": ["R1", "C1"], "Value": 1 }, { "Tuple": ["R1", "nope"], "Value": 2 }]),
     ] {
-        let (s, _) = call(&base, "POST", "Cubes('Named')/tm1.UpdateCells", json!({ "Updates": bad }));
+        let (s, _) =
+            call(&base, "POST", concat!("Cubes('Named')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": bad }));
         assert!(s >= 400, "{s}");
     }
     assert_eq!(value("R1", "C1"), Value::Null, "nothing of a refused request is written");
@@ -1167,7 +1199,7 @@ fn cell_updates_read_as_they_come_answer_as_before() {
         let mdx = json!({ "MDX": format!("SELECT {{[C].[C].[{c}]}} ON 0, {{[R].[R].[{r}]}} ON 1 FROM [Named]") });
         call(&base, "POST", "ExecuteMDX?$expand=Cells($select=Value)", mdx).1["Cells"][0]["Value"].clone()
     };
-    let update = "Cubes('Named')/tm1.UpdateCells";
+    let update = concat!("Cubes('Named')/", schema_alias!(), ".UpdateCells");
     // An element refused, then a body that is not JSON: refused as not JSON.
     let (s, text) = raw(
         update,
@@ -1209,15 +1241,23 @@ fn cell_updates_read_as_they_come_answer_as_before() {
     assert_eq!(value("R2", "C2"), json!(4));
     // `Update`: a list of entries, or one.
     let (s, _) = raw(
-        "Cubes('Named')/tm1.Update",
+        concat!("Cubes('Named')/", schema_alias!(), ".Update"),
         "POST",
         r#"[{"Cells": [{"Tuple": ["R1", "C1"]}], "Value": 6}, {"Cells": [{"Tuple": ["R1", "C2"]}], "Value": 8}]"#,
     );
     assert!(s < 300);
     assert_eq!((value("R1", "C1"), value("R1", "C2")), (json!(6), json!(8)));
-    let (s, text) = raw("Cubes('Named')/tm1.Update", "POST", r#"[{"Cells": [{"Tuple": ["R1", "C9"]}], "Value": 6}, 3"#);
+    let (s, text) = raw(
+        concat!("Cubes('Named')/", schema_alias!(), ".Update"),
+        "POST",
+        r#"[{"Cells": [{"Tuple": ["R1", "C9"]}], "Value": 6}, 3"#,
+    );
     assert!(s == 400 && text.contains("Invalid JSON"), "{text}");
-    let (s, _) = raw("Cubes('Named')/tm1.Update", "POST", r#"{"Cells": [{"Tuple": ["R0", "C0"]}], "Value": 9}"#);
+    let (s, _) = raw(
+        concat!("Cubes('Named')/", schema_alias!(), ".Update"),
+        "POST",
+        r#"{"Cells": [{"Tuple": ["R0", "C0"]}], "Value": 9}"#,
+    );
     assert!(s < 300);
     assert_eq!(value("R0", "C0"), json!(9));
     // A cellset's cells: by the action, and by `PATCH`.
@@ -1226,13 +1266,16 @@ fn cell_updates_read_as_they_come_answer_as_before() {
     assert_eq!(s, 201);
     let id = cs["ID"].as_str().unwrap().to_string();
     let (s, text) = raw(
-        &format!("Cellsets('{id}')/tm1.UpdateCells"),
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
         "POST",
         r#"{"Updates": [{"Ordinal": 9, "Value": 1}, {"Ordinal": 0, "Value": 1}"#,
     );
     assert!(s == 400 && text.contains("Invalid JSON"), "{text}");
-    let (s, _) =
-        raw(&format!("Cellsets('{id}')/tm1.UpdateCells"), "POST", r#"{"Updates": [{"Ordinal": 0, "Value": 11}]}"#);
+    let (s, _) = raw(
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
+        "POST",
+        r#"{"Updates": [{"Ordinal": 0, "Value": 11}]}"#,
+    );
     assert!(s < 300);
     let (s, _) = raw(&format!("Cellsets('{id}')/Cells"), "PATCH", r#"[{"Ordinal": 1, "Value": 12}]"#);
     assert!(s < 300);

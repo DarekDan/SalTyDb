@@ -13,6 +13,8 @@
 //! files are not part of the transaction (a file is flushed when its
 //! procedure ends, however the run ends).
 
+use saltydb_core::name_prefix;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -1798,7 +1800,7 @@ fn subset_and_view_changes_of_a_run_keep_what_others_committed_meanwhile() {
     let measure = ViewAxis {
         dimension: "Measure".into(),
         hierarchy: "Measure".into(),
-        subset: SubsetRef::Expression("{TM1SUBSETALL([Measure].[Measure])}".into()),
+        subset: SubsetRef::Expression(concat!("{", name_prefix!(), "SUBSETALL([Measure].[Measure])}").into()),
     };
     let patch = ViewPatch {
         columns: Some(vec![measure.clone()]),
@@ -1870,7 +1872,7 @@ fn view_axes_all_subsets_and_new_views_of_a_run_keep_what_others_committed_meanw
     let measure = ViewAxis {
         dimension: "Measure".into(),
         hierarchy: "Measure".into(),
-        subset: SubsetRef::Expression("{TM1SUBSETALL([Measure].[Measure])}".into()),
+        subset: SubsetRef::Expression(concat!("{", name_prefix!(), "SUBSETALL([Measure].[Measure])}").into()),
     };
     let rows = ViewPatch { rows: Some(vec![measure.clone()]), ..ViewPatch::default() };
     let status = run_while(

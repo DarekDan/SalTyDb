@@ -22,6 +22,13 @@
 
 #![allow(dead_code, clippy::type_complexity)]
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_core::compat::NAME_PREFIX;
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::free_port;
 use saltydb_server::testkit::http::{self, Answered};
 use std::io::{Read, Write};
@@ -319,7 +326,7 @@ impl Node {
     /// The `Sales` of every leaf of Region, in the order of the leaves.
     fn leaves(&self, cube: &str) -> Option<Vec<Value>> {
         self.try_mdx(&format!(
-            "SELECT {{TM1FILTERBYLEVEL(TM1SUBSETALL([Region].[Region]), 0)}} ON 0 FROM [{cube}] WHERE ([Measure].[Measure].[Sales])"
+            "SELECT {{{NAME_PREFIX}FILTERBYLEVEL({NAME_PREFIX}SUBSETALL([Region].[Region]), 0)}} ON 0 FROM [{cube}] WHERE ([Measure].[Measure].[Sales])"
         ))
     }
 
@@ -336,7 +343,7 @@ impl Node {
     }
 
     fn write(&self, cube: &str, region: &str, m: &str, v: f64) -> (u16, Value) {
-        self.call("POST", &format!("/Cubes('{cube}')/tm1.Update"), Some(update(region, m, json!(v))))
+        self.call("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), Some(update(region, m, json!(v))))
     }
 
     /// The node's view of the cluster.
@@ -358,7 +365,7 @@ impl Node {
     fn run(&self, process: &str, params: Value) -> Told {
         let (s, b) = self.call(
             "POST",
-            &format!("/Processes('{process}')/tm1.ExecuteWithReturn"),
+            &format!("/Processes('{process}')/{SCHEMA_ALIAS}.ExecuteWithReturn"),
             Some(json!({ "Parameters": params })),
         );
         match (s, b["ProcessExecuteStatusCode"].as_str()) {
@@ -892,7 +899,7 @@ impl Ledger {
             let n = fleet.n(via[s % via.len()]);
             n.ok_again(
                 "POST",
-                &format!("/Cubes('{cube}')/tm1.Update"),
+                &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
                 update(&format!("R{s}"), "Sales", json!(s + 1)),
             );
             self.made.push(s);
@@ -1397,7 +1404,7 @@ impl Node {
         let params: Vec<Value> = params.iter().map(|(n, v)| json!({ "Name": n, "Value": v })).collect();
         let (s, b) = self.call(
             "POST",
-            &format!("/Processes('{process}')/tm1.ExecuteWithReturn"),
+            &format!("/Processes('{process}')/{SCHEMA_ALIAS}.ExecuteWithReturn"),
             Some(json!({ "Parameters": params })),
         );
         let t = match (s, b["ProcessExecuteStatusCode"].as_str()) {
@@ -1456,7 +1463,7 @@ impl Node {
 const ELEMENTS: &str = "/Dimensions('Region')/Hierarchies('Region')/Elements";
 const EDGES: &str = "/Dimensions('Region')/Hierarchies('Region')/Edges";
 const ATTRIBUTES: &str = "/Dimensions('Region')/Hierarchies('Region')/ElementAttributes";
-const ATTRIBUTE_CUBE: &str = "/Cubes('%7DElementAttributes_Region')/tm1.Update";
+const ATTRIBUTE_CUBE: &str = concat!("/Cubes('%7DElementAttributes_Region')/", schema_alias!(), ".Update");
 const SUBSETS: &str = "/Dimensions('Region')/Hierarchies('Region')/Subsets";
 const M_ELEMENTS: &str = "/Dimensions('Measure')/Hierarchies('Measure')/Elements";
 
@@ -1612,7 +1619,12 @@ fn leaves_added_to_the_dimension_of_a_cube_written_on_another_shard() {
         soon(n, "POST", ELEMENTS, elem(&format!("X{r}")));
         soon(n, "POST", EDGES, edge("Total", &format!("X{r}"), 1.0));
         // The new leaf written at once in a cube of a third shard.
-        soon(n, "POST", "/Cubes('K0')/tm1.Update", update(&format!("X{r}"), "Units", json!(r + 1)));
+        soon(
+            n,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("X{r}"), "Units", json!(r + 1)),
+        );
     });
     all_answer(&fleet, &q("K0", "Total", "Units"), &[num((1..=24).sum::<usize>() as f64)]);
     for r in 0..24 {
@@ -1632,7 +1644,12 @@ fn leaves_with_cells_deleted_while_a_cube_of_another_shard_is_written() {
         soon(&a, "POST", ELEMENTS, elem(&format!("Y{r}")));
         soon(&a, "POST", EDGES, edge("Total", &format!("Y{r}"), 1.0));
         for k in ["K0", "K1", "K2"] {
-            soon(&a, "POST", &format!("/Cubes('{k}')/tm1.Update"), update(&format!("Y{r}"), "Units", json!(100)));
+            soon(
+                &a,
+                "POST",
+                &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"),
+                update(&format!("Y{r}"), "Units", json!(100)),
+            );
         }
     }
     drop(a);
@@ -1661,7 +1678,12 @@ fn totals_rewired_while_a_cube_of_another_shard_is_written() {
     }
     for r in 0..6 {
         soon(&a, "POST", EDGES, edge("G0", &format!("R{r}"), 1.0));
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Units", json!(1 << r)));
+        soon(
+            &a,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Units", json!(1 << r)),
+        );
     }
     drop(a);
     // Round r moves leaf r % 6 from the group it is in to the next, with
@@ -1721,7 +1743,12 @@ fn aliases_handed_between_elements_while_a_cube_of_another_shard_is_written() {
     let a = fleet.n(0);
     soon(&a, "POST", ATTRIBUTES, json!({ "Name": "Label", "Type": "Alias" }));
     for r in 0..8 {
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Units", json!(r + 1)));
+        soon(
+            &a,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Units", json!(r + 1)),
+        );
     }
     drop(a);
     // Round r gives "Tag{r % 4}" to R{r % 8}, taking it from where it was.
@@ -1809,7 +1836,7 @@ fn subsets_made_changed_and_deleted_while_a_cube_of_another_shard_is_written() {
     for i in 0..6 {
         assert_eq!(model.contains(&format!("Pick{i} ")), i % 2 == 1, "Pick{i}: {model}");
     }
-    let sum = fleet.n(0).try_set_count("{TM1SUBSETTOSET([Region].[Region], 'Pick1')}");
+    let sum = fleet.n(0).try_set_count(concat!("{", name_prefix!(), "SUBSETTOSET([Region].[Region], 'Pick1')}"));
     assert_eq!(sum, Some(900), "the members of a subset changed to the children of Total");
 }
 
@@ -1822,8 +1849,7 @@ fn views_of_the_written_cube_made_and_replaced_under_its_writers() {
     fleet.model(3, 3, 900);
     changes_under_writers(&fleet, "K1", 12, &["K1"], |r, n| {
         let name = format!("Board{}", r % 4);
-        let view =
-            json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": name, "MDX": q("K1", &format!("R{r}"), "Sales") });
+        let view = json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": name, "MDX": q("K1", &format!("R{r}"), "Sales") });
         match r / 4 {
             0 => {
                 soon(n, "POST", "/Cubes('K1')/Views", view);
@@ -1840,13 +1866,14 @@ fn views_of_the_written_cube_made_and_replaced_under_its_writers() {
         for v in ["Board1", "Board3"] {
             let (s, b) = n.call(
                 "POST",
-                &format!("/Cubes('K1')/Views('{v}')/tm1.Execute?$expand=Cells($select=Value)"),
+                &format!("/Cubes('K1')/Views('{v}')/{SCHEMA_ALIAS}.Execute?$expand=Cells($select=Value)"),
                 Some(json!({})),
             );
             assert_eq!(s, 201, "{v} through {}: {b}", IDS[n.me]);
             assert!(same(&b["Cells"][0]["Value"], &total[0]), "{v} through {}: {b}, not {:?}", IDS[n.me], total);
         }
-        let (s, _) = n.call("POST", "/Cubes('K1')/Views('Board0')/tm1.Execute", Some(json!({})));
+        let (s, _) =
+            n.call("POST", concat!("/Cubes('K1')/Views('Board0')/", schema_alias!(), ".Execute"), Some(json!({})));
         assert_eq!(s, 404, "a deleted view runs through {}", IDS[n.me]);
     }
 }
@@ -1870,7 +1897,7 @@ fn cubes_made_and_deleted_beside_a_cube_being_written() {
         let cell = json!({ "Cells": [{ "Tuple@odata.bind": [
             "Dimensions('Region')/Hierarchies('Region')/Elements('R3')".to_string(),
             format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('q')") ] }], "Value": r + 1 });
-        soon(n, "POST", &format!("/Cubes('{c}')/tm1.Update"), cell);
+        soon(n, "POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), cell);
         if r % 3 == 0 {
             soon_delete(n, &format!("/Cubes('{c}')"));
             soon_delete(n, &format!("/Dimensions('{d}')"));
@@ -1916,7 +1943,12 @@ fn a_hierarchy_added_to_a_dimension_under_writers() {
     fleet.model(3, 3, 900);
     let a = fleet.n(0);
     for r in 0..4 {
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Units", json!(r + 1)));
+        soon(
+            &a,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Units", json!(r + 1)),
+        );
     }
     drop(a);
     changes_under_writers(&fleet, "K1", 1, &["K0", "K1"], |_, n| {
@@ -1946,7 +1978,7 @@ fn the_written_cube_moved_while_its_dimension_grows() {
     changes_under_writers(&fleet, "K1", 10, &["K1"], |r, n| {
         let x = format!("X{r}");
         soon(n, "POST", ELEMENTS, elem(&x));
-        soon(n, "POST", "/Cubes('K1')/tm1.Update", update(&x, "Units", json!(r + 1)));
+        soon(n, "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update(&x, "Units", json!(r + 1)));
         if r == 4 {
             soon(n, "POST", "/Cubes('K1')/saltydb.MoveToShard", json!({ "Shard": (from + 1) % 3 }));
         }
@@ -2290,7 +2322,7 @@ fn runs_clearing_a_cube_while_a_cube_of_another_shard_is_written() {
     fleet.process("Wipe", &[("pI", json!(0))], "CubeClearData('K0');\nCellPutN(pI, 'K0', 'R0', 'Units');");
     fleet.settle();
     changes_under_writers(&fleet, "K1", 6, &["K0"], |r, n| {
-        soon(n, "POST", "/Cubes('K0')/tm1.Update", update("R5", "Sales", json!(r)));
+        soon(n, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R5", "Sales", json!(r)));
         n.run_ok("Wipe", &[("pI", json!(r + 1))]);
     });
     fleet.all_own("K0", "R0", "Units", 6.0);
@@ -2346,11 +2378,19 @@ fn batches_on_every_node_adding_an_element_and_writing_two_shards() {
                             part("1", "Dimensions('Region')/Hierarchies('Region')/Elements", elem(&e)),
                             part(
                                 "2",
-                                "Cubes('%7DElementAttributes_Region')/tm1.Update",
+                                concat!("Cubes('%7DElementAttributes_Region')/", schema_alias!(), ".Update"),
                                 attribute(&e, "Code", json!(format!("c{id}")))
                             ),
-                            part("3", "Cubes('K0')/tm1.Update", update(&e, "Sales", json!(id + 1))),
-                            part("4", "Cubes('K1')/tm1.Update", update(&e, "Sales", json!(id + 2))),
+                            part(
+                                "3",
+                                concat!("Cubes('K0')/", schema_alias!(), ".Update"),
+                                update(&e, "Sales", json!(id + 1))
+                            ),
+                            part(
+                                "4",
+                                concat!("Cubes('K1')/", schema_alias!(), ".Update"),
+                                update(&e, "Sales", json!(id + 2))
+                            ),
                         ]);
                         let (s, b) = n.call("POST", "/$batch", Some(json!({ "requests": requests })));
                         let ok = s == 200
@@ -2443,8 +2483,11 @@ CellPutN(20, 'K2', 'R2', 'Sales');\nCellPutN(40, 'K2', 'R4', 'Sales');",
     for n in fleet.up() {
         let mut got = (0, Value::Null);
         wait_until("the view through every node", || {
-            got =
-                n.call("POST", "/Cubes('K2')/Views('Look')/tm1.Execute?$expand=Cells($select=Value)", Some(json!({})));
+            got = n.call(
+                "POST",
+                concat!("/Cubes('K2')/Views('Look')/", schema_alias!(), ".Execute?$expand=Cells($select=Value)"),
+                Some(json!({})),
+            );
             got.0 == 201
         });
         let cells: Vec<Value> = got.1["Cells"].as_array().unwrap().iter().map(|c| c["Value"].clone()).collect();
@@ -2480,7 +2523,7 @@ fn a_weight_changed_through_a_node_without_the_cube_then_the_total_read_everywhe
     let fleet = single_copies(1, 6);
     let away = strangers(&fleet, "K0");
     for (r, v) in [("R0", 1), ("R1", 2), ("R2", 4)] {
-        soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update(r, "Sales", json!(v)));
+        soon(&away[0], "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update(r, "Sales", json!(v)));
     }
     all_answer(&fleet, &q("K0", "Total", "Sales"), &[num(7.0)]);
     for (round, w) in [3.0, -1.0, 0.5, 10.0].into_iter().enumerate() {
@@ -2500,7 +2543,7 @@ fn a_weight_changed_through_a_node_without_the_cube_then_the_total_read_everywhe
 fn rules_replaced_through_a_node_without_the_cube_read_at_once_through_it() {
     let fleet = single_copies(1, 6);
     let away = strangers(&fleet, "K0");
-    soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(5)));
+    soon(&away[0], "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(5)));
     for k in 1..=8 {
         let via = &away[k % away.len()];
         soon(via, "PATCH", "/Cubes('K0')", json!({ "Rules": format!("['Units'] = N: ['Sales'] * {k};\n") }));
@@ -2531,8 +2574,8 @@ fn a_rule_branching_on_ancestors_follows_leaves_moved_between_totals() {
         "/Cubes('K0')",
         json!({ "Rules": "['Units'] = N: IF(ELISANC('Region', 'East', !Region) = 1, ['Sales'] * 2,\n  IF(ELISANC('Region', 'West', !Region) = 1, IF(['Sales'] > 5, ['Sales'] * 3, -1), 0));\n" }),
     );
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(4)));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(10)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(4)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(10)));
     drop(a);
     all_answer(&fleet, &q("K0", "R0", "Units"), &[num(8.0)]);
     all_answer(&fleet, &q("K0", "R1", "Units"), &[num(30.0)]);
@@ -2565,8 +2608,8 @@ fn a_rule_choosing_by_an_attribute_between_cubes_of_two_nodes() {
         "/Cubes('K1')",
         json!({ "Rules": "['Units'] = N: IF(ATTRS('Region', !Region, 'Zone') @= 'cold', DB('K0', !Region, 'Sales'),\n IF(ATTRS('Region', !Region, 'Zone') @= 'warm', ['Sales'] + 0.5, IF(LONG(ATTRS('Region', !Region, 'Zone')) = 0, 1, -5)));\n" }),
     );
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R2", "Sales", json!(70)));
-    soon(&a, "POST", "/Cubes('K1')/tm1.Update", update("R2", "Sales", json!(3)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(70)));
+    soon(&a, "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(3)));
     drop(a);
     let zone = |n: &Node, z: &str| {
         soon(n, "POST", ATTRIBUTE_CUBE, attribute("R2", "Zone", json!(z)));
@@ -2590,10 +2633,19 @@ fn a_subset_changed_then_named_at_once_in_a_query_pushed_to_another_node() {
     let fleet = single_copies(1, 6);
     let away = strangers(&fleet, "K0");
     for r in 0..6 {
-        soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Sales", json!(1 << r)));
+        soon(
+            &away[0],
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Sales", json!(1 << r)),
+        );
     }
     soon(&away[0], "POST", SUBSETS, json!({ "Name": "Few", "Expression": "{[Region].[Region].[R0]}" }));
-    let sq = "SELECT {TM1SUBSETTOSET([Region].[Region], 'Few')} ON 0 FROM [K0] WHERE ([Measure].[Measure].[Sales])";
+    let sq = concat!(
+        "SELECT {",
+        name_prefix!(),
+        "SUBSETTOSET([Region].[Region], 'Few')} ON 0 FROM [K0] WHERE ([Measure].[Measure].[Sales])"
+    );
     for (round, (expr, want)) in [
         ("{[Region].[Region].[R1], [Region].[Region].[R5]}", vec![2.0, 32.0]),
         ("{[Region].[Region].[R3]}", vec![8.0]),
@@ -2646,9 +2698,9 @@ fn a_leaf_with_a_value_made_a_consolidation_through_a_node_without_the_cube() {
     let fleet = single_copies(1, 6);
     let away = strangers(&fleet, "K0");
     soon(&away[0], "POST", ELEMENTS, elem("Mix"));
-    soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update("Mix", "Sales", json!(999)));
-    soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(1)));
-    soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(2)));
+    soon(&away[0], "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("Mix", "Sales", json!(999)));
+    soon(&away[0], "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(1)));
+    soon(&away[0], "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(2)));
     all_answer(&fleet, &q("K0", "Mix", "Sales"), &[num(999.0)]);
     let via = &away[away.len() - 1];
     soon_delete(via, &format!("{ELEMENTS}('Mix')"));
@@ -2671,12 +2723,17 @@ fn a_text_measure_added_written_deleted_and_added_again_as_a_number() {
     let away = strangers(&fleet, "K0");
     let via = &away[0];
     soon(via, "POST", M_ELEMENTS, json!({ "Name": "Memo", "Type": "String" }));
-    soon(via, "POST", "/Cubes('K0')/tm1.Update", update("R3", "Memo", json!("ship by noon")));
+    soon(
+        via,
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+        update("R3", "Memo", json!("ship by noon")),
+    );
     all_answer(&fleet, &q("K0", "R3", "Memo"), &[json!("ship by noon")]);
     soon_delete(via, &format!("{M_ELEMENTS}('Memo')"));
     soon(via, "POST", M_ELEMENTS, elem("Memo"));
     all_answer(&fleet, &q("K0", "R3", "Memo"), &[Value::Null]);
-    soon(via, "POST", "/Cubes('K0')/tm1.Update", update("R3", "Memo", json!(12)));
+    soon(via, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R3", "Memo", json!(12)));
     all_answer(&fleet, &q("K0", "R3", "Memo"), &[num(12.0)]);
     fleet.agree(&["K0"]);
 }
@@ -2691,8 +2748,8 @@ fn an_element_deleted_while_read_through_every_node() {
     let a = fleet.n(0);
     soon(&a, "POST", ELEMENTS, elem("Gone"));
     soon(&a, "POST", EDGES, edge("Total", "Gone", 1.0));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("Gone", "Sales", json!(50)));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(1)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("Gone", "Sales", json!(50)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(1)));
     all_answer(&fleet, &q("K0", "Total", "Sales"), &[num(51.0)]);
     let stop = AtomicBool::new(false);
     let deleted = AtomicBool::new(false);
@@ -2750,7 +2807,7 @@ fn an_attribute_a_rule_reads_deleted_and_made_again() {
         "/Cubes('K0')",
         json!({ "Rules": "['Units'] = N: ['Sales'] * ATTRN('Region', !Region, 'Rate');\n" }),
     );
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(10)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(10)));
     soon(&a, "POST", ATTRIBUTE_CUBE, attribute("R1", "Rate", json!(3)));
     drop(a);
     all_answer(&fleet, &q("K0", "R1", "Units"), &[num(30.0)]);
@@ -2771,7 +2828,7 @@ fn a_rule_over_a_cube_moved_between_nodes() {
     let fleet = single_copies(2, 6);
     let a = fleet.n(0);
     soon(&a, "PATCH", "/Cubes('K1')", json!({ "Rules": "['Units'] = N: DB('K0', !Region, 'Sales') * 10;\n" }));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R4", "Sales", json!(2)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R4", "Sales", json!(2)));
     drop(a);
     all_answer(&fleet, &q("K1", "R4", "Units"), &[num(20.0)]);
     let home = fleet.shard("K0");
@@ -2780,7 +2837,12 @@ fn a_rule_over_a_cube_moved_between_nodes() {
         let to = (home + round + 1) % 3;
         soon(&n, "POST", "/Cubes('K0')/saltydb.MoveToShard", json!({ "Shard": to }));
         all_answer(&fleet, &q("K1", "R4", "Units"), &[num(20.0 + 10.0 * round as f64 * 10.0)]);
-        soon(&n, "POST", "/Cubes('K0')/tm1.Update", update("R4", "Sales", json!(2 + 10 * (round + 1))));
+        soon(
+            &n,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update("R4", "Sales", json!(2 + 10 * (round + 1))),
+        );
         all_answer(&fleet, &q("K1", "R4", "Units"), &[num(10.0 * (2.0 + 10.0 * (round + 1) as f64))]);
     }
     fleet.agree(&["K0", "K1"]);
@@ -2794,7 +2856,12 @@ fn a_hierarchy_added_and_queried_at_once_on_a_cube_of_another_node() {
     let fleet = single_copies(1, 6);
     let away = strangers(&fleet, "K0");
     for r in 0..4 {
-        soon(&away[0], "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Sales", json!(r + 1)));
+        soon(
+            &away[0],
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Sales", json!(r + 1)),
+        );
     }
     for (i, via) in away.iter().enumerate() {
         let h = format!("Cut{i}");
@@ -2826,7 +2893,7 @@ fn mixed_history(fleet: &Fleet) {
         soon(at(i), "POST", ELEMENTS, elem(&e));
         soon(at(i), "POST", EDGES, edge("Total", &e, 1.0));
         for k in ["K0", "K1", "K2"] {
-            soon(at(i + 1), "POST", &format!("/Cubes('{k}')/tm1.Update"), update(&e, "Sales", json!(i + 1)));
+            soon(at(i + 1), "POST", &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"), update(&e, "Sales", json!(i + 1)));
         }
         soon(at(i + 2), "POST", ATTRIBUTE_CUBE, attribute(&e, "Code", json!(format!("h{i}"))));
     }
@@ -2834,7 +2901,12 @@ fn mixed_history(fleet: &Fleet) {
         let e = format!("H{i}");
         soon_delete(at(i), &format!("{ELEMENTS}('{e}')"));
         soon(at(i + 1), "POST", ELEMENTS, elem(&e));
-        soon(at(i + 2), "POST", "/Cubes('K1')/tm1.Update", update(&e, "Units", json!(100 + i)));
+        soon(
+            at(i + 2),
+            "POST",
+            concat!("/Cubes('K1')/", schema_alias!(), ".Update"),
+            update(&e, "Units", json!(100 + i)),
+        );
     }
     soon(
         at(0),
@@ -2842,10 +2914,10 @@ fn mixed_history(fleet: &Fleet) {
         "/Cubes('K2')",
         json!({ "Rules": "['Units'] = N: ['Sales'] + DB('K0', !Region, 'Sales');\n" }),
     );
-    soon(at(1), "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(9)));
+    soon(at(1), "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(9)));
     soon_delete(at(2), "/Cubes('K1')");
     soon(at(0), "POST", "/Cubes", cube("K1"));
-    soon(at(1), "POST", "/Cubes('K1')/tm1.Update", update("H0", "Sales", json!(77)));
+    soon(at(1), "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("H0", "Sales", json!(77)));
     soon(
         at(2),
         "POST",
@@ -2898,7 +2970,12 @@ fn a_node_restarted_again_and_again_while_the_model_changes() {
         for i in 0..16 {
             let e = format!("Q{i}");
             soon(&n[i % 2], "POST", ELEMENTS, elem(&e));
-            soon(&n[(i + 1) % 2], "POST", "/Cubes('K2')/tm1.Update", update(&e, "Sales", json!(i + 1)));
+            soon(
+                &n[(i + 1) % 2],
+                "POST",
+                concat!("/Cubes('K2')/", schema_alias!(), ".Update"),
+                update(&e, "Sales", json!(i + 1)),
+            );
             if i % 4 == 3 {
                 soon_delete(&n[i % 2], &format!("{ELEMENTS}('Q{}')", i - 2));
             }
@@ -3206,8 +3283,16 @@ fn element_and_cell_batches_while_a_shards_leader_is_cut_off() {
                         };
                         let requests = json!([
                             part("1", "Dimensions('Region')/Hierarchies('Region')/Elements", elem(&e)),
-                            part("2", "Cubes('K0')/tm1.Update", update(&e, "Sales", json!(1))),
-                            part("3", "Cubes('K1')/tm1.Update", update(&e, "Sales", json!(2))),
+                            part(
+                                "2",
+                                concat!("Cubes('K0')/", schema_alias!(), ".Update"),
+                                update(&e, "Sales", json!(1))
+                            ),
+                            part(
+                                "3",
+                                concat!("Cubes('K1')/", schema_alias!(), ".Update"),
+                                update(&e, "Sales", json!(2))
+                            ),
                         ]);
                         let (s, b) = n.call("POST", "/$batch", Some(json!({ "requests": requests })));
                         let ok = s == 200
@@ -3365,7 +3450,7 @@ fn rules_replaced_while_the_link_to_the_shard_leader_stalls() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 3, 10);
     let (cat, lead) = fleet.leaders_of("K1");
-    soon(&fleet.n(cat), "POST", "/Cubes('K1')/tm1.Update", update("R2", "Sales", json!(5)));
+    soon(&fleet.n(cat), "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(5)));
     if cat != lead {
         fleet.stall(cat, lead, true);
     }
@@ -3430,7 +3515,7 @@ fn a_cube_moved_while_the_catalog_leader_is_cut_off() {
     fleet.model(3, 3, 300);
     let updates: Vec<Value> =
         (0..300).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
-    soon(&fleet.n(0), "POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let cat = fleet.leader(None);
     let mover = fleet.others(cat)[0];
     let from = fleet.shard("K0");
@@ -3460,7 +3545,7 @@ fn the_target_shards_leader_killed_while_a_cube_moves() {
     fleet.model(3, 3, 300);
     let updates: Vec<Value> =
         (0..300).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
-    soon(&fleet.n(0), "POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let from = fleet.shard("K0");
     let to = (from + 1) % 3;
     let victim = fleet.leader(Some(to));
@@ -3489,7 +3574,7 @@ fn the_mover_killed_then_the_cubes_model_changed() {
     fleet.model(3, 3, 300);
     let updates: Vec<Value> =
         (0..300).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Units"), "Value": s + 1 })).collect();
-    soon(&fleet.n(0), "POST", "/Cubes('K2')/tm1.UpdateCells", json!({ "Updates": updates }));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K2')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let from = fleet.shard("K2");
     let cat = fleet.leader(None);
     let mover = fleet.others(cat)[1];
@@ -3503,7 +3588,7 @@ fn the_mover_killed_then_the_cubes_model_changed() {
     let a = fleet.n(cat);
     soon(&a, "PATCH", "/Cubes('K2')", json!({ "Rules": "['Sales'] = N: ['Units'] + 1;\n" }));
     soon(&a, "POST", ELEMENTS, elem("After"));
-    soon(&a, "POST", "/Cubes('K2')/tm1.Update", update("After", "Units", json!(5)));
+    soon(&a, "POST", concat!("/Cubes('K2')/", schema_alias!(), ".Update"), update("After", "Units", json!(5)));
     fleet.start(mover);
     fleet.settle();
     let to = (fleet.shard("K2") + 1) % 3;
@@ -3533,22 +3618,27 @@ fn a_cube_moved_then_made_again_while_a_node_is_down_brought_back_by_snapshots()
 fn moved_then_made_again(fleet: Fleet) {
     fleet.model(3, 3, 40);
     for s in 0..20 {
-        soon(&fleet.n(0), "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{s}"), "Sales", json!(s + 1)));
+        soon(
+            &fleet.n(0),
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{s}"), "Sales", json!(s + 1)),
+        );
     }
     fleet.settle();
     fleet.stop(2);
     let a = fleet.n(0);
     let from = fleet.shard("K0");
     soon(&a, "POST", "/Cubes('K0')/saltydb.MoveToShard", json!({ "Shard": (from + 1) % 3 }));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R30", "Sales", json!(31)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R30", "Sales", json!(31)));
     soon_delete(&a, "/Cubes('K0')");
     soon(&a, "POST", "/Cubes", cube("K0"));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R35", "Units", json!(36)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R35", "Units", json!(36)));
     if fleet.snapshot_every > 0 {
         for i in 0..8 {
             soon(&a, "POST", "/Dimensions", dim(&format!("Spare{i}"), &["x"]));
             for k in ["K0", "K1", "K2"] {
-                soon(&a, "POST", &format!("/Cubes('{k}')/tm1.Update"), update("R39", "Units", json!(i + 1)));
+                soon(&a, "POST", &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"), update("R39", "Units", json!(i + 1)));
             }
         }
         fleet.purged(fleet.leader(None), "catalog");
@@ -3591,7 +3681,7 @@ fn far_behind(cubes: usize, leaves: usize, setup: impl FnOnce(&Fleet), history: 
             soon(
                 &a,
                 "POST",
-                &format!("/Cubes('K{k}')/tm1.Update"),
+                &format!("/Cubes('K{k}')/{SCHEMA_ALIAS}.Update"),
                 update(&format!("R{}", leaves - 1), "Sales", json!(i + 1)),
             );
         }
@@ -3628,7 +3718,7 @@ fn a_node_far_behind_after_elements_deleted_and_added_again() {
                     soon(
                         &f.n(0),
                         "POST",
-                        &format!("/Cubes('{k}')/tm1.Update"),
+                        &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"),
                         update(&format!("R{r}"), "Sales", json!(r + 1)),
                     );
                 }
@@ -3641,7 +3731,12 @@ fn a_node_far_behind_after_elements_deleted_and_added_again() {
                 if r % 2 == 0 {
                     soon(a, "POST", ELEMENTS, elem(&e));
                     soon(a, "POST", EDGES, edge("Total", &e, 1.0));
-                    soon(a, "POST", "/Cubes('K1')/tm1.Update", update(&e, "Units", json!(50 + r)));
+                    soon(
+                        a,
+                        "POST",
+                        concat!("/Cubes('K1')/", schema_alias!(), ".Update"),
+                        update(&e, "Units", json!(50 + r)),
+                    );
                 }
             }
         },
@@ -3682,7 +3777,7 @@ fn a_node_far_behind_after_a_dimension_made_again_in_another_order() {
             for b in ["d0", "d1", "d2", "d3"] {
                 let cell = json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R0')",
                     format!("Dimensions('Bay')/Hierarchies('Bay')/Elements('{b}')")] }], "Value": 1 });
-                soon(&a, "POST", "/Cubes('Bays')/tm1.Update", cell);
+                soon(&a, "POST", concat!("/Cubes('Bays')/", schema_alias!(), ".Update"), cell);
             }
         },
         |_, a| {
@@ -3697,12 +3792,12 @@ fn a_node_far_behind_after_a_dimension_made_again_in_another_order() {
             );
             let cell = json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R0')",
                 "Dimensions('Bay')/Hierarchies('Bay')/Elements('d1')"] }], "Value": 7 });
-            soon(a, "POST", "/Cubes('Bays')/tm1.Update", cell);
+            soon(a, "POST", concat!("/Cubes('Bays')/", schema_alias!(), ".Update"), cell);
             for i in 0..6 {
                 soon(
                     a,
                     "POST",
-                    "/Cubes('Bays')/tm1.Update",
+                    concat!("/Cubes('Bays')/", schema_alias!(), ".Update"),
                     json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R1')",
                     "Dimensions('Bay')/Hierarchies('Bay')/Elements('dX')"] }], "Value": i + 1 }),
                 );
@@ -3736,7 +3831,7 @@ fn a_node_far_behind_after_many_rule_changes() {
                     "/Cubes('K1')",
                     json!({ "Rules": format!("['Units'] = N: DB('K0', !Region, 'Sales') * {k};\n") }),
                 );
-                soon(a, "POST", "/Cubes('K0')/tm1.Update", update("R3", "Sales", json!(k)));
+                soon(a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R3", "Sales", json!(k)));
             }
             soon(a, "PATCH", "/Cubes('K1')", json!({ "Rules": "" }));
             soon(a, "PATCH", "/Cubes('K1')", json!({ "Rules": "['Units'] = N: DB('K0', !Region, 'Sales') + 100;\n" }));
@@ -3757,8 +3852,8 @@ fn a_node_far_behind_after_attributes_and_aliases_changed() {
             soon(&a, "POST", ATTRIBUTES, json!({ "Name": "Label", "Type": "Alias" }));
             soon(&a, "POST", ATTRIBUTES, json!({ "Name": "Zone", "Type": "String" }));
             soon(&a, "POST", ATTRIBUTE_CUBE, attribute("R0", "Label", json!("Alpha")));
-            soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(1)));
-            soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(2)));
+            soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(1)));
+            soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(2)));
         },
         |_, a| {
             soon(a, "POST", ATTRIBUTE_CUBE, attribute("R0", "Label", json!("")));
@@ -3788,7 +3883,7 @@ fn a_node_far_behind_after_subsets_and_views_made_again() {
                 &a,
                 "POST",
                 "/Cubes('K0')/Views",
-                json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Look", "MDX": q("K0", "R0", "Sales") }),
+                json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", "R0", "Sales") }),
             );
         },
         |_, a| {
@@ -3804,14 +3899,17 @@ fn a_node_far_behind_after_subsets_and_views_made_again() {
                 a,
                 "POST",
                 "/Cubes('K0')/Views",
-                json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Look", "MDX": q("K0", "R3", "Sales") }),
+                json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", "R3", "Sales") }),
             );
-            soon(a, "POST", "/Cubes('K0')/tm1.Update", update("R3", "Sales", json!(33)));
+            soon(a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R3", "Sales", json!(33)));
         },
     );
     for n in fleet.up() {
-        let (s, b) =
-            n.call("POST", "/Cubes('K0')/Views('Look')/tm1.Execute?$expand=Cells($select=Value)", Some(json!({})));
+        let (s, b) = n.call(
+            "POST",
+            concat!("/Cubes('K0')/Views('Look')/", schema_alias!(), ".Execute?$expand=Cells($select=Value)"),
+            Some(json!({})),
+        );
         assert!(s == 201 && same(&b["Cells"][0]["Value"], &json!(33)), "the view through {}: {s} {b}", IDS[n.me]);
     }
 }
@@ -3855,16 +3953,21 @@ fn a_node_far_behind_after_a_cube_moved_away_and_back() {
         20,
         |f| {
             for r in 0..10 {
-                soon(&f.n(0), "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Sales", json!(r + 1)));
+                soon(
+                    &f.n(0),
+                    "POST",
+                    concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+                    update(&format!("R{r}"), "Sales", json!(r + 1)),
+                );
             }
         },
         |f, a| {
             let home = f.shard("K0");
             soon(a, "POST", "/Cubes('K0')/saltydb.MoveToShard", json!({ "Shard": (home + 1) % 3 }));
-            soon(a, "POST", "/Cubes('K0')/tm1.Update", update("R11", "Sales", json!(12)));
+            soon(a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R11", "Sales", json!(12)));
             soon(a, "POST", "/Cubes('K0')/saltydb.MoveToShard", json!({ "Shard": home }));
-            soon(a, "POST", "/Cubes('K0')/tm1.Update", update("R12", "Sales", json!(13)));
-            soon(a, "POST", "/Cubes('K0')/tm1.Update", update("R0", "Sales", json!(100)));
+            soon(a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R12", "Sales", json!(13)));
+            soon(a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R0", "Sales", json!(100)));
         },
     );
     fleet.all_own("K0", "R0", "Sales", 100.0);
@@ -3923,7 +4026,12 @@ fn a_node_stopped_while_it_installs_a_catalog_snapshot_after_deletes() {
     fleet.model(3, 1, 300);
     let a = fleet.n(0);
     for r in 0..100 {
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Sales", json!(r + 1)));
+        soon(
+            &a,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Sales", json!(r + 1)),
+        );
     }
     fleet.settle();
     fleet.stop(2);
@@ -3932,7 +4040,7 @@ fn a_node_stopped_while_it_installs_a_catalog_snapshot_after_deletes() {
     }
     for i in 0..8 {
         soon(&a, "POST", "/Dimensions", dim(&format!("Pad{i}"), &["x"]));
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R299", "Units", json!(i)));
+        soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R299", "Units", json!(i)));
     }
     fleet.purged(fleet.leader(None), "catalog");
     fleet.purged_shard("K0");
@@ -3969,16 +4077,16 @@ fn snapshots_in_an_order(catalog_first: bool) {
     };
     let a = fleet.n(cat);
     soon(&a, "POST", ELEMENTS, elem("Swap"));
-    soon(&a, "POST", "/Cubes('K1')/tm1.Update", update("Swap", "Sales", json!(5)));
+    soon(&a, "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("Swap", "Sales", json!(5)));
     fleet.settle();
     fleet.stop(away);
     soon_delete(&a, &format!("{ELEMENTS}('Swap')"));
     soon(&a, "POST", ELEMENTS, json!({ "Name": "Swap", "Type": "String" }));
     soon(&a, "POST", M_ELEMENTS, elem("Extra"));
-    soon(&a, "POST", "/Cubes('K1')/tm1.Update", update("R0", "Extra", json!(8)));
+    soon(&a, "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R0", "Extra", json!(8)));
     for i in 0..8 {
         soon(&a, "POST", "/Dimensions", dim(&format!("Pad{i}"), &["x"]));
-        soon(&a, "POST", "/Cubes('K1')/tm1.Update", update("R29", "Units", json!(i)));
+        soon(&a, "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R29", "Units", json!(i)));
     }
     fleet.purged(cat, "catalog");
     fleet.purged(lead, &format!("shard-{shard}"));
@@ -4028,13 +4136,13 @@ fn damaged_after_model_changes(may_refuse: bool, damage: impl FnOnce(&Path)) {
     mixed_history(&fleet);
     // The last entries of the catalog are model changes.
     soon(&fleet.n(0), "POST", ELEMENTS, elem("Tail0"));
-    soon(&fleet.n(0), "POST", "/Cubes('K0')/tm1.Update", update("Tail0", "Sales", json!(4)));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("Tail0", "Sales", json!(4)));
     soon(&fleet.n(1), "POST", ELEMENTS, elem("Tail1"));
     fleet.settle();
     fleet.stop(2);
     damage(&fleet.folder(2));
     soon(&fleet.n(0), "POST", ELEMENTS, elem("Tail2"));
-    soon(&fleet.n(1), "POST", "/Cubes('K1')/tm1.Update", update("Tail2", "Sales", json!(6)));
+    soon(&fleet.n(1), "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("Tail2", "Sales", json!(6)));
     let cfg = fleet.config(2);
     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Registry::open(&cfg)));
     match opened {
@@ -4216,7 +4324,7 @@ fn shard_leaders_cut_off_one_after_another_under_element_changes() {
 fn rules_changed_while_the_catalog_leader_stops() {
     let fleet = Fleet::new(3, 3);
     fleet.model(3, 3, 10);
-    soon(&fleet.n(0), "POST", "/Cubes('K2')/tm1.Update", update("R1", "Sales", json!(2)));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K2')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(2)));
     let cat = fleet.leader(None);
     let via = fleet.others(cat);
     let mut last_made = 0;
@@ -4311,7 +4419,7 @@ fn subsets_and_views_made_while_the_catalog_leader_is_killed() {
                 let (s, b) = if i % 2 == 0 {
                     n.call("POST", SUBSETS, Some(json!({ "Name": format!("S{i}"), "Expression": format!("{{[Region].[Region].[R{}]}}", i % 30) })))
                 } else {
-                    n.call("POST", "/Cubes('K1')/Views", Some(json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": format!("V{i}"), "MDX": q("K1", "Total", "Sales") })))
+                    n.call("POST", "/Cubes('K1')/Views", Some(json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": format!("V{i}"), "MDX": q("K1", "Total", "Sales") })))
                 };
                 out.push((i, told(s, &b), b));
                 std::thread::sleep(Duration::from_millis(10));
@@ -4345,7 +4453,7 @@ fn elements_deleted_while_the_shard_leader_is_killed() {
     fleet.model(3, 3, 120);
     let updates: Vec<Value> =
         (0..120).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Sales"), "Value": s + 1 })).collect();
-    soon(&fleet.n(0), "POST", "/Cubes('K1')/tm1.UpdateCells", json!({ "Updates": updates }));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K1')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let lead = fleet.leader(Some(fleet.shard("K1")));
     let via = fleet.others(lead);
     std::thread::scope(|sc| {
@@ -4458,11 +4566,16 @@ fn a_follower_killed_right_after_a_cube_was_made_again() {
     let cat = fleet.leader(None);
     let victim = fleet.others(cat)[0];
     let a = fleet.n(cat);
-    soon(&a, "POST", "/Cubes('K2')/tm1.Update", update("R1", "Sales", json!(5)));
+    soon(&a, "POST", concat!("/Cubes('K2')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(5)));
     for round in 0..3 {
         soon_delete(&a, "/Cubes('K2')");
         soon(&a, "POST", "/Cubes", cube("K2"));
-        soon(&a, "POST", "/Cubes('K2')/tm1.Update", update(&format!("R{}", 2 + round), "Sales", json!(round + 10)));
+        soon(
+            &a,
+            "POST",
+            concat!("/Cubes('K2')/", schema_alias!(), ".Update"),
+            update(&format!("R{}", 2 + round), "Sales", json!(round + 10)),
+        );
     }
     fleet.crash(victim);
     drop(a);
@@ -4484,12 +4597,12 @@ fn a_follower_cut_off_while_a_cube_is_deleted_beside_written_ones() {
     let cat = fleet.leader(None);
     let victim = fleet.others(cat)[1];
     let a = fleet.n(cat);
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", json!(1)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", json!(1)));
     fleet.settle();
     fleet.isolate(victim);
     soon_delete(&a, "/Cubes('K0')");
     for k in ["K1", "K2"] {
-        soon(&a, "POST", &format!("/Cubes('{k}')/tm1.Update"), update("R1", "Sales", json!(2)));
+        soon(&a, "POST", &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"), update("R1", "Sales", json!(2)));
     }
     fleet.rejoin(victim);
     drop(a);
@@ -4515,7 +4628,7 @@ fn the_cluster_restarted_in_each_order_between_element_changes() {
         }
         soon(&a, "POST", ELEMENTS, elem(e));
         for k in ["K0", "K1", "K2"] {
-            soon(&a, "POST", &format!("/Cubes('{k}')/tm1.Update"), update(e, "Units", json!(round + 1)));
+            soon(&a, "POST", &format!("/Cubes('{k}')/{SCHEMA_ALIAS}.Update"), update(e, "Units", json!(round + 1)));
         }
         drop(a);
         let model = fleet.agree(&["K0", "K1", "K2"]);
@@ -4593,7 +4706,7 @@ fn rebalancing_while_elements_are_made_and_written() {
     fleet.model(3, 3, 300);
     let updates: Vec<Value> =
         (0..300).map(|s| json!({ "Tuple@odata.bind": tuple(&format!("R{s}"), "Units"), "Value": s + 1 })).collect();
-    soon(&fleet.n(0), "POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    soon(&fleet.n(0), "POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let mut answer = (0, Value::Null);
     let made = elements_while(&fleet, &[0, 1, 2], "J", "K1", 600, || {
         std::thread::sleep(Duration::from_millis(100));
@@ -4684,7 +4797,7 @@ fn a_text_rule_over_an_attribute_changed_through_another_node() {
         "/Cubes('K0')",
         json!({ "Rules": "['Memo'] = S: UPPER(SUBST(ATTRS('Region', !Region, 'Zone'), 1, 3)) | '/' | STR(['Sales'] * 2, 1, 0);\n" }),
     );
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R2", "Sales", json!(4)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(4)));
     drop(a);
     for (round, zone) in ["northern", "southern", "ea", "western"].into_iter().enumerate() {
         let n = fleet.n((round + 1) % 3);
@@ -4710,7 +4823,7 @@ fn a_rule_reading_the_parent_total_follows_the_leaf_to_another_parent() {
     soon(&a, "POST", EDGES, edge("North", "R1", 1.0));
     soon(&a, "POST", EDGES, edge("South", "R2", 1.0));
     for (r, v) in [("R0", 1), ("R1", 2), ("R2", 40)] {
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update(r, "Sales", json!(v)));
+        soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update(r, "Sales", json!(v)));
     }
     // R0's parents are Total and North: the second one is asked for.
     soon(
@@ -4751,7 +4864,7 @@ fn a_dimension_emptied_and_filled_again_by_a_run_while_another_cube_is_written()
     for b in ["d0", "d1", "d2"] {
         let cell = json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('R0')",
             format!("Dimensions('Bay')/Hierarchies('Bay')/Elements('{b}')")] }], "Value": 9 });
-        soon(&a, "POST", "/Cubes('Bays')/tm1.Update", cell);
+        soon(&a, "POST", concat!("/Cubes('Bays')/", schema_alias!(), ".Update"), cell);
     }
     drop(a);
     fleet.process(
@@ -4782,7 +4895,7 @@ fn a_rule_over_a_cube_that_is_deleted_and_made_again() {
     let fleet = single_copies(2, 6);
     let a = fleet.n(0);
     soon(&a, "PATCH", "/Cubes('K1')", json!({ "Rules": "['Units'] = N: DB('K0', !Region, 'Sales') + 1;\n" }));
-    soon(&a, "POST", "/Cubes('K0')/tm1.Update", update("R3", "Sales", json!(10)));
+    soon(&a, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R3", "Sales", json!(10)));
     drop(a);
     all_answer(&fleet, &q("K1", "R3", "Units"), &[num(11.0)]);
     let b = fleet.n(1);
@@ -4790,7 +4903,7 @@ fn a_rule_over_a_cube_that_is_deleted_and_made_again() {
     soon(&b, "POST", "/Cubes", cube("K0"));
     all_answer(&fleet, &q("K1", "R3", "Units"), &[num(1.0)]);
     let c = fleet.n(2);
-    soon(&c, "POST", "/Cubes('K0')/tm1.Update", update("R3", "Sales", json!(4)));
+    soon(&c, "POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R3", "Sales", json!(4)));
     all_answer(&fleet, &q("K1", "R3", "Units"), &[num(5.0)]);
     fleet.agree(&["K0", "K1"]);
 }
@@ -4859,8 +4972,13 @@ fn a_sandbox_over_a_cube_that_is_deleted_and_made_again() {
     fleet.model(3, 3, 10);
     let a = fleet.n(0);
     soon(&a, "POST", "/Sandboxes", json!({ "Name": "Plan" }));
-    soon(&a, "POST", "/Cubes('K1')/tm1.Update", update("R2", "Sales", json!(3)));
-    soon(&a, "POST", "/Cubes('K1')/tm1.Update?!sandbox=Plan", update("R2", "Sales", json!(7)));
+    soon(&a, "POST", concat!("/Cubes('K1')/", schema_alias!(), ".Update"), update("R2", "Sales", json!(3)));
+    soon(
+        &a,
+        "POST",
+        concat!("/Cubes('K1')/", schema_alias!(), ".Update?!sandbox=Plan"),
+        update("R2", "Sales", json!(7)),
+    );
     let through = |n: &Node, sandbox: &str| -> Option<Value> {
         let (s, v) = n.call(
             "POST",
@@ -4900,7 +5018,12 @@ fn a_hierarchy_destroyed_and_made_again_with_other_members() {
     let fleet = single_copies(1, 6);
     let a = fleet.n(0);
     for r in 0..4 {
-        soon(&a, "POST", "/Cubes('K0')/tm1.Update", update(&format!("R{r}"), "Sales", json!(1 << r)));
+        soon(
+            &a,
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            update(&format!("R{r}"), "Sales", json!(1 << r)),
+        );
     }
     let make = |n: &Node, kids: &[&str]| {
         let mut elements: Vec<Value> = kids.iter().map(|k| json!({ "Name": k })).collect();
@@ -4940,7 +5063,7 @@ fn a_request_through_a_node_held_behind_is_answered_once_its_catalog_caught_up()
     let cat = fleet.leader(None);
     let lag = fleet.others(cat)[0];
     let (a, l) = (fleet.n(cat), fleet.n(lag));
-    let view = |r: usize| json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Look", "MDX": q("K0", &format!("R{r}"), "Sales") });
+    let view = |r: usize| json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Look", "MDX": q("K0", &format!("R{r}"), "Sales") });
     let process = |k: usize| json!({ "Name": "Spare", "PrologProcedure": format!("x = {k};") });
     soon(&a, "POST", "/Cubes('K0')/Views", view(0));
     soon(&a, "POST", "/Processes", process(0));

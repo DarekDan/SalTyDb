@@ -25,6 +25,8 @@
 //! The thread counts double up to the machine's own threads (and those):
 //! a machine of many cores shows what one of a few cannot.
 
+use saltydb_core::name_prefix;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -751,7 +753,12 @@ fn an_element_added_with_its_cell_is_never_seen_without_it() {
         });
         for _ in 0..4 {
             sc.spawn(move || {
-                let q = mdx::parse_query("SELECT {TM1SUBSETALL([K].[K])} ON 0 FROM [A] WHERE ([M].[M].[x])").unwrap();
+                let q = mdx::parse_query(concat!(
+                    "SELECT {",
+                    name_prefix!(),
+                    "SUBSETALL([K].[K])} ON 0 FROM [A] WHERE ([M].[M].[x])"
+                ))
+                .unwrap();
                 let mut seen = 0;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) || seen == 0 {
                     let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap();

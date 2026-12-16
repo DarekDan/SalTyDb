@@ -1,6 +1,10 @@
 //! Sessions and signing in: cookies, sign-outs, limits of what a request
 //! may carry, passwords, impersonation, application tokens.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 
 fn cookie(a: &Answer) -> String {
@@ -94,7 +98,7 @@ fn a_session_is_closed_by_its_user_or_an_administrator() {
     let c = cookie(&s.by("u1", "GET", "ActiveUser", Value::Null));
     let id = s.send("GET", "ActiveSession", &[("Cookie", &c)], &Value::Null).body["ID"].clone();
     let path = format!(
-        "Sessions({})/tm1.Close",
+        "Sessions({})/{SCHEMA_ALIAS}.Close",
         id.as_i64().map_or(id.as_str().unwrap_or("0").to_string(), |n| n.to_string())
     );
     assert!(s.by("u2", "POST", &path, json!({})).status >= 400);
@@ -125,7 +129,7 @@ fn a_session_subset_goes_with_its_session() {
     let with = |m: &str, p: &str, b: Value| s.send(m, p, &[("Cookie", &c)], &b);
     let made = with(
         "POST",
-        &format!("{h}/tm1.CreateSessionSubset"),
+        &format!("{h}/{SCHEMA_ALIAS}.CreateSessionSubset"),
         json!({ "Subset": { "Name": "Tmp", "Expression": "{[A].[A].[b]}" } }),
     );
     assert_eq!(made.status, 201, "{}", made.text);
@@ -134,7 +138,7 @@ fn a_session_subset_goes_with_its_session() {
         "b"
     );
     assert_eq!(s.by("Admin", "GET", &format!("{h}/SessionSubsets('Tmp')"), Value::Null).status, 404);
-    s.send("POST", "ActiveSession/tm1.Close", &[("Cookie", &c)], &json!({}));
+    s.send("POST", concat!("ActiveSession/", schema_alias!(), ".Close"), &[("Cookie", &c)], &json!({}));
     let m = admin(&s, "GET", &format!("{h}/Subsets?$select=Name"), Value::Null);
     assert!(names(&m.body).is_empty());
 }

@@ -1036,8 +1036,9 @@ impl<'db> Run<'db, '_> {
                             dimension: d.clone(),
                             hierarchy: d.clone(),
                             subset: SubsetRef::Expression(format!(
-                                "{{TM1SUBSETALL([{0}].[{0}])}}",
-                                d.replace(']', "]]")
+                                "{{{1}SUBSETALL([{0}].[{0}])}}",
+                                d.replace(']', "]]"),
+                                saltydb_core::compat::NAME_PREFIX
                             )),
                         },
                         selected: None,

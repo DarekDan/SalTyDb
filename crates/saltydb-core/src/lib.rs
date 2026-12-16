@@ -5,6 +5,7 @@ pub mod annotation;
 pub mod audit;
 pub mod cancel;
 mod checkpoint;
+pub mod compat;
 pub mod config;
 pub mod context;
 pub(crate) use saltydb_store::cow;

@@ -1,3 +1,5 @@
+use saltydb_core::compat::NAME_PREFIX;
+use saltydb_core::name_prefix;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -288,14 +290,14 @@ fn non_empty_and_set_functions() {
         run(&db, &format!("SELECT NON EMPTY {R}.[Total].Children ON 0 FROM [Sales] WHERE ({MO}.[Feb], {ME}.[Sales])"));
     assert_eq!(names(&r, 0), ["North", "Other"]);
     let cases: &[(&str, &[&str])] = &[
-        ("TM1SubsetAll([Region].[Region])", &["Total", "North", "South", "Other", "West"]),
+        (concat!(name_prefix!(), "SubsetAll([Region].[Region])"), &["Total", "North", "South", "Other", "West"]),
         ("[Region].[Region].Members", &["Total", "North", "South", "Other", "West"]),
         ("Descendants([Region].[Region].[Total], 1)", &["North", "South", "Other"]),
         ("Descendants([Region].[Region].[Total], 2, SELF_AND_BEFORE)", &["Total", "North", "South", "Other", "West"]),
         ("Descendants([Region].[Region].[Total], , LEAVES)", &["North", "South", "West"]),
-        ("TM1FilterByLevel(TM1SubsetAll([Region].[Region]), 0)", &["North", "South", "West"]),
-        ("TM1FilterByPattern(TM1SubsetAll([Region].[Region]), \"*th\")", &["North", "South"]),
-        ("TM1Sort(TM1SubsetAll([Region].[Region]), DESC)", &["West", "Total", "South", "Other", "North"]),
+        (concat!(name_prefix!(), "FilterByLevel(", name_prefix!(), "SubsetAll([Region].[Region]), 0)"), &["North", "South", "West"]),
+        (concat!(name_prefix!(), "FilterByPattern(", name_prefix!(), "SubsetAll([Region].[Region]), \"*th\")"), &["North", "South"]),
+        (concat!(name_prefix!(), "Sort(", name_prefix!(), "SubsetAll([Region].[Region]), DESC)"), &["West", "Total", "South", "Other", "North"]),
         ("Filter([Region].[Region].[Total].Children, ([Month].[Month].[Jan], [Measure].[Measure].[Sales]) > 6)", &["North"]),
         ("Order([Region].[Region].[Total].Children, ([Month].[Month].[Q1], [Measure].[Measure].[Sales]), BDESC)", &["North", "South", "Other"]),
         ("TopCount([Region].[Region].[Total].Children, 2, ([Month].[Month].[Q1], [Measure].[Measure].[Sales]))", &["North", "South"]),
@@ -554,8 +556,8 @@ fn query_sets_are_worked_out_once() {
     let (_d, db) = db();
     let model = db.model();
     let query = format!(
-        "WITH SET [Leaves] AS {{TM1FILTERBYLEVEL({{TM1SUBSETALL({R})}}, 0)}} \
-         SET [Unused] AS {{TM1SUBSETALL({MO})}} \
+        "WITH SET [Leaves] AS {{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL({R})}}, 0)}} \
+         SET [Unused] AS {{{NAME_PREFIX}SUBSETALL({MO})}} \
          MEMBER {ME}.[Counted] AS COUNT([Leaves]) \
          MEMBER {ME}.[Count of] AS [Leaves].Count \
          MEMBER {ME}.[Summed] AS SUM([Leaves], {ME}.[Sales]) \
@@ -588,7 +590,7 @@ fn query_sets_are_worked_out_once() {
 
     // A set that reads another: each once.
     let q = mdx::parse_query(&format!(
-        "WITH SET [All] AS {{TM1SUBSETALL({R})}} SET [Low] AS {{TM1FILTERBYLEVEL([All], 0)}} \
+        "WITH SET [All] AS {{{NAME_PREFIX}SUBSETALL({R})}} SET [Low] AS {{{NAME_PREFIX}FILTERBYLEVEL([All], 0)}} \
          MEMBER {ME}.[N] AS COUNT([Low]) + COUNT([All]) \
          SELECT {{{ME}.[N]}} ON 0, [Low] ON 1 FROM [Sales]"
     ))
@@ -748,12 +750,13 @@ fn head_of_filter_short_circuits() {
     let (_d, db) = db();
     let model = db.model();
     let counter = Hide { hidden: u32::MAX, calls: AtomicUsize::new(0) };
-    let q = mdx::parse_query(&format!("SELECT Head(Filter(TM1SubsetAll({R}), 1 = 1), 2) ON 0 FROM [Sales]")).unwrap();
+    let q = mdx::parse_query(&format!("SELECT Head(Filter({NAME_PREFIX}SubsetAll({R}), 1 = 1), 2) ON 0 FROM [Sales]"))
+        .unwrap();
     let r = mdx::execute(&model, &q, MdxOptions::default(), &counter).unwrap();
     assert_eq!(names(&r, 0), ["Total", "North"]);
     let short = counter.calls.load(Ordering::Relaxed);
     let full = Hide { hidden: u32::MAX, calls: AtomicUsize::new(0) };
-    let q = mdx::parse_query(&format!("SELECT Filter(TM1SubsetAll({R}), 1 = 1) ON 0 FROM [Sales]")).unwrap();
+    let q = mdx::parse_query(&format!("SELECT Filter({NAME_PREFIX}SubsetAll({R}), 1 = 1) ON 0 FROM [Sales]")).unwrap();
     mdx::execute(&model, &q, MdxOptions::default(), &full).unwrap();
     assert!(
         short < full.calls.load(Ordering::Relaxed),
@@ -802,8 +805,8 @@ fn multi_parent_members_are_path_aware() {
     assert_eq!(u[1], "[Region].[Region].[Total^North]");
     assert_eq!(u[5], "[Region].[Region].[Other^North]");
     assert_eq!(r.axes[0].tuples.at(5)[0].weight, -2.0);
-    // TM1SubsetAll stays unique, in index order.
-    let r = run(&db, &format!("SELECT TM1SubsetAll({R}) ON 0 FROM [Sales]"));
+    // The subset of all members stays unique, in index order.
+    let r = run(&db, &format!("SELECT {NAME_PREFIX}SubsetAll({R}) ON 0 FROM [Sales]"));
     assert_eq!(names(&r, 0), ["Total", "North", "South", "Other", "West"]);
     // A caret path picks the member under that parent.
     let r = run(&db, &format!("SELECT {{{R}.[Other^North].Parent}} ON 0 FROM [Sales]"));
@@ -824,7 +827,7 @@ fn multi_parent_members_are_path_aware() {
 fn set_operators_compare_elements_under_two_parents() {
     let (_d, db) = db();
     db.execute(vec![edge("Region", "Other", "North", -2.0)]).unwrap();
-    let leaves = format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL({R})}}, 0)}}");
+    let leaves = format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL({R})}}, 0)}}");
     let other = format!("{{DESCENDANTS({R}.[Other])}}");
     let rows = |set: String| {
         let r = run(&db, &format!("SELECT {{{ME}.[Sales]}} ON 0, {set} ON 1 FROM [Sales]"));
@@ -926,8 +929,8 @@ fn sparse_non_empty_equals_the_full_grid() {
         db.write_cell(cube, &["A10".into(), "B7".into(), "C0".into()], -4.0).unwrap();
     }
     db.write_cell("Plain", &["A3".into(), "B3".into(), "Note".into()], "text").unwrap();
-    let leaves = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 0)}}");
-    let all = |d: &str| format!("{{TM1SUBSETALL([{d}].[{d}])}}");
+    let leaves = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 0)}}");
+    let all = |d: &str| format!("{{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}");
     let queries = [
         format!(
             "SELECT {} ON 0, NON EMPTY {{CROSSJOIN({}, {})}} ON 1 FROM [CUBE]",
@@ -1091,17 +1094,17 @@ fn generated_query_shapes() {
     assert_eq!(values(&r), ["10"]);
     // The first member of a subset, and the one before it.
     let r = probe(&format!(
-        "SELECT {{TM1SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0)}} ON 0 FROM [Sales] WHERE ({R}.[North], {ME}.[Sales])"
+        "SELECT {{{NAME_PREFIX}SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0)}} ON 0 FROM [Sales] WHERE ({R}.[North], {ME}.[Sales])"
     ));
     assert_eq!(names(&r, 0), ["Feb"]);
     let r = probe(&format!(
-        "SELECT {{TM1SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0).Lag(1)}} ON 0 FROM [Sales] WHERE ({R}.[North], {ME}.[Sales])"
+        "SELECT {{{NAME_PREFIX}SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0).Lag(1)}} ON 0 FROM [Sales] WHERE ({R}.[North], {ME}.[Sales])"
     ));
     assert_eq!(names(&r, 0), ["Jan"]);
     assert_eq!(values(&r), ["10"]);
     // A calculated member as the difference of two tuples built that way.
     let r = probe(&format!(
-        "WITH MEMBER {R}.[Gap] AS (TM1SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0), {R}.[North]) - (TM1SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0).Lag(1), {R}.[North]), SOLVE_ORDER=7 \
+        "WITH MEMBER {R}.[Gap] AS ({NAME_PREFIX}SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0), {R}.[North]) - ({NAME_PREFIX}SubsetToSet({MO}, \"Open Months\", \"public\").Item(0).Item(0).Lag(1), {R}.[North]), SOLVE_ORDER=7 \
          MEMBER {MO}.[Blank] AS null, SOLVE_ORDER=6 \
          SELECT NON EMPTY({{{{{MO}.[Jan]}} * {{{R}.[North]}}, {{{MO}.[Blank]}} * {{{R}.[Gap]}}}}) DIMENSION PROPERTIES MEMBER_NAME ON 0 FROM [Sales] WHERE ({ME}.[Sales])"
     ));
@@ -1171,7 +1174,7 @@ fn rollups_defined_in_a_query() {
     let r = run(
         &db,
         &format!(
-            "WITH MEMBER {R}.[Big] AS Aggregate(FILTER({{TM1FILTERBYLEVEL({{{R}.Members}}, 0)}}, {ME}.[Sales] > 4)) \
+            "WITH MEMBER {R}.[Big] AS Aggregate(FILTER({{{NAME_PREFIX}FILTERBYLEVEL({{{R}.Members}}, 0)}}, {ME}.[Sales] > 4)) \
              MEMBER {R}.[One] AS Aggregate({{{R}.[North]}}) \
              SELECT {{{R}.[Big], {R}.[One]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan], {ME}.[Sales])"
         ),
@@ -1252,7 +1255,7 @@ fn calculated_members_in_blocks_equal_the_interpreter() {
          MEMBER {cm}.[Here] AS {cm}.CurrentMember.Name \
          MEMBER {cm}.[Text] AS {cm}.[Note] \
          MEMBER [A].[A].[Both] AS [A].[A].[A0] + [A].[A].[A1]          MEMBER {cm}.[Before] AS ({cm}.[C0], [A].[A].CurrentMember.PrevMember)          MEMBER {cm}.[Some] AS SUM({{{cm}.[C0], {cm}.[C2], {cm}.[CG1]}}) 
-         SET [As] AS {{TM1FILTERBYLEVEL({{TM1SUBSETALL([A].[A])}}, 0)}} 
+         SET [As] AS {{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([A].[A])}}, 0)}} 
          MEMBER {cm}.[Place] AS RANK([A].[A].CurrentMember, [As], {cm}.[C0]) 
          MEMBER {cm}.[Pos] AS RANK([A].[A].CurrentMember, [As]) 
          MEMBER {cm}.[Part] AS {cm}.[C0] / SUM({{[A].[A].[AG0], [A].[A].[AG1], [A].[A].[AG2]}}, {cm}.[C0]) 
@@ -1261,8 +1264,8 @@ fn calculated_members_in_blocks_equal_the_interpreter() {
          MEMBER {cm}.[Last] AS ORDER([As], {cm}.[C0], BASC).ITEM(0).ITEM(0).Name 
          MEMBER {cm}.[Left] AS COUNT(EXCEPT([As], {{[A].[A].CurrentMember}})) + COUNT(INTERSECT([As], {{[A].[A].CurrentMember, [A].[A].[A1]}})) "
     );
-    let leaves = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 0)}}");
-    let all = |d: &str| format!("{{TM1SUBSETALL([{d}].[{d}])}}");
+    let leaves = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 0)}}");
+    let all = |d: &str| format!("{{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}");
     let simple =
         format!("{cm}.[C0], {cm}.[CG0], {cm}.[Diff], {cm}.[Share], {cm}.[Flag], {cm}.[Neg], {cm}.[Twice], {cm}.[Gone], {cm}.[Mag], {cm}.[Near], {cm}.[Whole], {cm}.[Has], {cm}.[Or]");
     let queries = [
@@ -1438,10 +1441,14 @@ fn a_member_under_two_parents_is_its_first_occurrence() {
     db.execute(ops).unwrap();
     db.write_cell("Wharf", &["a1".into(), "v".into()], 1.0).unwrap();
     db.write_cell("Wharf", &["a2".into(), "v".into()], 2.0).unwrap();
-    let q = mdx::parse_query(
+    let q = mdx::parse_query(concat!(
         "WITH MEMBER [Fig].[Fig].[Prev] AS ([Fig].[Fig].[v], [Kite].[Kite].CurrentMember.PrevMember) \
-         SELECT {[Fig].[Fig].[v], [Fig].[Fig].[Prev]} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Kite].[Kite])}, 0)} ON 1 FROM [Wharf]",
-    )
+         SELECT {[Fig].[Fig].[v], [Fig].[Fig].[Prev]} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Kite].[Kite])}, 0)} ON 1 FROM [Wharf]"
+    ))
     .unwrap();
     for opts in [MdxOptions::default(), MdxOptions { cell_by_cell: true, ..MdxOptions::default() }] {
         let r = mdx::execute(&db.model(), &q, opts, &AllowAll).unwrap();
@@ -1518,14 +1525,14 @@ fn an_empty_axis_is_one_empty_tuple() {
     }
 }
 
-/// `TM1Member` gives the member at an index of a member or a tuple; an
-/// axis marked `TM1IGNORE_BADTUPLES` leaves out the tuples that name
+/// `compat::MEMBER` gives the member at an index of a member or a tuple; an
+/// axis marked `compat::IGNORE_BAD_TUPLES` leaves out the tuples that name
 /// members that do not exist (unmarked, the query fails), as on the
 /// reference server.
 #[test]
-fn tm1_member_and_ignore_bad_tuples() {
+fn member_at_index_and_ignore_bad_tuples() {
     let (_d, db) = db();
-    let r = run(&db, &format!("SELECT {{TM1Member({R}.[North], 0)}} ON 0, {{TM1Member(({R}.[South], {MO}.[Jan]), 1)}} ON 1 FROM [Sales] WHERE ({ME}.[Sales])"));
+    let r = run(&db, &format!("SELECT {{{NAME_PREFIX}Member({R}.[North], 0)}} ON 0, {{{NAME_PREFIX}Member(({R}.[South], {MO}.[Jan]), 1)}} ON 1 FROM [Sales] WHERE ({ME}.[Sales])"));
     assert_eq!((names(&r, 0), names(&r, 1)), (vec!["North".to_string()], vec!["Jan".to_string()]));
     // (Members of different hierarchies are no set: refused, as on the
     // reference server, "Tuple has incorrect dimensionality for its set".)
@@ -1567,9 +1574,9 @@ fn tm1_member_and_ignore_bad_tuples() {
     assert!(again.members().len() < again.len() * 2);
     assert_eq!(shown(&again.head(3)), shown(&again)[..6]);
     assert!(again.get(again.len()).is_none());
-    let r = run(&db, &format!("SELECT TM1IGNORE_BADTUPLES {{{R}.[North], {R}.[Nowhere], {R}.[South]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan], {ME}.[Sales])"));
+    let r = run(&db, &format!("SELECT {NAME_PREFIX}IGNORE_BADTUPLES {{{R}.[North], {R}.[Nowhere], {R}.[South]}} ON 0 FROM [Sales] WHERE ({MO}.[Jan], {ME}.[Sales])"));
     assert_eq!(names(&r, 0), ["North", "South"]);
-    let r = run(&db, &format!("SELECT NON EMPTY TM1Ignore_BadTuples {{({R}.[North], {MO}.[Jan]), ({R}.[Nowhere], {MO}.[Jan])}} ON 0 FROM [Sales] WHERE ({ME}.[Sales])"));
+    let r = run(&db, &format!("SELECT NON EMPTY {NAME_PREFIX}Ignore_BadTuples {{({R}.[North], {MO}.[Jan]), ({R}.[Nowhere], {MO}.[Jan])}} ON 0 FROM [Sales] WHERE ({ME}.[Sales])"));
     assert_eq!(names(&r, 0), ["North|Jan"]);
     let model = db.model();
     let q = mdx::parse_query(&format!("SELECT {{{R}.[North], {R}.[Nowhere]}} ON 0 FROM [Sales]")).unwrap();

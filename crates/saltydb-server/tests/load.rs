@@ -21,6 +21,9 @@
 //! client thread keeps one session). `SALTYDB_LOAD_RESET=1` deletes the
 //! test's objects there first.
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+
 /// The server binary's allocator.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -246,7 +249,7 @@ fn setup(base: &str) {
     let updates: Vec<Value> = (0..PRODUCTS)
         .map(|p| json!({ "Tuple@odata.bind": [el("Product", &product(p)), el("PriceM", "Price")], "Value": price(p) }))
         .collect();
-    ok(base, "POST", "Cubes('Prices')/tm1.UpdateCells", json!({ "Updates": updates }));
+    ok(base, "POST", concat!("Cubes('Prices')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     ok(
         base,
         "POST",
@@ -354,7 +357,7 @@ fn run(settings: Settings) -> Value {
             batch.push(json!({ "Tuple@odata.bind": [el("Region", &region(key.0)), el("Product", &product(key.1)), el("Month", &month(key.2)), el("Measure", "Units")], "Value": v }));
             preloaded.insert(key, v);
         }
-        ok(&base, "POST", "Cubes('Sales')/tm1.UpdateCells", json!({ "Updates": batch }));
+        ok(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": batch }));
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Mutex::new(Stats::default()));
@@ -385,7 +388,7 @@ fn run(settings: Settings) -> Value {
                     cells.push((key, v));
                 }
                 let started = Instant::now();
-                let (s, body) = call(&base, "POST", "Cubes('Sales')/tm1.UpdateCells", &json!({ "Updates": batch }));
+                let (s, body) = call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".UpdateCells"), &json!({ "Updates": batch }));
                 stats.lock().unwrap().record("write 20 cells", started.elapsed(), s, &body);
                 if (200..300).contains(&s) {
                     written.extend(cells);
@@ -397,9 +400,15 @@ fn run(settings: Settings) -> Value {
     for _ in 0..settings.readers {
         let (base, stop, stats, violations) = (node(), stop.clone(), stats.clone(), violations.clone());
         handles.push(std::thread::spawn(move || {
-            let mdx = "SELECT {[Measure].[Measure].[Units], [Measure].[Measure].[Sales]} ON 0, \
-                       {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] \
-                       WHERE ([Region].[Region].[All Regions], [Month].[Month].[Year])";
+            let mdx = concat!(
+                "SELECT {[Measure].[Measure].[Units], [Measure].[Measure].[Sales]} ON 0, \
+                       {",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] \
+                       WHERE ([Region].[Region].[All Regions], [Month].[Month].[Year])"
+            );
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
                 let (s, body) = call(&base, "POST", "ExecuteMDX?$expand=Cells($select=Value)", &json!({ "MDX": mdx }));
@@ -424,7 +433,12 @@ fn run(settings: Settings) -> Value {
         handles.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
-                let (s, body) = call(&base, "POST", "Processes('Bump')/tm1.ExecuteWithReturn", &json!({}));
+                let (s, body) = call(
+                    &base,
+                    "POST",
+                    concat!("Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"),
+                    &json!({}),
+                );
                 stats.lock().unwrap().record("process run", started.elapsed(), s, &body);
                 if s == 201 && body["ProcessExecuteStatusCode"] == "CompletedSuccessfully" {
                     bumps.fetch_add(1, Ordering::Relaxed);

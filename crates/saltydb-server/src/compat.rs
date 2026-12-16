@@ -5,19 +5,44 @@
 //! them only through this module.
 //!
 //! (What a model itself is written in is not here: the names of MDX
-//! functions and of data-source kinds are where the engine matches them,
-//! and the installer and the port tool name the product they bring a
+//! functions and of data-source kinds are in `saltydb_core::compat` and
+//! `saltydb_ti::compat`, and the installer and the port tool name the product they bring a
 //! model from in what they tell their user.)
 
+/// The namespace, the alias and the sandbox header as literals, for
+/// `concat!` (tests write requests with them).
+#[macro_export]
+macro_rules! type_namespace {
+    () => {
+        "ibm.tm1.api.v1"
+    };
+}
+
+/// See `type_namespace!`.
+#[macro_export]
+macro_rules! schema_alias {
+    () => {
+        "tm1"
+    };
+}
+
+/// See `type_namespace!`.
+#[macro_export]
+macro_rules! sandbox_header {
+    () => {
+        "TM1-Sandbox"
+    };
+}
+
 /// Namespace of qualified OData type names (`<namespace>.NativeView`).
-pub const TYPE_NAMESPACE: &str = "ibm.tm1.api.v1";
+pub const TYPE_NAMESPACE: &str = type_namespace!();
 
 /// Schema alias of bound actions and type casts (`<alias>.UpdateCells`).
-pub const SCHEMA_ALIAS: &str = "tm1";
+pub const SCHEMA_ALIAS: &str = schema_alias!();
 
 /// The request header that names the sandbox a request works in (the query
 /// parameter `!sandbox` does the same).
-pub const SANDBOX_HEADER: &str = "TM1-Sandbox";
+pub const SANDBOX_HEADER: &str = sandbox_header!();
 
 /// The request header an administrator names another user in, to make the
 /// request (and the session it opens) as that user.

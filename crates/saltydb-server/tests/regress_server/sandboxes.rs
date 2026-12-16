@@ -1,6 +1,12 @@
 //! Sandboxes through REST: views, cellsets, batches, processes and requests
 //! answered later inside one; publishing beside other writes.
 
+use saltydb_server::sandbox_header;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 
 fn make(s: &Server, name: &str) {
@@ -8,10 +14,10 @@ fn make(s: &Server, name: &str) {
     assert_eq!(a.status, 201, "{}", a.text);
 }
 
-const IN: (&str, &str) = ("TM1-Sandbox", "S");
+const IN: (&str, &str) = (sandbox_header!(), "S");
 
 fn put_in(s: &Server, a: &str, m: &str, v: impl Into<Value>) -> Answer {
-    s.send("POST", "Cubes('C')/tm1.Update", &[IN], &update(a, m, v))
+    s.send("POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[IN], &update(a, m, v))
 }
 
 fn seen(s: &Server, a: &str, m: &str) -> Value {
@@ -37,8 +43,8 @@ fn a_sandbox_by_parameter_header_and_none() {
     let by = |path: &str, h: &[(&str, &str)]| s.send("POST", path, h, &q).body["Cells"][0]["Value"].clone();
     let x = "ExecuteMDX?$expand=Cells($select=Value)";
     assert_eq!(by(&format!("{x}&!sandbox=S"), &[]), 12);
-    assert_eq!(by(x, &[("TM1-Sandbox", "s")]), 12);
-    assert_eq!(by(x, &[("TM1-Sandbox", "[Base]")]), 3);
+    assert_eq!(by(x, &[(sandbox_header!(), "s")]), 12);
+    assert_eq!(by(x, &[(sandbox_header!(), "[Base]")]), 3);
     assert_eq!(by(x, &[]), 3);
 }
 
@@ -46,11 +52,16 @@ fn a_sandbox_by_parameter_header_and_none() {
 #[test]
 fn a_view_inside_a_sandbox() {
     let s = boxed();
-    s.ok("POST", "Cubes('C')/Views", json!({ "@odata.type": "#ibm.tm1.api.v1.MDXView", "Name": "V", "MDX": "SELECT {[A].[A].[Tot]} ON 0 FROM [C] WHERE ([M].[M].[v])" }));
+    s.ok("POST", "Cubes('C')/Views", json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "V", "MDX": "SELECT {[A].[A].[Tot]} ON 0 FROM [C] WHERE ([M].[M].[v])" }));
     put_in(&s, "b", "v", 100);
     let run = |h: &[(&str, &str)]| {
-        s.send("POST", "Cubes('C')/Views('V')/tm1.Execute?$expand=Cells($select=Value)", h, &json!({})).body["Cells"][0]
-            ["Value"]
+        s.send(
+            "POST",
+            concat!("Cubes('C')/Views('V')/", schema_alias!(), ".Execute?$expand=Cells($select=Value)"),
+            h,
+            &json!({}),
+        )
+        .body["Cells"][0]["Value"]
             .clone()
     };
     assert_eq!((run(&[IN]), run(&[])), (json!(101), json!(3)));
@@ -69,7 +80,7 @@ fn a_cellset_of_a_sandbox_writes_into_it() {
     let id = cs.body["ID"].as_str().unwrap().to_string();
     let a = s.send(
         "POST",
-        &format!("Cellsets('{id}')/tm1.UpdateCells"),
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
         &[IN],
         &json!({ "Updates": [{ "Ordinal": 0, "Value": 50 }] }),
     );
@@ -81,7 +92,12 @@ fn a_cellset_of_a_sandbox_writes_into_it() {
 #[test]
 fn a_request_answered_later_stays_in_its_sandbox() {
     let s = boxed();
-    let a = s.send("POST", "Cubes('C')/tm1.Update", &[IN, ("Prefer", "respond-async")], &update("a", "v", 9));
+    let a = s.send(
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        &[IN, ("Prefer", "respond-async")],
+        &update("a", "v", 9),
+    );
     assert_eq!(a.status, 202);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while seen(&s, "a", "v") != json!(9) {
@@ -100,7 +116,7 @@ fn publishing_writes_only_what_was_changed() {
     put_in(&s, "b", "v", 0);
     put_in(&s, "a", "s", "text");
     put(&s, "c", "v", 4);
-    assert_eq!(s.post("Sandboxes('S')/tm1.Publish", json!({})).status, 204);
+    assert_eq!(s.post(concat!("Sandboxes('S')/", schema_alias!(), ".Publish"), json!({})).status, 204);
     assert_eq!((cell(&s, "a", "v"), cell(&s, "b", "v"), cell(&s, "c", "v")), (json!(10), Value::Null, json!(4)));
     assert_eq!(cell(&s, "a", "s"), "text");
     // Empty now: a change of the base shows inside.
@@ -114,11 +130,11 @@ fn publishing_writes_only_what_was_changed() {
 fn a_publish_that_fails_keeps_the_sandbox() {
     let s = boxed();
     put_in(&s, "a", "v", 10);
-    s.ok("POST", "Cubes('C')/tm1.Lock", json!({}));
-    assert!(s.post("Sandboxes('S')/tm1.Publish", json!({})).status >= 400);
-    s.ok("POST", "Cubes('C')/tm1.Unlock", json!({}));
+    s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".Lock"), json!({}));
+    assert!(s.post(concat!("Sandboxes('S')/", schema_alias!(), ".Publish"), json!({})).status >= 400);
+    s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".Unlock"), json!({}));
     assert_eq!((seen(&s, "a", "v"), cell(&s, "a", "v")), (json!(10), json!(1)));
-    assert_eq!(s.post("Sandboxes('S')/tm1.Publish", json!({})).status, 204);
+    assert_eq!(s.post(concat!("Sandboxes('S')/", schema_alias!(), ".Publish"), json!({})).status, 204);
     assert_eq!(cell(&s, "a", "v"), 10);
 }
 
@@ -128,7 +144,7 @@ fn refusals_inside_are_those_outside() {
     let s = boxed();
     for (a, m, v) in [("Tot", "v", json!(5)), ("a", "v", json!("abc")), ("nope", "v", json!(1))] {
         let inside = put_in(&s, a, m, v.clone());
-        let outside = s.post("Cubes('C')/tm1.Update", update(a, m, v));
+        let outside = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update(a, m, v));
         assert!(inside.status >= 400);
         assert_eq!((inside.status, inside.code()), (outside.status, outside.code()), "{a} {m}");
     }
@@ -159,11 +175,11 @@ fn model_changes_are_everyones() {
 fn a_batch_over_two_sandboxes() {
     let s = boxed();
     make(&s, "T");
-    let w = |id: &str, sb: &str, v: i32| json!({ "id": id, "method": "POST", "url": format!("Cubes('C')/tm1.Update?!sandbox={sb}"), "headers": { "Content-Type": "application/json" }, "body": update("a", "v", v) });
+    let w = |id: &str, sb: &str, v: i32| json!({ "id": id, "method": "POST", "url": format!("Cubes('C')/{SCHEMA_ALIAS}.Update?!sandbox={sb}"), "headers": { "Content-Type": "application/json" }, "body": update("a", "v", v) });
     let a = s.post("$batch", json!({ "requests": [w("1", "S", 5), w("2", "T", 6)] }));
     assert_eq!(a.status, 200);
     assert_eq!(seen(&s, "a", "v"), 5);
-    let t = values_at(&s, "", &[("TM1-Sandbox", "T")], "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])");
+    let t = values_at(&s, "", &[(sandbox_header!(), "T")], "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[v])");
     assert_eq!((t[0].clone(), cell(&s, "a", "v")), (json!(6), json!(1)));
 }
 
