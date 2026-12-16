@@ -185,7 +185,7 @@ struct Cells {
     /// of them).
     overlay: Arc<Overlay>,
     /// A sandbox overlay's base as it was when the overlay was made (see
-    /// [`Cube::frozen_private_copy`]): what it reads under its writes
+    /// [`Cube::frozen_cells`]): what it reads under its writes
     /// instead of the base's cells as they are at each read.
     frozen: Option<Arc<CellStore>>,
     /// The cells as they were at a registered snapshot's version, made once
@@ -1971,37 +1971,28 @@ impl Cube {
         c
     }
 
-    /// A sandbox's overlay over `base`, and the base version it reads: a
-    /// private copy over the base's cells as they are now (the store
-    /// frozen: its runs shared, its recent writes copied). A sandbox's
-    /// readers hold its overlay for a whole query: over the base as it is
-    /// at each read, a query saw base writes land halfway through it
-    /// (totals of one state, leaves of the next). A newer base gets a new
-    /// overlay.
-    pub(crate) fn frozen_private_copy(base: &Arc<Cube>) -> (Cube, u64) {
-        let c = Cube::private_copy(base);
-        let (frozen, version) = {
-            // (The version is published under the cells' lock: it is the
-            // version of the cells copied.)
-            let b = base.store.read();
-            (Arc::new(b.store.clone()), base.data_version())
-        };
-        c.store.write().frozen = Some(frozen);
-        (c, version)
+    /// The base's cells as they are now, frozen (its runs shared, its recent
+    /// writes copied), and the version they are of: what a sandbox's
+    /// overlay reads under its cells. A sandbox's readers hold its overlay
+    /// for a whole query: over the base as it is at each read, a query saw
+    /// base writes land halfway through it (totals of one state, leaves of
+    /// the next). A newer base gets a new overlay.
+    pub(crate) fn frozen_cells(base: &Arc<Cube>) -> (Arc<CellStore>, u64) {
+        // (The version is published under the cells' lock: it is the
+        // version of the cells copied.)
+        let b = base.store.read();
+        (Arc::new(b.store.clone()), base.data_version())
     }
 
-    /// Another private copy over the same base (frozen as this one's is)
-    /// holding this one's writes so far, shared until either is written:
-    /// a sandbox's overlay brought up to date for new readers while readers
-    /// of this one go on reading it as it was.
-    pub(crate) fn private_fork(&self) -> Cube {
-        let base = self.base.as_ref().expect("a private copy");
+    /// A sandbox's overlay: a private copy of `base` that reads `cells`
+    /// over `frozen` (see [`Self::frozen_cells`]). The cells are the
+    /// sandbox's own, shared, not copied.
+    pub(crate) fn sandbox_overlay(base: &Arc<Cube>, frozen: Arc<CellStore>, cells: Arc<Overlay>) -> Cube {
         let c = Cube::private_copy(base);
         {
-            let from = self.store.read();
             let mut to = c.store.write();
-            to.overlay = from.overlay.clone();
-            to.frozen = from.frozen.clone();
+            to.overlay = cells;
+            to.frozen = Some(frozen);
         }
         c
     }

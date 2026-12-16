@@ -65,6 +65,8 @@ impl DatabaseConfig {
             },
             processes: self.processes.clone(),
             host: HostSettings::new(self.security.clone()),
+            // (The server sets it where users sign in: see `Registry::open`.)
+            max_sandbox_cells_per_user: 0,
         }
     }
 
@@ -680,6 +682,10 @@ pub struct ServerConfig {
     /// their turn and running; a body that would pass it is refused. One
     /// body of `max_request_bytes` always fits. 0: no limit.
     pub user_request_bodies_memory_mb: usize,
+    /// Most changed cells one user's sandboxes in a database with security
+    /// hold together; a write into a sandbox that would pass it is refused.
+    /// 0: no limit.
+    pub max_sandbox_cells_per_user: usize,
     /// Origins (`https://tools.example.com`) whose pages may send requests
     /// that change something, beside the server's own. A browser names the
     /// page a request comes from (`Origin`); one from another site is
@@ -776,6 +782,7 @@ impl Default for ServerConfig {
             user_queries_memory_mb: 8192,
             max_requests_per_user: 64,
             user_request_bodies_memory_mb: 4096,
+            max_sandbox_cells_per_user: 20_000_000,
             cache_memory_mb: 4096,
             rule_set_cache_mb: None,
             statement_set_cache_mb: None,

@@ -227,7 +227,13 @@ impl Registry {
                     follower_reads: cc.follower_reads,
                 });
             }
-            let db = Database::open(dbc.engine())?;
+            // (Unsecured, every request is the administrator's: no
+            // user's share to keep, as for the bodies of requests.)
+            let mut engine = dbc.engine();
+            if dbc.security.mode != crate::config::SecurityMode::None {
+                engine.max_sandbox_cells_per_user = config.server.max_sandbox_cells_per_user;
+            }
+            let db = Database::open(engine)?;
             // (A start is in the audit log, as a change of the configuration
             // is: the settings are read at a start. Regulatory R15.)
             db.audit_event("", "Server", &dbc.name, format!("Started (version {})", env!("CARGO_PKG_VERSION")));

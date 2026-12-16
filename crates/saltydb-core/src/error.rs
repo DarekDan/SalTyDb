@@ -107,6 +107,11 @@ pub enum Error {
     #[error("The query needs more memory than it is allowed ({0}).")]
     MemoryLimit(String),
 
+    /// A write would take one user's sandboxes past the changed cells they
+    /// may hold together (code 88).
+    #[error("The sandboxes cannot take the cells: {}", sentence_end(.0))]
+    SandboxFull(String),
+
     #[error("Configuration error: {}", sentence_end(.0))]
     Config(String),
 
@@ -220,6 +225,7 @@ mod tests {
             Error::Deadlock("cube 'Sales'".into()),
             Error::Cancelled,
             Error::MemoryLimit("2 GB".into()),
+            Error::SandboxFull(d()),
             Error::Config(d()),
             Error::Log(d()),
             Error::Stored(d()),
