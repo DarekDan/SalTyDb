@@ -420,5 +420,6 @@ solid-state disks overwriting a file in place does not reach the blocks it was i
 
 Server events (startup, recovery, checkpoints, HTTP requests, errors) are written to
 `<Logging.Directory>/saltydb-events.ndjson.<date>`: newline-delimited JSON, one event per
-line, rotated daily. This format streams well and is ingested directly by common log
+line, rotated daily (UTC). Files older than `Logging.KeepDays` by the date in their names are
+deleted at start and as each day begins. This format streams well and is ingested directly by common log
 pipelines. Human-readable lines are also printed to stdout when `Logging.Console` is `true`.
