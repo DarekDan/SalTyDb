@@ -618,6 +618,13 @@ cluster whose addresses are all this machine's (`127.0.0.1`, `::1`, `localhost`)
 without either. Every connection between nodes proves the cluster's `Secret` first, with or
 without TLS.
 
+## Cryptography and FIPS 140-3
+
+The server's cryptography is not FIPS 140-3 validated. TLS is rustls with the ring provider;
+passwords are hashed with argon2; HMAC, SHA-256 and the sealing of secrets are ring's. None of
+these runs as a validated module, and the server has no FIPS mode: it is not for a deployment
+that requires FIPS 140-3 validated cryptography.
+
 ## Not yet supported
 
 * `RESERVE` grants what `WRITE` does.
