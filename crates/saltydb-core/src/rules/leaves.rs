@@ -12,7 +12,8 @@
 //! change, a change of a dimension they read): a leaf kept for one stamp is
 //! never given for another. Nothing is kept of a private version (a
 //! transaction's or a sandbox's cells, or those of a cube its rules read),
-//! nor where the rules read other nodes' cubes. Values are the same for
+//! nor where the rules read other nodes' cubes or the clock (`NOW`: what
+//! it gives changes with nothing the stamp follows). Values are the same for
 //! every user (rules read no user), so they are kept once.
 //!
 //! Only the leaves a statement works out from more than stored cells and
@@ -187,9 +188,12 @@ impl Keeping {
     /// For a consolidation of `cube` read now (`None`: nothing is kept).
     pub(super) fn new(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<Keeping> {
         // (Rules whose every statement is worked out from stored cells and
-        // numbers alone keep nothing.)
+        // numbers alone keep nothing; nor rules that read the clock, here or
+        // in a cube they lead to, or that may read any cube: a leaf of
+        // `NOW` kept was given a while later as it was.)
         if tuning::kept_leaves_bytes() == 0
             || !compiled.statements.iter().any(|s| !s.settled)
+            || reach(model, cube, compiled).is_none_or(|r| r.clock)
             || !reads_here(model, cube, Some(compiled))
         {
             return None;

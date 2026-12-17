@@ -1395,11 +1395,16 @@ pub(super) fn consolidate_slice(
         crate::slice::SliceLeaves::new(&top, keys.len())
     });
     let mut sums = slice.sums();
+    // (Its stamp before any cell is read: a write after it, before the
+    // cells are, changes the stamp the leaves are kept by, and they are
+    // not. Taken after the cells, the leaves of the cells before the
+    // write were kept for the cells after it.)
+    let keep = Keeping::new(model, cube, compiled);
     let detached = (keys.cells() >= tuning::kernel_min_cells() as u128).then(|| cube.detached_view());
+    tuning::pause_after_detaching();
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
-    let keep = Keeping::new(model, cube, compiled);
     let mut values = Vec::new();
     for start in (0..keys.len()).step_by(KERNEL_BLOCK) {
         let block = start..keys.len().min(start + KERNEL_BLOCK);
@@ -1650,11 +1655,12 @@ pub(super) fn weighted_leaves(
     let mut sum = crate::value::Sum::default();
     let started = std::time::Instant::now();
     stats::bump(|s| s.consolidated_cells += keys.len() as u64);
+    // (Its stamp before any cell is read: see `consolidate_slice`.)
+    let keep = Keeping::new(model, cube, compiled);
     let detached = (keys.cells() >= tuning::kernel_min_cells() as u128).then(|| cube.detached_view());
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
-    let keep = Keeping::new(model, cube, compiled);
     let t_setup = started.elapsed();
     // Weights by element id (a lookup per position per leaf). None where
     // every leaf counts once (`unit`): the leaves found lie in the region,

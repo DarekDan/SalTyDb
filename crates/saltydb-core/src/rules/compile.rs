@@ -233,6 +233,9 @@ pub struct Compiled {
     /// Whether the sparsity of a statement hangs on a condition that reads
     /// cells (see `at_zero`).
     pub(super) cell_conditions: bool,
+    /// Whether a statement reads the clock (`NOW`, `TODAY`, `TIME`):
+    /// what it gives changes with no change of what the stamps follow.
+    pub(super) clock: bool,
     /// Which statements can hold a cell, by its element at one position
     /// (rules with many statements).
     pub(super) index: Option<StatementIndex>,
@@ -1476,6 +1479,24 @@ fn continues(e: &CExpr) -> bool {
     }
 }
 
+/// Whether an expression calls a function of the clock.
+fn reads_clock(e: &CExpr) -> bool {
+    match e {
+        CExpr::Call(f, args) => matches!(f.as_str(), "NOW" | "TODAY" | "TIME") || args.iter().any(reads_clock),
+        CExpr::Neg(x) | CExpr::Not(x) | CExpr::PerElement(_, _, x) => reads_clock(x),
+        CExpr::Bin(_, a, b) => reads_clock(a) || reads_clock(b),
+        CExpr::Db(c, args) => reads_clock(c) || args.iter().any(reads_clock),
+        CExpr::Consolidated(_, args) => args.iter().any(reads_clock),
+        CExpr::Num(_)
+        | CExpr::Str(_)
+        | CExpr::Cell(..)
+        | CExpr::DimElem(_)
+        | CExpr::ConsolidateChildren(_)
+        | CExpr::Stet
+        | CExpr::Continue => false,
+    }
+}
+
 /// Whether an expression reads the cube `own` through `DB` by its name.
 fn reads_by_name(e: &CExpr, own: &NameKey) -> bool {
     match e {
@@ -2074,8 +2095,10 @@ pub(super) fn compile_statements(
     let leaf_rules = out.iter().any(|s| matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf));
     let index = index_statements(&out);
     let cell_conditions = out.iter().any(|s| reads_cells(&s.support));
+    let clock = out.iter().any(|s| reads_clock(&s.expr));
     Ok(Compiled {
         cell_conditions,
+        clock,
         statements: out,
         index,
         leaf_rules,

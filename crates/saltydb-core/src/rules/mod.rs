@@ -333,6 +333,19 @@ pub mod tuning {
         KEPT_LEAF_NANOS.load(Ordering::Relaxed)
     }
 
+    /// Time (µs) a consolidation of a slice waits once it has the cells it
+    /// works its leaves out from, before it does (for tests of a write
+    /// meanwhile). 0: none.
+    #[doc(hidden)]
+    pub static PAUSE_AFTER_DETACHING_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub(super) fn pause_after_detaching() {
+        let us = PAUSE_AFTER_DETACHING_US.load(Ordering::Relaxed);
+        if us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+    }
+
     /// Whether rules of many statements are compiled with an index of them
     /// (`false`: every cell is tested against each, to measure what the
     /// index saves).

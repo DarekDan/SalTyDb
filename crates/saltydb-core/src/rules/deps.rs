@@ -15,6 +15,9 @@ pub(super) struct Reach {
     /// Whether the rules of the cube or of one of these hold a condition
     /// that reads cells (see `Compiled::cell_conditions`).
     pub(super) cell_conditions: bool,
+    /// Whether the rules of the cube or of one of these read the clock
+    /// (see `Compiled::clock`).
+    pub(super) clock: bool,
     pub(super) dims: Option<Vec<String>>,
 }
 
@@ -342,6 +345,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
     let found = (|| {
         let mut cubes: Vec<String> = Vec::new();
         let mut cell_conditions = compiled.cell_conditions;
+        let mut clock = compiled.clock;
         let mut dims: Option<Vec<String>> = compiled.dims_read.clone();
         let mut todo: Vec<String> = compiled.deps.clone()?;
         let mut seen: FxHashSet<NameKey> = FxHashSet::default();
@@ -366,6 +370,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             if let Some(Ok(other)) = rules.as_deref() {
                 todo.extend(other.deps.clone()?);
                 cell_conditions |= other.cell_conditions;
+                clock |= other.clock;
                 attributes(&other.dims_read, &mut todo)?;
                 dims = match (dims, &other.dims_read) {
                     (Some(mut d), Some(more)) => {
@@ -377,7 +382,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             }
             cubes.push(name);
         }
-        Some(Arc::new(Reach { cubes, cell_conditions, dims }))
+        Some(Arc::new(Reach { cubes, cell_conditions, clock, dims }))
     })();
     REACH.with(|m| {
         let mut m = m.borrow_mut();

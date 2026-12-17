@@ -577,3 +577,311 @@ fn first_reads_of_totals_of_other_shapes() {
         }
     }
 }
+
+fn set_attr(d: &str, e: &str, a: &str, v: AttrValue) -> Op {
+    Op::SetAttribute {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        element: e.into(),
+        attribute: a.into(),
+        value: Some(v),
+    }
+}
+
+fn write(db: &Database, cube: &str, at: &[&str], v: f64) {
+    let coords = ids(db, cube, at);
+    db.execute(vec![Op::WriteCells { cube: cube.into(), cells: vec![CellWrite { coords, value: v.into() }] }]).unwrap();
+}
+
+/// A zone dimension (z1, z2 under AllZones), attributes on it and on the
+/// branches, a cube by period and zone, a cube of rates of another cube.
+fn extras(db: &Database) {
+    let mut ops = vec![
+        Op::CreateDimension { name: "Zone".into() },
+        add("Zone", "AllZones", ElementType::Consolidated),
+        add("Zone", "z1", ElementType::Numeric),
+        add("Zone", "z2", ElementType::Numeric),
+        edge("Zone", "AllZones", "z1"),
+        edge("Zone", "AllZones", "z2"),
+        Op::AddAttribute { dimension: "Zone".into(), name: "factor".into(), kind: AttributeKind::Numeric },
+        Op::AddAttribute { dimension: "Zone".into(), name: "kind".into(), kind: AttributeKind::String },
+        Op::AddAttribute { dimension: "Branch".into(), name: "dimname".into(), kind: AttributeKind::String },
+        Op::AddAttribute { dimension: "Branch".into(), name: "src".into(), kind: AttributeKind::String },
+        Op::CreateCube { name: "Zoned".into(), dimensions: vec!["Period".into(), "Zone".into()] },
+        Op::CreateCube { name: "Mid".into(), dimensions: vec!["Period".into(), "Line".into()] },
+        Op::CreateCube { name: "Shares".into(), dimensions: vec!["Branch".into(), "Line".into()] },
+    ];
+    ops.push(set_attr("Zone", "z1", "factor", AttrValue::Number(2.0)));
+    ops.push(set_attr("Zone", "z1", "kind", AttrValue::Text("a".into())));
+    ops.push(set_attr("Branch", "b0", "dimname", AttrValue::Text("Zone".into())));
+    ops.push(set_attr("Branch", "b0", "src", AttrValue::Text("Tariffs".into())));
+    db.execute(ops).unwrap();
+    db.execute(vec![
+        Op::CreateGroup { name: "Auditors".into() },
+        Op::CreateUser { name: "ann".into(), friendly_name: None, password_hash: None, enabled: true },
+    ])
+    .unwrap();
+    for m in 1..=12 {
+        write(db, "Zoned", &[&format!("m{m}"), "z1"], m as f64);
+        write(db, "Zoned", &[&format!("m{m}"), "z2"], 100.0 + m as f64);
+    }
+    for b in 0..BRANCHES {
+        write(db, "Shares", &[&format!("b{b}"), "rate"], 1.0 + b as f64 / 10.0);
+    }
+    db.execute(vec![Op::SetRules {
+        cube: "Mid".into(),
+        rules: Some("['rate'] = N: DB('Tariffs', !Period, 'rate') * 2;".into()),
+    }])
+    .unwrap();
+}
+
+/// Rules whose charge is the volume times the tariff (read from another
+/// cube: the leaves are kept) times `x`.
+fn charge_rules(x: &str) -> String {
+    format!("['charge'] = N: ['volume'] * DB('Tariffs', !Period, 'rate') * ({x});\n['levy'] = N: 1;\n['net'] = N: 2;")
+}
+
+/// Every kind of input a rule leaf can read, changed between two shapes:
+/// the second shape is what it works out to afresh, and no leaf kept before
+/// the change is given after it.
+#[test]
+fn kept_rule_leaves_follow_every_kind_of_input_they_read() {
+    let _one = serial();
+    type Change = fn(&Database);
+    let cases: Vec<(&str, String, Option<&str>, Change)> = vec![
+        ("ELISANC, branch moved", charge_rules("1 + ELISANC('Branch', 'g1', !Branch)"), None, |db| {
+            db.execute(vec![
+                Op::DeleteEdge { dimension: "Branch".into(), hierarchy: String::new(), parent: "g1".into(), child: "b5".into() },
+                edge("Branch", "g2", "b5"),
+            ])
+            .unwrap();
+        }),
+        ("DIMSIZ of another dimension", charge_rules("DIMSIZ('Zone')"), None, |db| {
+            db.execute(vec![add("Zone", "z3", ElementType::Numeric)]).unwrap();
+        }),
+        ("DIMIX after a reorder", charge_rules("DIMIX('Zone', 'z2')"), None, |db| {
+            db.execute(vec![Op::ReorderElements { dimension: "Zone".into(), hierarchy: String::new(), names: vec!["z2".into(), "z1".into()] }]).unwrap();
+        }),
+        ("DNEXT after a reorder", charge_rules("IF(DNEXT('Zone', 'z1') @= 'z2', 2, 3)"), None, |db| {
+            db.execute(vec![Op::ReorderElements { dimension: "Zone".into(), hierarchy: String::new(), names: vec!["z2".into(), "AllZones".into(), "z1".into()] }]).unwrap();
+        }),
+        ("ATTRN of another dimension", charge_rules("ATTRN('Zone', 'z1', 'factor')"), None, |db| {
+            db.execute(vec![set_attr("Zone", "z1", "factor", AttrValue::Number(5.0))]).unwrap();
+        }),
+        ("ATTRS of another dimension", charge_rules("IF(ATTRS('Zone', 'z1', 'kind') @= 'a', 2, 3)"), None, |db| {
+            db.execute(vec![set_attr("Zone", "z1", "kind", AttrValue::Text("b".into()))]).unwrap();
+        }),
+        ("DB of an attribute cube", charge_rules("DB('}ElementAttributes_Zone', 'z1', 'factor')"), None, |db| {
+            db.execute(vec![set_attr("Zone", "z1", "factor", AttrValue::Number(7.0))]).unwrap();
+        }),
+        ("a computed dimension name", charge_rules("DIMSIZ(ATTRS('Branch', 'b0', 'dimname'))"), None, |db| {
+            db.execute(vec![add("Zone", "z3", ElementType::Numeric)]).unwrap();
+        }),
+        ("a computed cube name", "['charge'] = N: ['volume'] * DB(ATTRS('Branch', 'b0', 'src'), !Period, 'rate');\n['levy'] = N: 1;\n['net'] = N: 2;".into(), None, |db| {
+            write(db, "Tariffs", &["m5", "rate"], 9.5);
+        }),
+        ("a cube read through another's rules", "['charge'] = N: ['volume'] * DB('Mid', !Period, 'rate');\n['levy'] = N: 1;\n['net'] = N: 2;".into(), None, |db| {
+            write(db, "Tariffs", &["m5", "rate"], 9.5);
+        }),
+        ("the rules of a cube read", "['charge'] = N: ['volume'] * DB('Mid', !Period, 'rate');\n['levy'] = N: 1;\n['net'] = N: 2;".into(), None, |db| {
+            db.execute(vec![Op::SetRules { cube: "Mid".into(), rules: Some("['rate'] = N: DB('Tariffs', !Period, 'rate') * 3;".into()) }]).unwrap();
+        }),
+        ("a weight in a dimension of a cube read", charge_rules("DB('Zoned', !Period, 'AllZones')"), None, |db| {
+            db.execute(vec![Op::UpdateEdge { dimension: "Zone".into(), hierarchy: String::new(), parent: "AllZones".into(), child: "z2".into(), weight: -1.0 }]).unwrap();
+        }),
+        ("ELWEIGHT", charge_rules("ELWEIGHT('Zone', 'AllZones', 'z2') + 2"), None, |db| {
+            db.execute(vec![Op::UpdateEdge { dimension: "Zone".into(), hierarchy: String::new(), parent: "AllZones".into(), child: "z2".into(), weight: 3.0 }]).unwrap();
+        }),
+        ("a C: rule of a cube read", charge_rules("DB('Zoned', !Period, 'AllZones')"), Some("['AllZones'] = C: DB('Zoned', !Period, 'z1') * 10;"), |db| {
+            write(db, "Zoned", &["m4", "z1"], 50.0);
+        }),
+        ("an attribute given by rules", charge_rules("ATTRN('Branch', !Branch, 'share')"), Some("ATTR"), |db| {
+            write(db, "Shares", &["b6", "rate"], 40.0);
+        }),
+        ("CONTINUE to a later statement", "['charge'] = N: IF(DB('Tariffs', !Period, 'rate') > 4, CONTINUE, ['volume'] * DB('Tariffs', !Period, 'rate'));\n['charge'] = N: ['volume'] * 7;\n['levy'] = N: 1;\n['net'] = N: 2;".into(), None, |db| {
+            write(db, "Tariffs", &["m2", "rate"], 9.0);
+        }),
+        ("STET", "['charge'] = N: IF(DB('Tariffs', !Period, 'rate') > 4, STET, ['volume'] * DB('Tariffs', !Period, 'rate'));\n['levy'] = N: 1;\n['net'] = N: 2;".into(), None, |db| {
+            write(db, "Tariffs", &["m2", "rate"], 9.0);
+        }),
+        ("a group membership", charge_rules("IF(DB('}ClientGroups', 'ann', 'Auditors') @= 'Auditors', 2, 3)"), None, |db| {
+            db.execute(vec![Op::SetUserGroups { user: "ann".into(), groups: vec!["Auditors".into()] }]).unwrap();
+        }),
+        ("an element deleted and made again", charge_rules("1"), None, |db| {
+            db.execute(vec![Op::DeleteElement { dimension: "Branch".into(), hierarchy: String::new(), name: "b5".into() }]).unwrap();
+            db.execute(vec![add("Branch", "b5", ElementType::Numeric), edge("Branch", "g1", "b5")]).unwrap();
+            write(db, "Tolls", &["b5", "m3", "volume"], 77.0);
+        }),
+        ("a cube read dropped and made again", charge_rules("DB('Zoned', !Period, 'z1')"), None, |db| {
+            db.execute(vec![Op::SetRules { cube: "Tolls".into(), rules: Some(charge_rules("DB('Zoned', !Period, 'z1')").replace("DB('Zoned', !Period, 'z1')", "1")) }]).unwrap();
+            db.execute(vec![Op::DeleteCube { name: "Zoned".into() }]).unwrap();
+            db.execute(vec![Op::CreateCube { name: "Zoned".into(), dimensions: vec!["Period".into(), "Zone".into()] }]).unwrap();
+            for m in 1..=12 {
+                write(db, "Zoned", &[&format!("m{m}"), "z1"], 3.0 * m as f64);
+            }
+            db.execute(vec![Op::SetRules { cube: "Tolls".into(), rules: Some(charge_rules("DB('Zoned', !Period, 'z1')")) }]).unwrap();
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (what, rules, other, change) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let db = tolls(dir.path());
+        extras(&db);
+        match other {
+            Some("ATTR") => {
+                db.execute(vec![Op::SetRules {
+                    cube: "}ElementAttributes_Branch".into(),
+                    rules: Some("['share'] = S: STR(DB('Shares', !Branch, 'rate'), 8, 4);".into()),
+                }])
+                .unwrap();
+            }
+            Some(r) => {
+                db.execute(vec![Op::SetRules { cube: "Zoned".into(), rules: Some(r.into()) }]).unwrap();
+            }
+            None => {}
+        }
+        db.execute(vec![Op::SetRules { cube: "Tolls".into(), rules: Some(rules) }]).unwrap();
+        let before = fresh(&db, &db.model(), &by_group());
+        read(&db, &db.model(), &by_quarter());
+        let kept = rules::kept_leaves(db.model().cube("Tolls").unwrap());
+        change(&db);
+        let model = db.model();
+        let (got, _, reused) = counted(|| read(&db, &model, &by_group()));
+        let want = fresh(&db, &model, &by_group());
+        if got != want || reused > 0 {
+            failures.push(format!("{what}: got {got:?} want {want:?}, {reused} reused"));
+        }
+        if before == want {
+            failures.push(format!("{what}: the change did not change the totals (case does not test)"));
+        }
+        // (Rules that may read any cube keep nothing.)
+        if kept == 0 && what != "a computed cube name" {
+            failures.push(format!("{what}: nothing kept (case does not test)"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Rule leaves that read the clock, through their own rules or those of a
+/// cube they read, are not kept: a leaf of `NOW` kept was given a while
+/// later as it was.
+#[test]
+fn rule_leaves_that_read_the_clock_are_not_kept() {
+    let _one = serial();
+    let via_mid = "['charge'] = N: ['volume'] * DB('Tariffs', !Period, 'rate') * 0 + DB('Mid', !Period, 'rate');\n['levy'] = N: 1;\n['net'] = N: 2;";
+    for (what, rules, mid) in [
+        ("its own rules", charge_rules("0) + (NOW()"), None),
+        (
+            "the rules of a cube read",
+            via_mid.to_string(),
+            Some("['rate'] = N: DB('Tariffs', !Period, 'rate') * 0 + NOW();"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = tolls(dir.path());
+        extras(&db);
+        if let Some(mid) = mid {
+            db.execute(vec![Op::SetRules { cube: "Mid".into(), rules: Some(mid.into()) }]).unwrap();
+        }
+        db.execute(vec![Op::SetRules { cube: "Tolls".into(), rules: Some(rules) }]).unwrap();
+        let model = db.model();
+        read(&db, &model, &by_quarter());
+        assert_eq!(rules::kept_leaves(model.cube("Tolls").unwrap()), 0, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let t = saltydb_core::scalar::serial_now();
+        let (got, _, reused) = counted(|| read(&db, &model, &by_group()));
+        // Each group's year: a tenth of the branches by 12 months of now.
+        let each = got[0] / (12.0 * (BRANCHES / 4) as f64);
+        assert!(each >= t - 1e-9, "{what}: a leaf of an earlier time ({reused} reused)");
+        assert_eq!(reused, 0, "{what}");
+    }
+}
+
+/// A write that lands while a consolidation works its leaves out: what is
+/// kept is never given for the cells after it. (Each round, a rate or a
+/// volume is written while the read of the quarters, which keeps its
+/// leaves, waits with the cells it works them out from; then the groups
+/// are read, from the leaves kept where they are of the cells as they are
+/// now, and checked against the groups worked out afresh. The stamp they
+/// were kept by was taken after those cells: the leaves of the cells
+/// before the write were given for those after it.)
+#[test]
+fn a_write_during_a_consolidation_leaves_no_stale_leaf_kept() {
+    let _one = serial();
+    let _wait = tuning::hold_time(&tuning::PAUSE_AFTER_DETACHING_US, 40_000);
+    let dir = tempfile::tempdir().unwrap();
+    let db = tolls(dir.path());
+    let mut reused_all = 0;
+    for round in 0..4u64 {
+        let model = db.model();
+        model.cube("Tolls").unwrap().drop_kept();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                // (Within the wait: the cells are taken at once.)
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                if round % 2 == 0 {
+                    write(&db, "Tariffs", &[&format!("m{}", round % 12 + 1), "rate"], 3.0 + round as f64 / 8.0);
+                } else {
+                    let at = [format!("b{}", round % 40), format!("m{}", round % 12 + 1)];
+                    write(&db, "Tolls", &[&at[0], &at[1], "volume"], (round % 90 + 10) as f64);
+                }
+            });
+            barrier.wait();
+            read(&db, &model, &by_quarter());
+        });
+        let model = db.model();
+        let (got, _, reused) = counted(|| read(&db, &model, &by_group()));
+        reused_all += reused;
+        assert_eq!(got, fresh(&db, &model, &by_group()), "round {round}");
+        // Read again with nothing written meanwhile: kept, and given.
+        read(&db, &model, &by_quarter());
+        let (again, _, reused) = counted(|| read(&db, &model, &by_group()));
+        reused_all += reused;
+        assert_eq!(again, got, "round {round}");
+    }
+    assert!(reused_all > 0, "no round kept leaves");
+}
+
+/// Leaves worked out from cells read one by one while a write landed are
+/// not kept: they may be of the cells after it, and the stamp the read
+/// began with is the cells' before it, which a snapshot taken before the
+/// write still reads. (Here the volume of every leaf the write changes is
+/// read after it; the snapshot's groups are then read from the leaves kept
+/// where they were kept, and checked against the groups it works out
+/// afresh.)
+#[test]
+fn leaves_worked_out_across_a_write_are_not_kept_for_the_cells_before_it() {
+    let _one = serial();
+    // (No kernels: the leaves read the cube's cells as they are now.)
+    let _one_by_one = tuning::hold(&tuning::KERNEL_MIN_CELLS, usize::MAX);
+    let dir = tempfile::tempdir().unwrap();
+    let db = tolls(dir.path());
+    for round in 0..2u64 {
+        let model = db.model();
+        model.cube("Tolls").unwrap().drop_kept();
+        let cubes = vec![model.cube("Tolls").unwrap().clone(), model.cube("Tariffs").unwrap().clone()];
+        let before = saltydb_core::cube::Snapshot::capture(&cubes);
+        let barrier = std::sync::Barrier::new(2);
+        {
+            let _wait = tuning::hold_time(&tuning::PAUSE_AFTER_DETACHING_US, 40_000);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    if round == 0 {
+                        write(&db, "Tariffs", &["m3", "rate"], 11.0);
+                    } else {
+                        write(&db, "Tolls", &["b6", "m3", "volume"], 95.0);
+                    }
+                });
+                barrier.wait();
+                read(&db, &model, &by_quarter());
+            });
+        }
+        let _at = before.install();
+        let (got, _, _) = counted(|| read(&db, &model, &by_group()));
+        assert_eq!(got, fresh(&db, &model, &by_group()), "round {round}: the snapshot's groups");
+    }
+}
