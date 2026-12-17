@@ -79,6 +79,12 @@ impl<'db> Run<'db, '_> {
                     cmd.env(name, value);
                 }
             }
+        } else {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_ascii_uppercase().starts_with("SALTYDB_") {
+                    cmd.env_remove(name);
+                }
+            }
         }
         if !wait {
             cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());

@@ -53,7 +53,12 @@ fn agent() -> ureq::Agent {
 
 pub fn serve_with(tune: impl FnOnce(&mut DatabaseConfig)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let served = saltydb_server::testkit::serve_database("db", dir.path(), tune);
+    let served = saltydb_server::testkit::serve_database("db", dir.path(), |c| {
+        // Gate helpers in async_jobs / async_requests coordinate via temporary
+        // folders outside the database's DataDirectory.
+        c.processes.allow_files_outside_directory = true;
+        tune(c);
+    });
     Server { base: served.api(), registry: served.registry, dir: Some(dir), agent: agent() }
 }
 
@@ -74,6 +79,7 @@ impl Server {
         std::thread::sleep(Duration::from_millis(100));
         let mut c = DatabaseConfig::in_dir("db", dir.path().to_path_buf());
         c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        c.processes.allow_files_outside_directory = true;
         tune(&mut c);
         let served = saltydb_server::testkit::serve(&Config { databases: vec![c], ..Config::default() });
         Server { base: served.api(), registry: served.registry, dir: Some(dir), agent: agent() }

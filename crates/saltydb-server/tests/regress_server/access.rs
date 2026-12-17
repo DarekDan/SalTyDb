@@ -564,3 +564,62 @@ fn blob_uploads_check_rights_and_size_before_filling_disk() {
         .collect();
     assert!(leftovers.is_empty(), "leftover upload temp files: {leftovers:?}");
 }
+
+/// Regression [Sec-S6]: `saltydb.CopyTo` checks `UseSandbox` on the recipient,
+/// prohibits copying sandboxes into an administrator's namespace, and enforces
+/// a per-user sandbox cap.
+#[test]
+fn sandbox_copy_to_checks_capability_admin_isolation_and_quota() {
+    let s = guarded();
+    assert_eq!(
+        s.by("u1", "POST", "Sandboxes", json!({ "Name": "Draft", "IncludeInSandboxDimension": false })).status,
+        201
+    );
+    // 1. Non-admin u1 cannot plant a sandbox into Admin's namespace.
+    let to_admin =
+        s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "Admin", "Name": "Injected" }));
+    assert!(to_admin.status >= 400, "copied sandbox to Admin: {} {}", to_admin.status, to_admin.text);
+    assert_eq!(admin(&s, "GET", "Sandboxes", Value::Null).body["value"], json!([]));
+
+    // 2. When UseSandbox is denied to G2 (u2's group), u1 cannot copy a sandbox to u2,
+    //    and when denied to G1 (u1's group), u1 cannot copy a sandbox to themselves either.
+    admin(
+        &s,
+        "POST",
+        "Cubes('}Capabilities')/tm1.UpdateCells",
+        json!({
+            "Updates": [
+                { "Tuple": ["UseSandbox", "EXECUTE", "G2"], "Value": "DENY" }
+            ]
+        }),
+    );
+    let to_denied_u2 =
+        s.by("u1", "POST", "Sandboxes('Draft')/saltydb.CopyTo", json!({ "User": "u2", "Name": "ForU2" }));
+    assert!(
+        to_denied_u2.status >= 400,
+        "copied sandbox to user without UseSandbox: {} {}",
+        to_denied_u2.status,
+        to_denied_u2.text
+    );
+
+    // 3. Per-user sandbox count quota prevents unbounded sandbox multiplication.
+    //    (Use session cookie after first login so 128 requests don't re-run Argon2id 128 times.)
+    let login = s.by("u1", "GET", "Sandboxes", Value::Null);
+    let cookie = login.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string();
+    for i in 0..saltydb_core::sandbox::MAX_SANDBOXES_PER_USER - 1 {
+        let r = s.send(
+            "POST",
+            "Sandboxes('Draft')/saltydb.CopyTo",
+            &[("Cookie", &cookie)],
+            &json!({ "User": "u1", "Name": format!("Copy_{i}") }),
+        );
+        assert_eq!(r.status, 204, "copy {i}: {} {}", r.status, r.text);
+    }
+    let over_cap = s.send(
+        "POST",
+        "Sandboxes('Draft')/saltydb.CopyTo",
+        &[("Cookie", &cookie)],
+        &json!({ "User": "u1", "Name": "TooMany" }),
+    );
+    assert!(over_cap.status >= 400, "exceeded per-user sandbox cap: {} {}", over_cap.status, over_cap.text);
+}

@@ -1390,6 +1390,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -1436,6 +1437,7 @@ dependencies = [
  "ureq",
  "windows-service",
  "windows-sys 0.101.0",
+ "zeroize",
  "zmij",
 ]
 

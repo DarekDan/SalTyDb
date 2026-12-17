@@ -168,12 +168,9 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             });
         }
         _ if runs_the_server(svc) => message_entries(|_| true, |m| gather.offer(m)),
-        // (Lines that name this database: `database=<name>` among their
-        // fields.)
+        // (Lines that name this database: `database` among their fields.)
         _ => {
-            let mine = format!(" database={}", svc.database).to_ascii_lowercase();
-            let names_this = |m: &str| m.to_ascii_lowercase().split(' ').any(|w| format!(" {w}") == mine);
-            message_entries(names_this, |m| gather.offer(m));
+            message_entries(|v| entry_is_for_database(v, &svc.database), |m| gather.offer(m));
         }
     }
     gather.finish(&format!("{prefix}$metadata#{}", segs[0].name), |_| unreachable!("no bound"))
@@ -437,10 +434,18 @@ const MESSAGE_ENTRIES: usize = 100_000;
 /// (The lines are counted first and only the latest are read into
 /// entries: the latest 100,000 were made into maps and held, then
 /// filtered.)
-fn message_entries(wanted: impl FnMut(&str) -> bool, visit: impl FnMut(Map<String, Value>) -> bool) {
+fn message_entries(wanted: impl FnMut(&Value) -> bool, visit: impl FnMut(Map<String, Value>) -> bool) {
     if let Some(log) = EVENT_LOG.get() {
         message_entries_in(&log.directory, MESSAGE_ENTRIES, wanted, visit);
     }
+}
+
+fn entry_is_for_database(entry: &Value, database: &str) -> bool {
+    entry
+        .get("fields")
+        .and_then(|f| f.get("database"))
+        .and_then(Value::as_str)
+        .is_some_and(|db| db.eq_ignore_ascii_case(database))
 }
 
 /// `message_entries` of the event log in `directory`, of its latest `most`
@@ -449,7 +454,7 @@ fn message_entries(wanted: impl FnMut(&str) -> bool, visit: impl FnMut(Map<Strin
 fn message_entries_in(
     directory: &std::path::Path,
     most: usize,
-    mut wanted: impl FnMut(&str) -> bool,
+    mut wanted: impl FnMut(&Value) -> bool,
     mut visit: impl FnMut(Map<String, Value>) -> bool,
 ) {
     use std::io::{BufRead, Read};
@@ -483,6 +488,9 @@ fn message_entries_in(
                 continue;
             }
             let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+            if !wanted(&v) {
+                continue;
+            }
             let mut message = v["fields"]["message"].as_str().unwrap_or_default().to_string();
             if let Some(fields) = v["fields"].as_object() {
                 for (k, x) in fields {
@@ -490,9 +498,6 @@ fn message_entries_in(
                         message.push_str(&format!(" {k}={}", x.as_str().map_or_else(|| x.to_string(), str::to_string)));
                     }
                 }
-            }
-            if !wanted(&message) {
-                continue;
             }
             let mut m = Map::new();
             m.insert("ID".into(), (id - 1).into());
@@ -868,5 +873,37 @@ mod message_tests {
             },
         );
         assert_eq!(seen, [(0, "a".to_string()), (1, "b".to_string())]);
+    }
+
+    /// Regression [Sec-S12]: filtering `MessageLogEntries` for a non-default
+    /// database matches the structured JSON `fields.database` attribute (case-insensitively,
+    /// including names with hyphens/spaces) and cannot be spoofed by `database=<target>`
+    /// embedded inside another database's message or object name.
+    #[test]
+    fn message_log_database_filter_is_structured_and_unspoofable() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("saltydb-events.ndjson.2026-12-10");
+        let lines = [
+            // Genuine entry for tenant "Sales-DB"
+            r#"{"level":"INFO","target":"saltydb_server","fields":{"message":"cube created","database":"Sales-DB","cube":"Rev"}}"#,
+            // Spoof attempt from tenant "Other" putting `database=Sales-DB` inside message / cube name
+            r#"{"level":"INFO","target":"saltydb_server","fields":{"message":"spoof database=Sales-DB","database":"Other","cube":"x database=Sales-DB"}}"#,
+            // Server-wide line with no database field
+            r#"{"level":"INFO","target":"saltydb_server","fields":{"message":"server started"}}"#,
+        ];
+        std::fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut seen = Vec::new();
+        message_entries_in(
+            dir.path(),
+            100,
+            |v| entry_is_for_database(v, "sales-db"),
+            |m| {
+                seen.push(m["Message"].as_str().unwrap().to_string());
+                true
+            },
+        );
+        assert_eq!(seen.len(), 1, "expected only genuine Sales-DB log entry, got: {seen:?}");
+        assert!(seen[0].contains("cube created"), "{seen:?}");
     }
 }

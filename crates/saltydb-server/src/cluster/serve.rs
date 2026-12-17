@@ -54,6 +54,7 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
     let weak = Arc::downgrade(registry);
     let c = cluster.clone();
     let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("saltydb-peer-listener".into())
         .spawn(move || loop {
@@ -64,15 +65,22 @@ pub fn start(registry: &Arc<Registry>, cluster: &Arc<Cluster>) -> Result<()> {
                 Ok((stream, _)) => {
                     // (Connections that have not shown the secret yet are
                     // few at once: each holds a thread.)
+                    if handshakes.load(Ordering::Acquire) >= MAX_HANDSHAKES
+                        || peers.load(Ordering::Acquire) >= MAX_PEER_CONNECTIONS
+                    {
+                        drop(stream);
+                        continue;
+                    }
                     if handshakes.fetch_add(1, Ordering::AcqRel) >= MAX_HANDSHAKES {
                         handshakes.fetch_sub(1, Ordering::AcqRel);
                         drop(stream);
                         continue;
                     }
-                    let (weak, c, handshakes, tls) = (weak.clone(), c.clone(), handshakes.clone(), tls.clone());
+                    let (weak, c, handshakes, peers, tls) =
+                        (weak.clone(), c.clone(), handshakes.clone(), peers.clone(), tls.clone());
                     let _ = std::thread::Builder::new()
                         .name("saltydb-peer".into())
-                        .spawn(move || serve(stream, tls, weak, c, handshakes));
+                        .spawn(move || serve(stream, tls, weak, c, handshakes, peers));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => {
@@ -423,12 +431,36 @@ pub(super) fn raft_for(
     cluster.group(db, group).ok_or_else(|| io_err(format!("{} is not running here", group_name(db, group))))
 }
 
+pub(super) const MAX_PEER_CONNECTIONS: usize = 512;
+pub(super) const PEER_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ActivePeer(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActivePeer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) fn serve(
     s: TcpStream,
     tls: Option<Arc<PeerTls>>,
     registry: Weak<Registry>,
     cluster: Arc<Cluster>,
     handshakes: Arc<std::sync::atomic::AtomicUsize>,
+    peers: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    serve_with_timeout(s, tls, registry, cluster, handshakes, peers, PEER_FRAME_TIMEOUT);
+}
+
+pub(super) fn serve_with_timeout(
+    s: TcpStream,
+    tls: Option<Arc<PeerTls>>,
+    registry: Weak<Registry>,
+    cluster: Arc<Cluster>,
+    handshakes: Arc<std::sync::atomic::AtomicUsize>,
+    peers: Arc<std::sync::atomic::AtomicUsize>,
+    frame_timeout: Duration,
 ) {
     let _ = s.set_nonblocking(false);
     let _ = s.set_nodelay(true);
@@ -445,6 +477,11 @@ pub(super) fn serve(
     };
     handshakes.fetch_sub(1, Ordering::AcqRel);
     let Some(mut s) = admitted else { return };
+    if peers.fetch_add(1, Ordering::AcqRel) >= MAX_PEER_CONNECTIONS {
+        peers.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    let _active = ActivePeer(peers);
     loop {
         let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
         let mut len = [0u8; 4];
@@ -459,7 +496,7 @@ pub(super) fn serve(
             }
             Err(_) => return,
         }
-        let _ = s.set_read_timeout(None);
+        let _ = s.set_read_timeout(Some(frame_timeout));
         if s.read_exact(&mut len[1..]).is_err() {
             return;
         }

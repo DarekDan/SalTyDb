@@ -183,8 +183,8 @@ pub struct SessionInfo {
 impl Sessions {
     pub fn new(timeout_minutes: u64) -> Sessions {
         crate::jwt::install();
-        let mut key = [0u8; 32];
-        random_bytes(&mut key);
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        random_bytes(&mut *key);
         Sessions {
             open: Mutex::new(Open {
                 map: HashMap::new(),
@@ -199,8 +199,8 @@ impl Sessions {
             timeout: Duration::from_secs(timeout_minutes.max(1) * 60),
             lifetime: None,
             next: std::sync::atomic::AtomicU64::new(1),
-            encoding: jsonwebtoken::EncodingKey::from_secret(&key).expect("a key of 32 bytes"),
-            decoding: jsonwebtoken::DecodingKey::from_secret(&key).expect("a key of 32 bytes"),
+            encoding: jsonwebtoken::EncodingKey::from_secret(&*key).expect("a key of 32 bytes"),
+            decoding: jsonwebtoken::DecodingKey::from_secret(&*key).expect("a key of 32 bytes"),
         }
     }
 
@@ -1201,9 +1201,17 @@ fn basic(db: &Arc<Database>, value: &str, peer: Option<std::net::IpAddr>) -> Opt
     match model.user(user) {
         Some(u) => {
             if !u.enabled {
+                spend_a_check(password);
                 return None;
             }
-            if !u.password_hash.as_deref().is_some_and(|h| verify_password(h, password)) {
+            let verified = match u.password_hash.as_deref() {
+                Some(h) => verify_password(h, password),
+                None => {
+                    spend_a_check(password);
+                    false
+                }
+            };
+            if !verified {
                 guessed_wrong(who);
                 failed_login(db, &u.name, cfg.maximum_login_attempts);
                 return None;
@@ -1679,5 +1687,44 @@ mod tests {
         let hash = hash_password("s3cret");
         assert!(verify_password(&hash, "s3cret") && !verify_password(&hash, "S3cret"));
         assert!(!verify_password("not a hash", "s3cret") && !verify_password("", ""));
+    }
+
+    /// Regression [Sec-S7]: Basic authentication spends a dummy Argon2 check
+    /// (`spend_a_check`) for disabled accounts and passwordless (OAuth) accounts
+    /// so response timing does not distinguish them from unknown users.
+    #[test]
+    fn basic_auth_spends_hash_check_on_disabled_and_passwordless_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::DatabaseConfig::in_dir("auth_timing", dir.path().join("db"));
+        cfg.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        cfg.security.mode = crate::config::SecurityMode::Mixed;
+        cfg.security.admin_password = "initial-admin-password".into();
+        let db = Arc::new(Database::open(cfg.engine()).unwrap());
+        db.execute(vec![
+            Op::CreateUser {
+                name: "disabled_user".into(),
+                friendly_name: None,
+                password_hash: Some(hash_password("correct-pw-123")),
+                enabled: false,
+            },
+            Op::CreateUser { name: "oauth_user".into(), friendly_name: None, password_hash: None, enabled: true },
+        ])
+        .unwrap();
+
+        let cred = |u: &str, p: &str| base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+        // Warm up DUMMY_HASH LazyLock first so initialization time isn't measured.
+        assert!(basic(&db, &cred("nobody_warmup", "pw"), None).is_none());
+
+        for who in ["disabled_user", "oauth_user"] {
+            let t0 = Instant::now();
+            assert!(basic(&db, &cred(who, "wrong-pw"), None).is_none());
+            let elapsed = t0.elapsed();
+            // Without spend_a_check, disabled/passwordless return in < 0.2ms;
+            // Argon2id check takes >= 3ms even on fast hardware.
+            assert!(
+                elapsed >= Duration::from_millis(2),
+                "{who} returned too fast ({elapsed:?}), leaking account state"
+            );
+        }
     }
 }

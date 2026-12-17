@@ -744,3 +744,44 @@ fn a_cube_let_go_while_a_new_leader_asks_the_other_nodes_stays_let_go() {
     assert_eq!(db.owners_of_shard(0), saltydb_core::ShardOwners::default());
     drop(registry);
 }
+
+/// Regression [Sec-S5]: a peer connection that stalls mid-frame after the
+/// first length byte is dropped within the frame read timeout instead of
+/// parking a peer thread indefinitely.
+#[test]
+fn a_peer_stalled_mid_frame_after_first_byte_is_dropped() {
+    const SECRET: &str = "a-secret-nobody-guesses";
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("p").to_string_lossy().replace('\\', "/");
+    let cfg = crate::config::Config::from_json(&format!(
+        r#"{{"Cluster":{{"NodeId":"a","CatalogNode":"a","Secret":"{SECRET}","Shards":1,"Replicas":1,
+                 "Nodes":[{{"Id":"a","Address":"127.0.0.1:1"}},{{"Id":"b","Address":"127.0.0.1:2"}}]}},
+                "Databases":[{{"Name":"P","Storage":{{"DataDirectory":"{data}","SyncMode":"Never"}}}}]}}"#
+    ))
+    .unwrap();
+    let registry = Arc::new(crate::server::Registry::open(&cfg).unwrap());
+    let cluster = registry.cluster().unwrap().clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let weak = Arc::downgrade(&registry);
+    let c = cluster.clone();
+    let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peers2 = peers.clone();
+    let server = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        serve_with_timeout(s, None, weak, c, handshakes, peers2, Duration::from_millis(250));
+    });
+
+    let mut client = Wire::Plain(TcpStream::connect(addr).unwrap());
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(introduce(&mut client, &handshake_config("b", SECRET)).is_ok());
+    // Send only 1 byte of the 4-byte length prefix and stall completely.
+    client.write_all(&[16u8]).unwrap();
+    let started = Instant::now();
+    server.join().expect("peer server thread terminated on mid-frame stall");
+    assert!(started.elapsed() < Duration::from_secs(2), "stalled too long: {:?}", started.elapsed());
+    assert_eq!(peers.load(Ordering::Acquire), 0);
+    drop(client);
+    drop(registry);
+}

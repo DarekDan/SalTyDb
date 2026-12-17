@@ -51,8 +51,10 @@ fn b64() -> base64::engine::GeneralPurpose {
 
 /// Makes `key` the server's secret key: what is sealed from now on is
 /// sealed with it, and what is opened is opened with it.
-pub fn install(key: [u8; 32]) {
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).expect("a key of 32 bytes"));
+pub fn install(mut key: [u8; 32]) {
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key).expect("a key of 32 bytes");
+    zeroize::Zeroize::zeroize(&mut key);
+    let key = LessSafeKey::new(unbound);
     *KEY.write() = Some(Arc::new(key));
 }
 
@@ -183,8 +185,10 @@ pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 
 /// The key a key file holds.
 pub fn read_key_file(path: &Path) -> Result<[u8; 32]> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::invalid(format!("the secret key file {}: {e}", path.display())))?;
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| Error::invalid(format!("the secret key file {}: {e}", path.display())))?,
+    );
     parse_key(&text).map_err(|why| Error::invalid(format!("the secret key file {}: {why}", path.display())))
 }
 
@@ -196,7 +200,7 @@ pub fn key_from_text(text: &str) -> Result<[u8; 32]> {
 fn parse_key(text: &str) -> std::result::Result<[u8; 32], String> {
     let text = text.trim();
     let said = |why: &str| why.to_string();
-    let raw = if let Some(body) = text.strip_prefix(KEY_PORTABLE) {
+    let mut raw = if let Some(body) = text.strip_prefix(KEY_PORTABLE) {
         b64().decode(body).map_err(|_| said("not base64"))?
     } else if let Some(body) = text.strip_prefix(KEY_PROTECTED) {
         let blob = b64().decode(body).map_err(|_| said("not base64"))?;
@@ -204,21 +208,42 @@ fn parse_key(text: &str) -> std::result::Result<[u8; 32], String> {
     } else {
         return Err(said("not a SalTyDB secret key (make one with saltydb --new-secret-key)"));
     };
-    raw.try_into().map_err(|_| said("the key is not 32 bytes"))
+    let result = if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        Ok(out)
+    } else {
+        Err(said("the key is not 32 bytes"))
+    };
+    zeroize::Zeroize::zeroize(&mut raw);
+    result
 }
 
 /// The key a `user` key of the kernel's keyrings holds (Linux; see the
 /// module's documentation): its 32 bytes, or a portable key file's text.
 pub fn read_keyring(description: &str) -> Result<[u8; 32]> {
     let said = |why: &str| Error::invalid(format!("the secret key '{description}' of the kernel keyrings: {why}"));
-    let payload = keyring::read(description).map_err(|e| said(&e))?;
+    let mut payload = keyring::read(description).map_err(|e| said(&e))?;
     if payload.len() == 32 {
-        return Ok(payload.try_into().expect("32 bytes"));
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&payload);
+        zeroize::Zeroize::zeroize(&mut payload);
+        return Ok(out);
     }
-    let text = String::from_utf8(payload).map_err(|_| said("neither 32 bytes nor a key's text"))?;
+    let text =
+        zeroize::Zeroizing::new(String::from_utf8(payload).map_err(|_| said("neither 32 bytes nor a key's text"))?);
     let body =
         text.trim().strip_prefix(KEY_PORTABLE).ok_or_else(|| said("neither 32 bytes nor a portable key's text"))?;
-    b64().decode(body).map_err(|_| said("not base64"))?.try_into().map_err(|_| said("the key is not 32 bytes"))
+    let mut decoded = b64().decode(body).map_err(|_| said("not base64"))?;
+    let res = if decoded.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&decoded);
+        Ok(out)
+    } else {
+        Err(said("the key is not 32 bytes"))
+    };
+    zeroize::Zeroize::zeroize(&mut decoded);
+    res
 }
 
 /// Puts `key` into the user's keyring (or, `persistent`, the user's
@@ -385,8 +410,8 @@ mod keyring {
 /// A new key file's text: 32 random bytes, protected for this machine
 /// (`protect`, Windows only) or portable.
 pub fn new_key_text(protect: bool) -> Result<String> {
-    let mut key = [0u8; 32];
-    SystemRandom::new().fill(&mut key).map_err(|_| Error::invalid("no random numbers from the system"))?;
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    SystemRandom::new().fill(&mut *key).map_err(|_| Error::invalid("no random numbers from the system"))?;
     key_text(&key, protect)
 }
 
@@ -451,7 +476,12 @@ fn dpapi(data: &[u8], protect: bool) -> std::result::Result<Vec<u8>, String> {
         ));
     }
     // SAFETY: on success the system wrote `cbData` bytes at `pbData`.
-    let out = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    let out = unsafe {
+        let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let vec = slice.to_vec();
+        zeroize::Zeroize::zeroize(slice);
+        vec
+    };
     // SAFETY: allocated by the call above, freed once.
     unsafe { LocalFree(output.pbData as _) };
     Ok(out)

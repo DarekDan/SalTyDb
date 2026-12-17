@@ -665,9 +665,25 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     return Err(denied("63", "CapabilityDenied: UseSandbox"));
                 }
             }
-            Op::DiscardSandbox { owner, name, .. } | Op::CopySandbox { owner, name, .. } => {
+            Op::DiscardSandbox { owner, name, .. } => {
                 if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
                     return Err(Error::not_found("Sandbox", name.clone()));
+                }
+            }
+            Op::CopySandbox { owner, name, to_owner, .. } => {
+                if !model.sandbox(owner, name).is_some_and(|s| s.open_to(&p.user)) {
+                    return Err(Error::not_found("Sandbox", name.clone()));
+                }
+                if !p.capability(model, "UseSandbox") {
+                    return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                }
+                if !to_owner.eq_ignore_ascii_case(&p.user) {
+                    if is_admin(to_owner) {
+                        return Err(admins_only());
+                    }
+                    if !Principal::for_user(model, to_owner).is_some_and(|t| t.capability(model, "UseSandbox")) {
+                        return Err(denied("63", "CapabilityDenied: UseSandbox"));
+                    }
                 }
             }
             Op::SetHolds { user, cube, .. } => {

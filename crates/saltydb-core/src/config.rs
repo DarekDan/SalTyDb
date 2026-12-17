@@ -130,9 +130,9 @@ impl Default for ProcessConfig {
             max_nesting: 64,
             max_error_logs: 1000,
             debug_timeout_seconds: 600,
-            allow_execute_command: true,
-            execute_command_inherits_environment: true,
-            allow_files_outside_directory: true,
+            allow_execute_command: false,
+            execute_command_inherits_environment: false,
+            allow_files_outside_directory: false,
             startup_chores: Vec::new(),
         }
     }

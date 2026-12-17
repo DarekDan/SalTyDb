@@ -5,6 +5,11 @@
     {
       "Name": "SalTyDB",
       "Storage": { "DataDirectory": "/var/lib/saltydb/data" },
+      "Processes": {
+        "AllowExecuteCommand": false,
+        "ExecuteCommandInheritsEnvironment": false,
+        "AllowFilesOutsideDirectory": false
+      },
       "Security": { "Mode": "Basic", "AdminUser": "Admin" }
     }
   ]

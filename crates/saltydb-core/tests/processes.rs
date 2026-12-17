@@ -795,7 +795,7 @@ fn execute_command_hands_on_the_environment_only_where_it_may() {
         .map(|(n, _)| n)
         .find(|n| {
             let up = n.to_ascii_uppercase();
-            !kept.contains(&up) && !shells.contains(&up.as_str()) && !n.starts_with('=')
+            !kept.contains(&up) && !shells.contains(&up.as_str()) && !n.starts_with('=') && !up.starts_with("SALTYDB_")
         })
         .expect("a variable of the test's own");
     let names = |inherit: bool| -> Vec<String> {

@@ -335,13 +335,13 @@ fn main() {
         let added = (|| -> Result<(), String> {
             // From a file, or from the input (`systemd-creds decrypt ... - | saltydb ...`):
             // the key need never be in a file in clear.
-            let key = if from == "-" {
-                let mut text = String::new();
+            let key = zeroize::Zeroizing::new(if from == "-" {
+                let mut text = zeroize::Zeroizing::new(String::new());
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|e| e.to_string())?;
                 saltydb_core::secrets::key_from_text(&text).map_err(|e| e.to_string())?
             } else {
                 saltydb_core::secrets::read_key_file(std::path::Path::new(&from)).map_err(|e| e.to_string())?
-            };
+            });
             saltydb_core::secrets::add_to_keyring(&description, &key, args.persistent).map_err(|e| e.to_string())
         })();
         match added {
@@ -361,8 +361,8 @@ fn main() {
             if to.exists() {
                 return Err(format!("{} is there already", to.display()));
             }
-            let key = saltydb_core::secrets::read_key_file(&from).map_err(|e| e.to_string())?;
-            let text = saltydb_core::secrets::key_text(&key, true).map_err(|e| e.to_string())?;
+            let key = zeroize::Zeroizing::new(saltydb_core::secrets::read_key_file(&from).map_err(|e| e.to_string())?);
+            let text = zeroize::Zeroizing::new(saltydb_core::secrets::key_text(&key, true).map_err(|e| e.to_string())?);
             saltydb_core::secrets::write_private(&to, &text).map_err(|e| format!("cannot write {}: {e}", to.display()))
         })();
         match made {
@@ -386,20 +386,22 @@ fn main() {
             }
             match &args.seal_file {
                 Some((from, to)) => {
-                    let plain = std::fs::read(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+                    let plain = zeroize::Zeroizing::new(
+                        std::fs::read(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?,
+                    );
                     let text = saltydb_core::secrets::seal_file_contents(&plain).map_err(|e| e.to_string())?;
                     saltydb_core::secrets::write_private(to, &text)
                         .map_err(|e| format!("cannot write {}: {e}", to.display()))?;
                     Ok(format!("saltydb: {} sealed into {}", from.display(), to.display()))
                 }
                 None => {
-                    let mut line = String::new();
+                    let mut line = zeroize::Zeroizing::new(String::new());
                     std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
-                    let line = line.trim_end_matches(['\r', '\n']);
-                    if line.is_empty() {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
                         return Err("--seal reads the secret from the first line of its input".into());
                     }
-                    saltydb_core::secrets::seal(line).map_err(|e| e.to_string())
+                    saltydb_core::secrets::seal(trimmed).map_err(|e| e.to_string())
                 }
             }
         })();
@@ -413,7 +415,7 @@ fn main() {
         return;
     }
     if args.hash_password {
-        let mut line = String::new();
+        let mut line = zeroize::Zeroizing::new(String::new());
         if std::io::stdin().read_line(&mut line).is_err() || line.trim_end_matches(['\r', '\n']).is_empty() {
             eprintln!("saltydb: --hash-password reads the password from the first line of its input");
             std::process::exit(1);

@@ -33,6 +33,9 @@ use crate::ops::CellWrite;
 /// Batches of writes kept per cube before they are folded into one.
 const MAX_BATCHES: usize = 64;
 
+/// Maximum sandboxes one user may own at once.
+pub const MAX_SANDBOXES_PER_USER: usize = 128;
+
 /// One user's sandbox.
 #[derive(Debug, Default)]
 pub struct Sandbox {

@@ -131,8 +131,51 @@ fn api() -> Result<&'static Api, String> {
     .ok_or_else(|| "ODBC is not available (no ODBC driver manager is installed)".to_string())
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+/// Encodes `s` as UTF-16 with a defensive trailing NUL (`0u16`), returning the
+/// buffer and its non-NUL code-unit count. Rejects embedded NUL characters.
+fn wide_checked(s: &str) -> Result<(Vec<u16>, usize), String> {
+    if s.contains('\0') {
+        return Err("ODBC string parameter cannot contain NUL bytes".into());
+    }
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let units = w.len();
+    w.push(0);
+    Ok((w, units))
+}
+
+pub(crate) fn wide_i16(s: &str) -> Result<(Vec<u16>, i16), String> {
+    let (w, units) = wide_checked(s)?;
+    let len = i16::try_from(units).map_err(|_| "ODBC connection parameter is too long".to_string())?;
+    Ok((w, len))
+}
+
+fn wide_i32(s: &str) -> Result<(Vec<u16>, i32), String> {
+    let (w, units) = wide_checked(s)?;
+    let len = i32::try_from(units).map_err(|_| "ODBC SQL statement is too long".to_string())?;
+    Ok((w, len))
+}
+
+/// Escapes an ODBC connection-string attribute value inside `{...}` by doubling
+/// `}` -> `}}` and rejecting embedded NULs.
+fn escape_conn_value(v: &str) -> Result<String, String> {
+    if v.contains('\0') {
+        return Err("ODBC connection parameter cannot contain NUL bytes".into());
+    }
+    Ok(format!("{{{}}}", v.replace('}', "}}")))
+}
+
+pub(crate) fn build_connection_string(source: &str, user: &str, password: &str) -> Result<String, String> {
+    if source.contains('\0') {
+        return Err("ODBC connection string cannot contain NUL bytes".into());
+    }
+    let mut s = source.to_string();
+    if !user.is_empty() {
+        s.push_str(&format!(";UID={}", escape_conn_value(user)?));
+    }
+    if !password.is_empty() {
+        s.push_str(&format!(";PWD={}", escape_conn_value(password)?));
+    }
+    Ok(s)
 }
 
 /// `SQLState: 42S02 SQLMsg: ...` for the handle's first diagnostic.
@@ -189,28 +232,44 @@ impl Connection {
                 return Err("cannot allocate an ODBC connection".into());
             }
             let r = if source.contains('=') {
-                let mut s = source.to_string();
-                if !user.is_empty() {
-                    s.push_str(&format!(";UID={user}"));
-                }
-                if !password.is_empty() {
-                    s.push_str(&format!(";PWD={password}"));
-                }
-                let w = wide(&s);
+                let s = match build_connection_string(source, user, password) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        (api.free)(SQL_HANDLE_DBC, dbc);
+                        (api.free)(SQL_HANDLE_ENV, env);
+                        return Err(e);
+                    }
+                };
+                let (w, w_len) = match wide_i16(&s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        (api.free)(SQL_HANDLE_DBC, dbc);
+                        (api.free)(SQL_HANDLE_ENV, env);
+                        return Err(e);
+                    }
+                };
                 let mut out_len = 0i16;
                 (api.driver_connect)(
                     dbc,
                     std::ptr::null_mut(),
                     w.as_ptr(),
-                    w.len() as i16,
+                    w_len,
                     std::ptr::null_mut(),
                     0,
                     &mut out_len,
                     SQL_DRIVER_NOPROMPT,
                 )
             } else {
-                let (d, u, p) = (wide(source), wide(user), wide(password));
-                (api.connect)(dbc, d.as_ptr(), d.len() as i16, u.as_ptr(), u.len() as i16, p.as_ptr(), p.len() as i16)
+                let ((d, d_len), (u, u_len), (p, p_len)) = match (wide_i16(source), wide_i16(user), wide_i16(password))
+                {
+                    (Ok(d), Ok(u), Ok(p)) => (d, u, p),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        (api.free)(SQL_HANDLE_DBC, dbc);
+                        (api.free)(SQL_HANDLE_ENV, env);
+                        return Err(e);
+                    }
+                };
+                (api.connect)(dbc, d.as_ptr(), d_len, u.as_ptr(), u_len, p.as_ptr(), p_len)
             };
             if !ok(r) {
                 let why = diag(api, SQL_HANDLE_DBC, dbc);
@@ -224,13 +283,13 @@ impl Connection {
 
     fn statement(&self, sql: &str) -> Result<Statement<'_>, String> {
         let api = self.api;
+        let (w, w_len) = wide_i32(sql)?;
         unsafe {
             let mut stmt: Handle = std::ptr::null_mut();
             if !ok((api.alloc)(SQL_HANDLE_STMT, self.dbc, &mut stmt)) {
                 return Err(diag(api, SQL_HANDLE_DBC, self.dbc));
             }
-            let w = wide(sql);
-            let r = (api.exec_direct)(stmt, w.as_ptr(), w.len() as i32);
+            let r = (api.exec_direct)(stmt, w.as_ptr(), w_len);
             // A statement without result rows (DDL, DELETE with nothing to delete) may answer NO_DATA.
             if !ok(r) && r != SQL_NO_DATA {
                 let why = diag(api, SQL_HANDLE_STMT, stmt);
@@ -395,5 +454,26 @@ impl Iterator for Rows {
             }
             Some(Ok(row))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression [Sec-S10]: ODBC connection strings brace-escape `UID` and `PWD`
+    /// (`}` -> `}}`), reject embedded NUL bytes, and reject UTF-16 buffers that
+    /// would overflow `SQLSMALLINT` (`i16`).
+    #[test]
+    fn odbc_connection_string_escapes_credentials_and_guards_lengths() {
+        let built = build_connection_string("DRIVER={SQLite3};Database=test.db", "alice;DRIVER=evil", "p}w;DBQ=x")
+            .expect("escaped connection string");
+        assert_eq!(built, "DRIVER={SQLite3};Database=test.db;UID={alice;DRIVER=evil};PWD={p}}w;DBQ=x}");
+        assert!(build_connection_string("DRIVER={SQLite3}", "bad\0user", "pw").is_err());
+        assert!(build_connection_string("DRIVER={SQLite3}", "user", "bad\0pw").is_err());
+        assert!(wide_i16("ok").is_ok());
+        assert!(wide_i16("a\0b").is_err());
+        let huge = "x".repeat(i16::MAX as usize + 1);
+        assert!(wide_i16(&huge).is_err());
     }
 }

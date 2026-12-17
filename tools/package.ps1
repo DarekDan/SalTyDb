@@ -94,7 +94,8 @@ if ($t.Archive -eq "zip") {
     # Packed inside a Linux container: the programs keep their execute
     # permission in the archive, which a tar made on Windows would not give.
     $mount = (Resolve-Path $Out).Path
-    & docker run --rm -v "${mount}:/out" debian:bookworm-slim sh -c "cd /out && chmod 755 '$name'/bin/* && tar -czf '$name.tar.gz' '$name'"
+    $debianImage = "debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc"
+    & docker run --rm -v "${mount}:/out" $debianImage sh -c 'cd /out && chmod 755 "$1"/bin/* && tar -czf "$1.tar.gz" "$1"' _ $name
     if ($LASTEXITCODE -ne 0) { throw "packing $archive in a container failed" }
 } else {
     if (-not $onWindows) { & chmod 755 (Join-Path $stage "bin/saltydb") }

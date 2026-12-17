@@ -21,6 +21,7 @@ crc32fast.workspace = true
 # (SHA-256 for the audit log's hash chain; already in the build through rustls.)
 ring = "0.17"
 base64.workspace = true
+zeroize.workspace = true
 rustc-hash.workspace = true
 indexmap.workspace = true
 tracing.workspace = true

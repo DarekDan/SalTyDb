@@ -171,9 +171,9 @@ impl Env {
             verify_password: None,
             sandbox: None,
             hooks: None,
-            allow_commands: true,
-            commands_inherit_environment: true,
-            files_anywhere: true,
+            allow_commands: false,
+            commands_inherit_environment: false,
+            files_anywhere: false,
             refuse: None,
         }
     }

@@ -271,6 +271,7 @@ fn configured(tune: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let mut db = DatabaseConfig::in_dir("db", dir.path().to_path_buf());
     db.storage.sync_mode = SyncMode::Never;
+    db.processes.allow_files_outside_directory = true;
     let mut config = Config { databases: vec![db], ..Config::default() };
     tune(&mut config);
     let served = saltydb_server::testkit::serve(&config);
