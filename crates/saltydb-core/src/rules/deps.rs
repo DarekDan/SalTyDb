@@ -315,9 +315,10 @@ pub fn cache_report(model: &Model) -> String {
         });
         let (leaves, values, _) = cube.slice_cache().lock().held();
         let totals = cube.rule_cache_len();
-        if kept + leaves + values + totals > 0 {
+        let rule_leaves = super::kept_leaves(cube);
+        if kept + leaves + values + totals + rule_leaves > 0 {
             out.push_str(&format!(
-                "; {}: kernel cells {kept}, slice leaves {leaves}, slice totals {values}, rule totals {totals}",
+                "; {}: kernel cells {kept}, slice leaves {leaves}, slice totals {values}, rule totals {totals}, rule leaves {rule_leaves}",
                 cube.name()
             ));
         }

@@ -57,6 +57,25 @@ pub(crate) fn rule_set_budgets(stored: usize) -> (usize, usize) {
     (stored.saturating_mul(16).max(64 << 20), stored.saturating_mul(8).max(32 << 20))
 }
 
+/// The memory the rule leaves consolidations worked out are kept in, for
+/// databases holding `stored` cells between them, under a cache budget of
+/// `cache_memory` bytes (`Server.CacheMemoryMb`; 0: none): 32 bytes for each
+/// stored cell (a kept leaf takes 24), at least 64 MB, and at most a
+/// quarter of the cache budget where there is one.
+pub(crate) fn rule_leaf_budget(stored: usize, cache_memory: usize) -> usize {
+    let budget = stored.saturating_mul(32).max(64 << 20);
+    match cache_memory {
+        0 => budget,
+        all => budget.min(all / 4),
+    }
+}
+
+/// The rule leaves' budget in bytes: `Server.RuleLeafCacheMb` where it is
+/// set (0: nothing is kept), else `rule_leaf_budget`.
+pub(crate) fn rule_leaf_bytes(setting_mb: Option<usize>, stored: usize, cache_memory: usize) -> usize {
+    setting_mb.map_or_else(|| rule_leaf_budget(stored, cache_memory), |mb| mb.saturating_mul(1 << 20))
+}
+
 /// How often the budgets that follow the databases are worked out again.
 const BUDGETS_EVERY: Duration = Duration::from_secs(10);
 
@@ -64,14 +83,17 @@ const BUDGETS_EVERY: Duration = Duration::from_secs(10);
 /// others from what the databases hold (`rule_set_budgets`), now and every
 /// `BUDGETS_EVERY` after (a load makes a model larger; counting the cells
 /// of every cube is a length read each).
-fn follow_databases(registry: &Registry, sets_mb: Option<usize>, statements_mb: Option<usize>) {
-    use saltydb_core::rules::tuning::{NZ_CACHE_BYTES, STATEMENT_SETS_BYTES};
+fn follow_databases(registry: &Registry, server: &crate::config::ServerConfig) {
+    use saltydb_core::rules::tuning::{KEPT_LEAVES_BYTES, NZ_CACHE_BYTES, STATEMENT_SETS_BYTES};
     use std::sync::atomic::Ordering::Relaxed;
+    let (sets_mb, statements_mb) = (server.rule_set_cache_mb, server.statement_set_cache_mb);
+    let (leaves_mb, cache_memory) = (server.rule_leaf_cache_mb, server.cache_memory_mb << 20);
     let fixed = |mb: Option<usize>| mb.map(|mb| mb.max(1) << 20);
     let apply = move |stored: usize| {
         let (sets, statements) = rule_set_budgets(stored);
         NZ_CACHE_BYTES.store(fixed(sets_mb).unwrap_or(sets), Relaxed);
         STATEMENT_SETS_BYTES.store(fixed(statements_mb).unwrap_or(statements), Relaxed);
+        KEPT_LEAVES_BYTES.store(rule_leaf_bytes(leaves_mb, stored, cache_memory), Relaxed);
     };
     let databases: Vec<std::sync::Weak<Database>> = registry.databases().map(Arc::downgrade).collect();
     let stored = move || -> Option<usize> {
@@ -87,7 +109,7 @@ fn follow_databases(registry: &Registry, sets_mb: Option<usize>, statements_mb: 
         })
     };
     apply(stored().unwrap_or(0));
-    if sets_mb.is_some() && statements_mb.is_some() {
+    if sets_mb.is_some() && statements_mb.is_some() && leaves_mb.is_some() {
         return;
     }
     let started = std::thread::Builder::new().name("saltydb-rule-budgets".into()).spawn(move || loop {
@@ -303,7 +325,7 @@ impl Registry {
             )),
         })
         .inspect(|registry| {
-            follow_databases(registry, config.server.rule_set_cache_mb, config.server.statement_set_cache_mb);
+            follow_databases(registry, &config.server);
             saltydb_core::mdx::query_memory()
                 .set_limits(config.server.query_memory_mb << 20, config.server.queries_memory_mb << 20);
             saltydb_core::mdx::query_memory().set_user_limit(config.server.user_queries_memory_mb << 20);

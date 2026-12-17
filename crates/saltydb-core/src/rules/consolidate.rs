@@ -1399,11 +1399,23 @@ pub(super) fn consolidate_slice(
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    let keep = Keeping::new(model, cube, compiled);
     let mut values = Vec::new();
     for start in (0..keys.len()).step_by(KERNEL_BLOCK) {
         let block = start..keys.len().min(start + KERNEL_BLOCK);
         let t = std::time::Instant::now();
-        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block, &|k| sums.covers(k), &mut values)?;
+        leaf_values(
+            model,
+            cube,
+            compiled,
+            dims,
+            tables.as_ref(),
+            &keys,
+            block,
+            &|k| sums.covers(k),
+            keep.as_ref(),
+            &mut values,
+        )?;
         t_leaves += t.elapsed();
         for (i, v) in values.iter().enumerate() {
             if *v != 0.0 {
@@ -1426,6 +1438,7 @@ pub(super) fn consolidate_slice(
             block,
             0..block.len(),
             &|k| sums.covers(k),
+            keep.as_ref(),
             &mut values,
         )?;
         for (i, v) in values.iter().enumerate() {
@@ -1641,6 +1654,7 @@ pub(super) fn weighted_leaves(
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    let keep = Keeping::new(model, cube, compiled);
     let t_setup = started.elapsed();
     // Weights by element id (a lookup per position per leaf). None where
     // every leaf counts once (`unit`): the leaves found lie in the region,
@@ -1669,7 +1683,7 @@ pub(super) fn weighted_leaves(
     let mut values = Vec::new();
     for start in (0..keys.len()).step_by(KERNEL_BLOCK) {
         let block = start..keys.len().min(start + KERNEL_BLOCK);
-        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block, &|_| true, &mut values)?;
+        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block, &|_| true, keep.as_ref(), &mut values)?;
         if unit {
             // The values as they come, in their order: no leaf's key is
             // taken apart to find a weight of 1. (A total of a million
@@ -1689,7 +1703,8 @@ pub(super) fn weighted_leaves(
     }
     // Areas of unknown sparsity: every leaf, block by block.
     for_each_dense_block(cube, keys.boxes(), started, |block| {
-        leaf_values(model, cube, compiled, dims, tables.as_ref(), block, 0..block.len(), &|_| true, &mut values)?;
+        let keep = keep.as_ref();
+        leaf_values(model, cube, compiled, dims, tables.as_ref(), block, 0..block.len(), &|_| true, keep, &mut values)?;
         if unit {
             debug_assert!((0..values.len()).all(|i| weight(&block.key(i)) == 1.0));
             values.iter().for_each(|v| sum.add(*v));
@@ -1891,7 +1906,7 @@ pub(super) fn leaf_differences(
         // As they are: the totals of other cubes the leaves read are read
         // together, as for a slice summed afresh.
         let mut new = Vec::new();
-        leaf_values(model, cube, compiled, dims, Some(&tables), &leaves, 0..leaves.len(), &|_| true, &mut new)?;
+        leaf_values(model, cube, compiled, dims, Some(&tables), &leaves, 0..leaves.len(), &|_| true, None, &mut new)?;
         if waiting {
             let now = Kernels { slice_totals: true, ..Kernels::new(&tables) };
             let was = Kernels { now: Some(&now), ..Kernels::new(&tables_before) }.with_totals_of(&was);
@@ -2072,13 +2087,17 @@ pub(super) fn leaf_values(
     keys: &KeySet,
     block: std::ops::Range<usize>,
     wanted: &(dyn Fn(&[ElementId]) -> bool + Sync),
+    keep: Option<&Keeping>,
     out: &mut Vec<f64>,
 ) -> Result<()> {
     crate::cancel::check()?;
     out.clear();
     // A NaN payload no computation produces: still to be read.
     out.resize(block.len(), f64::from_bits(VALUE_UNSET));
-    if let Some(tables) = tables {
+    // Leaves earlier consolidations worked out (of any shape) as they are.
+    let found = keep.map(|k| k.fill(keys, block.clone(), wanted, out)).unwrap_or_default();
+    let started = std::time::Instant::now();
+    if let Some(tables) = tables.filter(|_| !found.iter().all(|f| *f) || found.is_empty()) {
         kernel_rounds(tables, out, &|kernel, i| {
             let k = keys.key(block.start + i);
             if wanted(&k) {
@@ -2102,6 +2121,9 @@ pub(super) fn leaf_values(
                 _ => 0.0,
             };
         }
+    }
+    if let Some(k) = keep {
+        k.keep(model, cube, compiled, keys, block, out, &found, wanted, started.elapsed());
     }
     Ok(())
 }

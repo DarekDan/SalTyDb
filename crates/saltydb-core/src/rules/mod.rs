@@ -78,6 +78,12 @@ pub mod stats {
         /// A statement's cells in a region taken from those listed for it
         /// before (in a region of other measures around the same area).
         pub statement_hits: u64,
+        /// Rule leaves consolidations worked out (not found kept: see
+        /// `leaves`), and those they found kept.
+        pub rule_leaves_computed: u64,
+        pub rule_leaves_reused: u64,
+        /// Time (ns) spent looking for leaves kept, and keeping them.
+        pub ns_kept_leaves: u64,
         /// Rule cells and totals a kernel found among those earlier kernels
         /// of the cube left with it.
         pub kernel_kept_hits: u64,
@@ -308,6 +314,25 @@ pub mod tuning {
         STATEMENT_SETS_BYTES.load(Ordering::Relaxed)
     }
 
+    /// Memory (bytes) the rule leaves consolidations worked out are kept
+    /// in for later ones, every cube's together (`Server.RuleLeafCacheMb`;
+    /// see `leaves`). 0: none are kept.
+    pub static KEPT_LEAVES_BYTES: AtomicUsize = AtomicUsize::new(64 << 20);
+
+    pub(super) fn kept_leaves_bytes() -> usize {
+        KEPT_LEAVES_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Time (ns) a rule leaf takes to work out, on average over a block of
+    /// a consolidation, from which the block's leaves are kept (see
+    /// `leaves`): those cheaper are worked out again about as fast as
+    /// they are kept and looked up. 0: every leaf is (for tests).
+    pub static KEPT_LEAF_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(250);
+
+    pub(super) fn kept_leaf_nanos() -> u64 {
+        KEPT_LEAF_NANOS.load(Ordering::Relaxed)
+    }
+
     /// Whether rules of many statements are compiled with an index of them
     /// (`false`: every cell is tested against each, to measure what the
     /// index saves).
@@ -346,7 +371,12 @@ pub mod tuning {
 
 mod kernel;
 pub(crate) use kernel::kept_cells_bytes;
+
+mod leaves;
 use kernel::*;
+use leaves::Keeping;
+pub(crate) use leaves::{drop_kept_leaves, kept_leaves_bytes};
+pub use leaves::{kept_leaves, kept_leaves_held};
 
 mod deps;
 pub use deps::*;
