@@ -688,7 +688,7 @@ the base data.
 | `GET Sandboxes`, `Sandboxes('s')` | The caller's sandboxes and those shared with them: `Name`, `IsLoaded`, `IsActive`, `IsQueued`, `IncludeInSandboxDimension`; on `$select` also `Owner`, `SharedWith`, `ChangedCells` |
 | `POST Sandboxes` | `{"Name"}` creates an empty sandbox of the caller; a duplicate name is `400` |
 | `DELETE Sandboxes('s')` | Deletes it (its owner only) |
-| `POST Sandboxes('s')/tm1.Publish` | Writes the changed cells to the base data in one transaction and empties the sandbox. A changed cell that a rule calculates at that moment is left out and discarded with the rest (see below). If the base refuses any other cell (a locked cube or element, a cell that has become a total, a value the cell cannot take, a cell the caller may not write), nothing is published and the sandbox stays as it is |
+| `POST Sandboxes('s')/tm1.Publish` | Writes the changed cells to the base data in one transaction and empties the sandbox. A changed cell that a rule calculates at that moment is left out and discarded with the rest (see below). If the base refuses any other cell (a locked cube or element, a cell that has become a total, a value the cell cannot take), or the caller may not write one of the changed cells (those a rule calculates included), nothing is published and the sandbox stays as it is |
 | `POST Sandboxes('s')/tm1.DiscardChanges` | Empties the sandbox |
 | `POST Sandboxes('s')/tm1.Merge` | `{"Target@odata.bind": "Sandboxes('t')"}` writes the changes into another sandbox; this one keeps them. A changed cell that a rule calculates at that moment is not written into the other sandbox, as publishing leaves it out |
 | `POST Sandboxes('s')/saltydb.Share` | `{"Users": ["u1", ...]}`: the users who read and write the sandbox with its owner (an empty list ends the sharing). They see it in `Sandboxes` and name it as the owner does |
@@ -712,10 +712,12 @@ alone before the publish, and the rule's value shows over it afterwards; it leav
 if the rule calculated it before the publish, and the cell keeps the base's value.) The reply
 is `204` either way; how many cells of each cube were left out, with the first of them, goes
 to the server's log (`INFO`). A merge leaves out the same cells, decided as it writes into
-the other sandbox. On a cluster the cells are decided on the node that takes the request, as it
-sends the publish on: a cell that a rule comes to calculate before the shard takes the write
-fails the publish as a whole (publish again), and a cell whose rule lets go of it in that
-moment stays left out.
+the other sandbox. On a cluster the cells are decided on the node that takes the request, on its copy of
+the data as it sends the publish on, not with other writers held off: a cell that a rule comes
+to calculate before that node checks the writes is left out (the publish is worked out again);
+one that a rule comes to calculate a moment later is written under the rule (the base shows
+the rule's value, and the value published once the rule lets go of the cell); and a cell whose
+rule lets go of it in that moment stays left out.
 
 Deleting a cube drops its changes from every sandbox; deleting a user drops their sandboxes.
 

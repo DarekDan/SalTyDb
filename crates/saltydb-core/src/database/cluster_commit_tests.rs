@@ -1501,6 +1501,64 @@ fn a_publish_decides_the_rules_cells_as_it_commits() {
     }
 }
 
+/// `region`'s flag written into sandbox S of ann.
+fn flag_in_s(db: &Database, region: &str, v: f64) {
+    let t = db.begin();
+    let coords = at(&t, "Flags", &[region, "Units"]);
+    drop(t);
+    db.execute(vec![Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "Flags".into(),
+        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
+    }])
+    .unwrap();
+}
+
+/// A publish that changes the flag (in another cube) of a cell it also
+/// publishes judges that cell on the flag as it was, alone and on a
+/// cluster alike, and is not refused: flag cleared, the cell the rule
+/// calculated stays left out (the base's own cell shows, as the sandbox
+/// showed it); flag set, the cell is written and the rule's value shows
+/// over it, as the sandbox showed it.
+#[test]
+fn a_publish_that_changes_a_flag_in_another_cube_judges_on_the_flag_before() {
+    for set in [false, true] {
+        let seen = on_both(
+            |db| {
+                flagged(db);
+                into_s(db, "North", 5.0);
+                flag(db, "North", if set { 0.0 } else { 1.0 });
+                flag_in_s(db, "North", if set { 1.0 } else { 0.0 });
+                db.execute(vec![publish_s()]).unwrap();
+            },
+            |db| (inside(db), units(db, "North")),
+        );
+        assert_eq!(seen, (Some(Vec::new()), if set { 100.0 } else { 0.0 }), "{set}");
+    }
+}
+
+/// On a cluster, a rule that comes to calculate a cell between the moment
+/// the publish is worked out and the moment its shard takes the write:
+/// the publish is worked out again and leaves the cell out. (It failed
+/// whole with the rule's refusal, and the sandbox kept every cell.)
+#[test]
+fn a_publish_on_a_cluster_is_worked_out_again_when_a_rule_comes_to_calculate_a_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    flagged(&db);
+    into_s(&db, "North", 5.0);
+    into_s(&db, "South", 6.0);
+    transaction::PUBLISH_RESOLVED.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|db: &Database| flag(db, "North", 1.0)));
+    });
+    db.execute(vec![publish_s()]).unwrap();
+    assert_eq!(inside(&db), Some(Vec::new()));
+    assert_eq!((units(&db, "North"), units(&db, "South")), (100.0, 6.0));
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+    assert_eq!(units(&db, "North"), 0.0);
+}
+
 /// A write of a cell a rule calculates, beside a model change, is refused
 /// on a cluster as on one node, and nothing of it is written. (It went
 /// through the two-phase commit, which asked nothing of the cells, and the

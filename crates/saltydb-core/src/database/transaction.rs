@@ -336,7 +336,11 @@ impl Transaction<'_> {
         // model, into the writes and the discard it comes to (see
         // `Database::publish_resolved`).
         let ops = match self.db.config.sharding.role.is_some() {
-            true => super::publish_resolved(&self.model, ops)?,
+            true => {
+                let (ops, left_out) = super::publish_resolved(&self.model, ops)?;
+                super::report_left_out(left_out);
+                ops
+            }
             false => ops,
         };
         let plain_clears = !self.keep_effects
@@ -1155,6 +1159,11 @@ pub(super) static RESTAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 #[cfg(test)]
 thread_local! {
+    /// Run once by a publish of this thread on a cluster once it has been
+    /// worked out, before it is sent (the tests: a rule's condition changed
+    /// in that moment).
+    pub(super) static PUBLISH_RESOLVED: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
+        const { std::cell::RefCell::new(None) };
     /// Run once by a commit of this thread just before it takes the gate
     /// alone (the tests: a model change committed in that moment).
     pub(super) static BEFORE_GATE: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =

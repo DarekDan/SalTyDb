@@ -1010,9 +1010,30 @@ impl Database {
             _ => false,
         });
         if let Some(role) = self.config.sharding.role.clone() {
-            // (A publish comes to its discard too: not cells alone.)
-            let ops = publish_resolved(&self.model(), ops)?;
-            return self.execute_clustered(ops, cells_only, role.catalog);
+            if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
+                return self.execute_clustered(ops, cells_only, role.catalog);
+            }
+            // A publish (it comes to its discard too: not cells alone),
+            // worked out on this node's model as it is sent. A cell a rule
+            // came to calculate before the writes were checked refuses
+            // them (see `commit_two_phase`): worked out again, on the
+            // model as it is then.
+            for attempt in 0.. {
+                let (resolved, left) = publish_resolved(&self.model(), ops.clone())?;
+                #[cfg(test)]
+                if let Some(meanwhile) = transaction::PUBLISH_RESOLVED.with(|h| h.borrow_mut().take()) {
+                    meanwhile(self);
+                }
+                match self.execute_clustered(resolved, cells_only, role.catalog) {
+                    Err(Error::RuleApplies(_) | Error::StringCellUpdate(_)) if attempt < 16 => continue,
+                    done => {
+                        if done.is_ok() {
+                            report_left_out(left);
+                        }
+                        return done;
+                    }
+                }
+            }
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops);
@@ -2285,27 +2306,31 @@ impl MoveHold {
 
 /// `ops` with each `PublishSandbox` worked out on `model` into the writes
 /// and the discard it comes to (what a cluster's groups take: see
-/// [`Op::PublishSandbox`]). On a cluster the cells a rule calculates are
-/// decided on this node's model as the publish is sent, not under a hold
-/// of the groups: a cell a rule came to calculate meanwhile is refused by
-/// its shard's leader (the publish fails whole, as a write of it does),
-/// and one whose rule stopped meanwhile stays left out.
-fn publish_resolved(model: &Model, ops: Vec<Op>) -> Result<Vec<Op>> {
+/// [`Op::PublishSandbox`]), and the lines that say what it left out. On
+/// a cluster the cells a rule calculates are decided on this node's model
+/// as the publish is sent, not under a hold of the groups. A cell a rule
+/// came to calculate before the writes are checked on this node refuses
+/// them (`execute` then works the publish out again; a transaction's
+/// publish fails whole, as a write of the cell does); one a rule comes to
+/// calculate after that is written under the rule (its value shows once
+/// the rule lets go of it), and one whose rule stopped meanwhile stays
+/// left out.
+fn publish_resolved(model: &Model, ops: Vec<Op>) -> Result<(Vec<Op>, Vec<String>)> {
     if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
-        return Ok(ops);
+        return Ok((ops, Vec::new()));
     }
-    let mut out = Vec::with_capacity(ops.len() + 1);
+    let (mut out, mut left_out) = (Vec::with_capacity(ops.len() + 1), Vec::new());
     for op in ops {
         match op {
             Op::PublishSandbox { owner, name, at_revision } => {
                 let (resolved, left) = stage::publish_ops(model, &owner, &name, at_revision)?;
-                report_left_out(left);
+                left_out.extend(left);
                 out.extend(resolved);
             }
             op => out.push(op),
         }
     }
-    Ok(out)
+    Ok((out, left_out))
 }
 
 /// See `Database::shard_writes_left_out`.

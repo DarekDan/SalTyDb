@@ -13,9 +13,10 @@
 //! through the sandbox: a read shows the rule's value. Publishing leaves
 //! such a cell out and empties the sandbox of it with the rest, so the base
 //! shows what the sandbox showed. Which cells those are is decided as the
-//! publish commits, on the base data before the publish's own cells, and
-//! the log holds the cells that were written: replay and every node of a
-//! cluster write the same. A merge into another sandbox leaves the same
+//! publish commits (on a cluster: as the node that takes it sends it on),
+//! on the base data before the publish's own cells, and the log holds the
+//! cells that were written: replay and every node of a cluster write the
+//! same. A merge into another sandbox leaves the same
 //! cells out. A lock on a cell, a cell that has become a total or a value
 //! the cell cannot take still refuse a publish whole.
 //!
