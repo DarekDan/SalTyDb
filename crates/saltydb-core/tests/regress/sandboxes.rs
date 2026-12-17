@@ -397,6 +397,25 @@ fn a_users_sandboxes_hold_at_most_so_many_cells() {
     into(&free, "ann", "S", &[["a", "v"], ["b", "v"], ["c", "v"], ["a", "w"], ["b", "w"], ["c", "w"]]).unwrap();
 }
 
+/// A transaction's write into a sandbox that names a cell twice counts it
+/// once against the limit, as a write outside a transaction does (it was
+/// counted twice and refused, so was such a write on a cluster).
+#[test]
+fn a_cell_named_twice_in_a_transactions_write_counts_once() {
+    let db = limited(2);
+    let mut tx = db.begin();
+    let at = |e: &str| CellWrite { coords: ids(&db, "C", &[e, "v"]), value: CellValue::Number(1.0) };
+    tx.execute(vec![Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "C".into(),
+        cells: vec![at("a"), at("a"), at("b")],
+    }])
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 2);
+}
+
 /// What a user's sandboxes hold is counted where it lies: publishing,
 /// discarding and deleting a sandbox give its cells back, as does a model
 /// change that drops some (a rule now calculates them), and a restart

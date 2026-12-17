@@ -520,8 +520,11 @@ pub(crate) fn check_shares(model: &Model, ops: &[crate::ops::Op]) -> crate::Resu
         match op {
             Op::SandboxWrite { owner, name, cube, cells } => {
                 let keys = || cells.iter().map(|c| c.coords.as_slice());
+                // (Each cell once where it decides: a load that names a
+                // cell twice was refused as holding it twice.)
+                let room = room(model, held_cells(model, owner));
                 let n = match model.sandboxes.get(&(NameKey::new(owner), NameKey::new(name))) {
-                    Some(s) => s.new_at(cube, keys, usize::MAX),
+                    Some(s) => s.new_at(cube, keys, room),
                     None => keys().collect::<rustc_hash::FxHashSet<_>>().len(),
                 };
                 add(owner, n);
