@@ -5,7 +5,20 @@
 //! a read through it sees those cells over the base data as that data is
 //! at the moment of the read (consolidations and rules included), through
 //! an overlay cube that shares the base cube's cells. Publishing writes the
-//! changed cells to the base data and empties the sandbox.
+//! changed cells to the base data and empties the sandbox
+//! ([`crate::Op::PublishSandbox`]).
+//!
+//! A changed cell that a rule calculates (a conditional rule whose
+//! condition has come to hold for it since it was written) is not shown
+//! through the sandbox: a read shows the rule's value. Publishing leaves
+//! such a cell out and empties the sandbox of it with the rest, so the base
+//! shows what the sandbox showed. Which cells those are is decided as the
+//! publish commits (on a cluster: as the node that takes it sends it on),
+//! on the base data before the publish's own cells, and the log holds the
+//! cells that were written: replay and every node of a cluster write the
+//! same. A merge into another sandbox leaves the same
+//! cells out. A lock on a cell, a cell that has become a total or a value
+//! the cell cannot take still refuse a publish whole.
 //!
 //! The changed cells of a cube are kept once, packed as an overlay's cells
 //! are (36 bytes a cell of three dimensions, measured); the overlay cube a
@@ -195,6 +208,24 @@ impl Sandbox {
     /// (the numbers in the order they were first written, then the texts).
     pub fn changes(&self) -> Vec<(String, Vec<CellWrite>)> {
         Self::changes_in(&self.contents())
+    }
+
+    /// [`Self::changes`] that still have a place in `model`: those of a
+    /// cube that is gone, or at an element that is gone, are left out.
+    pub fn current_changes(&self, model: &Model) -> Vec<(String, Vec<CellWrite>)> {
+        self.changes()
+            .into_iter()
+            .filter_map(|(cube, cells)| {
+                let dims = model.cube(&cube).and_then(|c| model.cube_dimensions(c)).ok()?;
+                let cells: Vec<_> = cells
+                    .into_iter()
+                    .filter(|w| {
+                        w.coords.len() == dims.len() && w.coords.iter().zip(&dims).all(|(e, d)| d.element(*e).is_some())
+                    })
+                    .collect();
+                (!cells.is_empty()).then_some((cube, cells))
+            })
+            .collect()
     }
 
     fn changes_in(state: &State) -> Vec<(String, Vec<CellWrite>)> {

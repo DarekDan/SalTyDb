@@ -1691,3 +1691,163 @@ fn an_entry_of_writes_into_two_sandboxes_is_seen_whole() {
     });
     assert_eq!((s.changed_cells(), t.changed_cells()), (1, 1));
 }
+
+/// Cube Flags beside Sales, and a rule of Sales that calculates a
+/// region's Units while its flag is set.
+fn flagged(db: &Database) {
+    db.execute(vec![Op::CreateCube { name: "Flags".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
+        .unwrap();
+    let rules = "['Units'] = N: IF(DB('Flags', !Region, 'Units') > 0, 100, STET);";
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: Some(rules.into()) }]).unwrap();
+}
+
+/// The flag of `region` set to `v`.
+fn flag(db: &Database, region: &str, v: f64) {
+    db.write_cell("Flags", &[region.into(), "Units".into()], v).unwrap();
+}
+
+/// `region`'s Units written into sandbox S of ann.
+fn into_s(db: &Database, region: &str, v: f64) {
+    let t = db.begin();
+    let coords = at(&t, "Sales", &[region, "Units"]);
+    drop(t);
+    db.execute(vec![Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
+    }])
+    .unwrap();
+}
+
+fn publish_s() -> Op {
+    Op::PublishSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }
+}
+
+/// A publish leaves out a cell a rule calculates (its rule reads another
+/// cube) on a cluster as on one node: what the groups take, and every
+/// node applies, is the writes it came to, not the publish.
+#[test]
+fn a_publish_leaves_a_rules_cell_out_on_a_cluster_as_on_one_node() {
+    let seen = on_both(
+        |db| {
+            flagged(db);
+            into_s(db, "North", 5.0);
+            into_s(db, "South", 6.0);
+            flag(db, "North", 1.0);
+            db.execute(vec![publish_s()]).unwrap();
+            assert_eq!(units(db, "North"), 100.0);
+            db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        },
+        |db| (inside(db), units(db, "North"), units(db, "South")),
+    );
+    assert_eq!(seen, (Some(Vec::new()), 0.0, 6.0));
+}
+
+/// Which cells a rule calculates is decided as the publish commits, under
+/// the gate, not when it was staged: a flag another writer clears or sets
+/// in between, in another cube, decides it either way.
+#[test]
+fn a_publish_decides_the_rules_cells_as_it_commits() {
+    for set in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region(dir.path(), false);
+        flagged(&db);
+        into_s(&db, "North", 5.0);
+        flag(&db, "North", if set { 0.0 } else { 1.0 });
+        let mut t = db.begin();
+        t.execute(vec![publish_s()]).unwrap();
+        transaction::BEFORE_GATE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |db: &Database| flag(db, "North", if set { 1.0 } else { 0.0 })))
+        });
+        t.commit().unwrap();
+        assert_eq!(inside(&db), Some(Vec::new()), "{set}");
+        db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        // Set in between: left out. Cleared in between: written.
+        assert_eq!(units(&db, "North"), if set { 0.0 } else { 5.0 }, "{set}");
+    }
+}
+
+/// `region`'s flag written into sandbox S of ann.
+fn flag_in_s(db: &Database, region: &str, v: f64) {
+    let t = db.begin();
+    let coords = at(&t, "Flags", &[region, "Units"]);
+    drop(t);
+    db.execute(vec![Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "Flags".into(),
+        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
+    }])
+    .unwrap();
+}
+
+/// A publish that changes the flag (in another cube) of a cell it also
+/// publishes judges that cell on the flag as it was, alone and on a
+/// cluster alike, and is not refused: flag cleared, the cell the rule
+/// calculated stays left out (the base's own cell shows, as the sandbox
+/// showed it); flag set, the cell is written and the rule's value shows
+/// over it, as the sandbox showed it.
+#[test]
+fn a_publish_that_changes_a_flag_in_another_cube_judges_on_the_flag_before() {
+    for set in [false, true] {
+        let seen = on_both(
+            |db| {
+                flagged(db);
+                into_s(db, "North", 5.0);
+                flag(db, "North", if set { 0.0 } else { 1.0 });
+                flag_in_s(db, "North", if set { 1.0 } else { 0.0 });
+                db.execute(vec![publish_s()]).unwrap();
+            },
+            |db| (inside(db), units(db, "North")),
+        );
+        assert_eq!(seen, (Some(Vec::new()), if set { 100.0 } else { 0.0 }), "{set}");
+    }
+}
+
+/// On a cluster, a rule that comes to calculate a cell between the moment
+/// the publish is worked out and the moment its shard takes the write:
+/// the publish is worked out again and leaves the cell out. (It failed
+/// whole with the rule's refusal, and the sandbox kept every cell.)
+#[test]
+fn a_publish_on_a_cluster_is_worked_out_again_when_a_rule_comes_to_calculate_a_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    flagged(&db);
+    into_s(&db, "North", 5.0);
+    into_s(&db, "South", 6.0);
+    transaction::PUBLISH_RESOLVED.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|db: &Database| flag(db, "North", 1.0)));
+    });
+    db.execute(vec![publish_s()]).unwrap();
+    assert_eq!(inside(&db), Some(Vec::new()));
+    assert_eq!((units(&db, "North"), units(&db, "South")), (100.0, 6.0));
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+    assert_eq!(units(&db, "North"), 0.0);
+}
+
+/// A write of a cell a rule calculates, beside a model change, is refused
+/// on a cluster as on one node, and nothing of it is written. (It went
+/// through the two-phase commit, which asked nothing of the cells, and the
+/// value was stored under the rule, to show once the rule let go.)
+#[test]
+fn a_cell_a_rule_calculates_is_refused_beside_a_model_change_on_a_cluster_too() {
+    let seen = on_both(
+        |db| {
+            flagged(db);
+            flag(db, "North", 1.0);
+            let t = db.begin();
+            let coords = at(&t, "Sales", &["North", "Units"]);
+            drop(t);
+            let write = Op::WriteCells {
+                cube: "Sales".into(),
+                cells: vec![CellWrite { coords, value: CellValue::Number(7.0) }],
+            };
+            let refused = db.execute(vec![write, Op::CreateDimension { name: "Year".into() }]);
+            assert!(matches!(refused, Err(Error::RuleApplies(_))), "{refused:?}");
+            db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        },
+        |db| (units(db, "North"), db.model().dimension("Year").is_ok()),
+    );
+    assert_eq!(seen, (0.0, false));
+}

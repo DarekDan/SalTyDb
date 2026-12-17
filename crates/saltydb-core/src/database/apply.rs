@@ -282,6 +282,8 @@ impl Database {
     /// The last cells of shard entries this process left out as it applied
     /// them, each with why (the cube, the entry and its shard): what a node
     /// whose copy of a cube lacks cells its leader holds is asked first.
+    /// Cells a publish or a merge of a sandbox left out for a rule are
+    /// among them (see `publish_ops`).
     /// (Of every database of the process: a diagnosis, not an account.)
     #[doc(hidden)]
     pub fn shard_writes_left_out() -> Vec<String> {

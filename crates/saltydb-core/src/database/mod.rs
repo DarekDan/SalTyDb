@@ -1018,7 +1018,10 @@ impl Database {
             _ => false,
         });
         if let Some(role) = self.config.sharding.role.clone() {
-            return self.execute_clustered(ops, cells_only, role.catalog);
+            if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
+                return self.execute_clustered(ops, cells_only, role.catalog);
+            }
+            return self.execute_publish_clustered(ops, cells_only, role.catalog);
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops);
@@ -2484,6 +2487,10 @@ fn spawn_maintenance(db: Weak<Database>) {
 
 mod stage;
 pub use stage::*;
+
+mod publish;
+use publish::publish_resolved;
+pub use publish::report_left_out;
 
 #[cfg(test)]
 mod broken_tests;

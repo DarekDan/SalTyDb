@@ -686,12 +686,14 @@ fn a_cell_a_rule_takes_only_while_the_data_says_so_stays() {
     assert_eq!(shown(&db, &["a", "w"]), 5.0);
     db.execute(vec![add("A", "", "d", ElementType::Numeric)]).unwrap();
     assert_eq!(shown(&db, &["a", "w"]), 5.0);
-    // Published meanwhile: refused whole.
-    let publish = |db: &Db| {
+    // Its changes written to the base meanwhile: refused whole, as a
+    // write of the cell is. (A publish would leave the cell out: see
+    // `a_publish_leaves_out_the_cells_a_rule_calculates`.)
+    let to_base = |db: &Db| {
         let s = db.model().sandbox("ann", "S").unwrap().clone();
         db.execute(s.changes().into_iter().map(|(cube, cells)| Op::WriteCells { cube, cells }).collect())
     };
-    refused(publish(&db));
+    refused(to_base(&db));
     put(&db, "C", &["a", "v"], 1.0);
     let check = |db: &Db| {
         assert_eq!(shown(db, &["a", "w"]), 10.0);
@@ -705,6 +707,7 @@ fn a_cell_a_rule_takes_only_while_the_data_says_so_stays() {
     check(&db);
     publish(&db).unwrap();
     assert_eq!(num(&db, "C", &["a", "w"]), 10.0);
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
 }
 
 /// Many sandboxes holding many cells are checked side by side when a model
@@ -773,4 +776,110 @@ fn a_cell_a_rule_takes_past_a_continue_is_dropped_for_good() {
         check(&db);
         check(&db.reopen());
     }
+}
+
+fn publish(db: &Database) -> saltydb_core::Result<u64> {
+    db.execute(vec![Op::PublishSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }])
+}
+
+/// A cell a rule calculates when the sandbox is published, number or
+/// text, is left out and discarded with the rest; the other cells are
+/// published and the sandbox ends empty. The base shows the rule's value,
+/// as the sandbox showed it; with the rule gone it shows that nothing was
+/// written there, live and replayed from the log. (The publish failed
+/// whole, and the user could neither publish nor clear that cell.)
+#[test]
+fn a_publish_leaves_out_the_cells_a_rule_calculates() {
+    let db = boxed();
+    rules(&db, "C", "['w'] = N: IF(['v'] > 10, ['v'] * 2, STET);\n['s'] = S: IF(['v'] > 10, 'big', STET);");
+    inside(&db, &["a", "w"], 5.0);
+    write(&db, &["a", "s"], CellValue::String("mine".into())).unwrap();
+    inside(&db, &["b", "w"], 6.0);
+    inside(&db, &["c", "v"], 7.0);
+    // From here a rule calculates a's w and s.
+    put(&db, "C", &["a", "v"], 20.0);
+    assert_eq!((shown(&db, &["a", "w"]), seen(&db, "C", &["a", "s"])), (40.0, CellValue::String("big".into())));
+    publish(&db).unwrap();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
+    assert_eq!((num(&db, "C", &["a", "w"]), text(&db, "C", &["a", "s"])), (40.0, "big".to_string()));
+    assert_eq!((num(&db, "C", &["b", "w"]), num(&db, "C", &["c", "v"])), (6.0, 7.0));
+    assert!(
+        Database::shard_writes_left_out()
+            .iter()
+            .any(|l| l.starts_with("2 cells of 'C' of sandbox 'S' of 'ann'") && l.ends_with("the first (a, w)")),
+        "{:?}",
+        Database::shard_writes_left_out()
+    );
+    db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
+    let stored = |db: &Database| {
+        (num(db, "C", &["a", "w"]), text(db, "C", &["a", "s"]), num(db, "C", &["b", "w"]), num(db, "C", &["c", "v"]))
+    };
+    assert_eq!(stored(&db), (0.0, String::new(), 6.0, 7.0));
+    let db = db.reopen();
+    assert_eq!(stored(&db), (0.0, String::new(), 6.0, 7.0));
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
+}
+
+/// Whether a rule calculates a cell is judged on the data as it is before
+/// the publish: a cell the publish writes does not decide it for another,
+/// either way. a's w is the rule's and the publish clears the condition:
+/// a's w is still left out (the base shows its own, empty, cell; the
+/// sandbox, where the condition is cleared, showed the value written, as
+/// the rule leaves it there). b's w is not the rule's and the publish meets the
+/// condition: b's w is written (the base shows the rule's value, as the
+/// sandbox showed it, over the value written).
+#[test]
+fn a_publish_judges_its_cells_on_the_data_before_it() {
+    let db = boxed();
+    rules(&db, "C", "['w'] = N: IF(['v'] > 10, ['v'] * 2, STET);");
+    inside(&db, &["a", "w"], 5.0);
+    put(&db, "C", &["a", "v"], 20.0);
+    inside(&db, &["a", "v"], 1.0);
+    inside(&db, &["b", "w"], 6.0);
+    inside(&db, &["b", "v"], 30.0);
+    assert_eq!((shown(&db, &["a", "w"]), shown(&db, &["b", "w"])), (5.0, 60.0));
+    publish(&db).unwrap();
+    assert_eq!((num(&db, "C", &["a", "v"]), num(&db, "C", &["a", "w"])), (1.0, 0.0));
+    assert_eq!((num(&db, "C", &["b", "v"]), num(&db, "C", &["b", "w"])), (30.0, 60.0));
+    db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
+    assert_eq!((num(&db, "C", &["a", "w"]), num(&db, "C", &["b", "w"])), (0.0, 6.0));
+    let db = db.reopen();
+    assert_eq!((num(&db, "C", &["a", "w"]), num(&db, "C", &["b", "w"])), (0.0, 6.0));
+}
+
+/// A lock still refuses a publish whole, a cell a rule calculates included:
+/// a sandbox that holds only such a cell is not emptied past a lock on
+/// its cube.
+#[test]
+fn a_lock_refuses_a_publish_of_a_rules_cell() {
+    let db = boxed();
+    rules(&db, "C", "['w'] = N: IF(['v'] > 10, ['v'] * 2, STET);");
+    inside(&db, &["a", "w"], 5.0);
+    put(&db, "C", &["a", "v"], 20.0);
+    let lock = |owner: Option<&str>| Op::SetLock {
+        target: saltydb_core::ops::LockTarget::Cube("C".into()),
+        owner: owner.map(String::from),
+    };
+    db.execute(vec![lock(Some("bob"))]).unwrap();
+    assert!(publish(&db).is_err());
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
+    db.execute(vec![lock(None)]).unwrap();
+    publish(&db).unwrap();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
+}
+
+/// A publish gives every cell of the sandbox back to its owner's limit
+/// (`max_sandbox_cells_per_user`), those it left out for a rule too: they
+/// are discarded with the rest.
+#[test]
+fn a_publish_gives_back_the_cells_it_left_out_too() {
+    let db = limited(2);
+    rules(&db, "C", "['w'] = N: IF(['v'] > 10, ['v'] * 2, STET);");
+    into(&db, "ann", "S", &[["a", "w"], ["b", "w"]]).unwrap();
+    full(into(&db, "ann", "T", &[["c", "w"]]).unwrap_err());
+    put(&db, "C", &["a", "v"], 20.0);
+    db.execute(vec![Op::PublishSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }]).unwrap();
+    assert_eq!((num(&db, "C", &["a", "w"]), num(&db, "C", &["b", "w"])), (40.0, 1.0));
+    into(&db, "ann", "T", &[["a", "v"], ["c", "w"]]).unwrap();
+    full(into(&db, "ann", "S", &[["c", "v"]]).unwrap_err());
 }

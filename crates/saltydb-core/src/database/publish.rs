@@ -1,0 +1,70 @@
+//! Publishing a sandbox ([`Op::PublishSandbox`]): what it comes to, worked
+//! out into the writes and the discard that are logged.
+
+use super::*;
+
+impl Database {
+    /// `ops`, which hold a publish, on a cluster (it comes to its discard
+    /// too: not cells alone), worked out on this node's model as it is
+    /// sent. A cell a rule came to calculate before the writes were checked
+    /// refuses them (see `commit_two_phase`): worked out again, on the
+    /// model as it is then.
+    pub(super) fn execute_publish_clustered(&self, ops: Vec<Op>, cells_only: bool, catalog: bool) -> Result<u64> {
+        for attempt in 0.. {
+            let (resolved, left) = publish_resolved(&self.model(), ops.clone())?;
+            #[cfg(test)]
+            if let Some(meanwhile) = transaction::PUBLISH_RESOLVED.with(|h| h.borrow_mut().take()) {
+                meanwhile(self);
+            }
+            match self.execute_clustered(resolved, cells_only, catalog) {
+                Err(Error::RuleApplies(_) | Error::StringCellUpdate(_)) if attempt < 16 => continue,
+                done => {
+                    if done.is_ok() {
+                        report_left_out(left);
+                    }
+                    return done;
+                }
+            }
+        }
+        unreachable!("the attempts end in a return")
+    }
+}
+
+/// `ops` with each `PublishSandbox` worked out on `model` into the writes
+/// and the discard it comes to (what a cluster's groups take: see
+/// [`Op::PublishSandbox`]), and the lines that say what it left out. On
+/// a cluster the cells a rule calculates are decided on this node's model
+/// as the publish is sent, not under a hold of the groups. A cell a rule
+/// came to calculate before the writes are checked on this node refuses
+/// them (`execute` then works the publish out again; a transaction's
+/// publish fails whole, as a write of the cell does); one a rule comes to
+/// calculate after that is written under the rule (its value shows once
+/// the rule lets go of it), and one whose rule stopped meanwhile stays
+/// left out.
+pub(super) fn publish_resolved(model: &Model, ops: Vec<Op>) -> Result<(Vec<Op>, Vec<String>)> {
+    if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
+        return Ok((ops, Vec::new()));
+    }
+    let (mut out, mut left_out) = (Vec::with_capacity(ops.len() + 1), Vec::new());
+    for op in ops {
+        match op {
+            Op::PublishSandbox { owner, name, at_revision } => {
+                let (resolved, left) = stage::publish_ops(model, &owner, &name, at_revision)?;
+                left_out.extend(left);
+                out.extend(resolved);
+            }
+            op => out.push(op),
+        }
+    }
+    Ok((out, left_out))
+}
+
+/// Says what a publish or a merge of a sandbox left out for a rule (see
+/// [`publish_ops`]): in the server's log, and among
+/// `Database::shard_writes_left_out`.
+pub fn report_left_out(lines: Vec<String>) {
+    for line in lines {
+        tracing::info!("{line}");
+        left_out(line);
+    }
+}

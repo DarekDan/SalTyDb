@@ -332,6 +332,17 @@ impl Transaction<'_> {
         self.last = None;
         let cache_limit = self.db.config.engine.consolidation_cache_entries.max(1);
         let ops = self.db.place_new_cubes(&self.model, ops);
+        // On a cluster, a publish is worked out here, on the transaction's
+        // model, into the writes and the discard it comes to (see
+        // `Database::publish_resolved`).
+        let ops = match self.db.config.sharding.role.is_some() {
+            true => {
+                let (ops, left_out) = super::publish_resolved(&self.model, ops)?;
+                super::report_left_out(left_out);
+                ops
+            }
+            false => ops,
+        };
         let plain_clears = !self.keep_effects
             && !self.staged_model
             && !ops.is_empty()
@@ -393,6 +404,17 @@ impl Transaction<'_> {
             if let Some(cube) = written {
                 if let Ok(c) = self.model.cube(cube).cloned() {
                     self.own(&c)?;
+                }
+            }
+            // A publish writes the cubes of the sandbox's changes. (A cube
+            // the sandbox comes to change before the commit is not owned:
+            // a publish at a revision is then refused, and made again.)
+            if let Op::PublishSandbox { owner, name, .. } = op {
+                let cubes = self.model.sandbox(owner, name).map(|s| s.cubes()).unwrap_or_default();
+                for cube in cubes {
+                    if let Ok(c) = self.model.cube(&cube).cloned() {
+                        self.own(&c)?;
+                    }
                 }
             }
         }
@@ -988,13 +1010,25 @@ impl Transaction<'_> {
                         ))
                     }
                 };
+                // A publish, worked out here (under the gate: see below)
+                // into the writes and the discard it comes to, which are
+                // what is logged.
+                if let Op::PublishSandbox { owner, name, at_revision } = op {
+                    let (resolved, left_out) = super::stage::publish_ops(&model, owner, name, *at_revision)?;
+                    for op in &resolved {
+                        stage(&mut model, op, &mut effects, cache_limit, now)?;
+                    }
+                    super::report_left_out(left_out);
+                    followed.push((i, resolved));
+                    continue;
+                }
                 match dims.map_or(Followed::Same, |dims| follow(op, dims, &model)) {
                     Followed::Same => stage(&mut model, op, &mut effects, cache_limit, now)?,
                     Followed::Changed(op) => {
                         stage(&mut model, &op, &mut effects, cache_limit, now)?;
-                        followed.push((i, Some(*op)));
+                        followed.push((i, vec![*op]));
                     }
-                    Followed::Gone => followed.push((i, None)),
+                    Followed::Gone => followed.push((i, Vec::new())),
                 }
             }
             Ok((model, effects, followed))
@@ -1010,13 +1044,19 @@ impl Transaction<'_> {
         // when they were staged are staged again if a sandbox was written
         // since (the count is read before the copy is made).
         let copies = self.ops.iter().any(super::stage::copies_sandbox_contents);
+        // A publish leaves out the cells a rule calculates as it commits:
+        // it is staged again under the gate, where no cell is written and
+        // no sandbox changes, so what it leaves out is decided on the data
+        // the commit lands on. (Decided before the gate, a cell's rule may
+        // since have stopped or started to apply.)
+        let publishes = self.ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. }));
         let (gate, current, (mut model, effects, followed)) = loop {
             let mut ahead: Option<(u64, u64, Restaged)> = None;
             {
                 let writes = db.sandbox_writes();
                 let current = db.model();
                 let stale = copies && writes != self.sandbox_writes;
-                if !(current.generation == self.base_generation && self.keep_effects) || stale {
+                if (!(current.generation == self.base_generation && self.keep_effects) || stale) && !publishes {
                     let moved = current.generation != self.base_generation;
                     let then =
                         moved.then(|| then.get_or_insert_with(|| self.staged_dimensions(cache_limit)).as_slice());
@@ -1037,7 +1077,8 @@ impl Transaction<'_> {
                 Some((generation, at, restaged)) if generation == current.generation && fresh(at) => restaged,
                 None if current.generation == self.base_generation
                     && self.keep_effects
-                    && fresh(self.sandbox_writes) =>
+                    && fresh(self.sandbox_writes)
+                    && !publishes =>
                 {
                     (std::mem::take(&mut self.model), std::mem::take(&mut self.effects), Vec::new())
                 }
@@ -1060,14 +1101,10 @@ impl Transaction<'_> {
             };
             break (gate, current, restaged);
         };
-        // Logged as staged: with the addresses followed to their elements.
-        for (i, op) in followed.into_iter().rev() {
-            match op {
-                Some(op) => self.ops[i] = op,
-                None => {
-                    self.ops.remove(i);
-                }
-            }
+        // Logged as staged: with the addresses followed to their elements,
+        // and a publish as the writes and the discard it came to.
+        for (i, ops) in followed.into_iter().rev() {
+            self.ops.splice(i..=i, ops);
         }
         // Written here, under the gate; made durable after the gate is
         // released, so the writers held off by a model change wait for its
@@ -1142,6 +1179,11 @@ pub(super) static RESTAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 #[cfg(test)]
 thread_local! {
+    /// Run once by a publish of this thread on a cluster once it has been
+    /// worked out, before it is sent (the tests: a rule's condition changed
+    /// in that moment).
+    pub(super) static PUBLISH_RESOLVED: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
+        const { std::cell::RefCell::new(None) };
     /// Run once by a commit of this thread just before it takes the gate
     /// alone (the tests: a model change committed in that moment).
     pub(super) static BEFORE_GATE: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
@@ -1158,7 +1200,9 @@ thread_local! {
 /// A model staged again, what it does to the cells, and the operations
 /// whose cell addresses were followed to other ids (by their place among
 /// the operations; `None`: left out, every element it addressed is gone).
-type Restaged = (Model, Vec<Effect>, Vec<(usize, Option<Op>)>);
+/// The model staged again, its effects, and the operations logged in place
+/// of some (by position: none where an operation is gone).
+type Restaged = (Model, Vec<Effect>, Vec<(usize, Vec<Op>)>);
 
 /// What an operation's cell addresses meant when it was staged.
 enum Then {
