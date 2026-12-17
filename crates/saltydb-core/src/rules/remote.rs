@@ -278,7 +278,7 @@ pub(super) fn routed<R>(f: impl FnOnce(Option<&dyn CellRouter>) -> R) -> R {
 pub(super) static UNCACHEABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
 
 /// Whether a dependency stamp can be cached by (one of `UNCACHEABLE` cannot:
-/// the data of other nodes changes unseen).
-pub(super) fn cacheable(stamp: u64) -> bool {
+/// the data of other nodes changes unseen, and what the clock gives).
+pub(crate) fn cacheable(stamp: u64) -> bool {
     stamp < 1 << 62
 }

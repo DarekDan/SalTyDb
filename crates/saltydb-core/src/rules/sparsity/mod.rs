@@ -38,6 +38,10 @@ pub(super) fn nonzero_keys(
         Some(c) => dependency_stamp(model, cube, c),
         None => cube.read_version(),
     };
+    // (Nor are sets kept, or brought up to date, for rules whose values
+    // change unseen (the clock, other nodes' cubes): a set kept under a
+    // stamp that is never asked for again pushed out those of other cubes.)
+    let keep = compiled.is_none() || cacheable(stamp);
     let t = std::time::Instant::now();
     let parts = region_parts(region);
     let key = NzKey {
@@ -67,7 +71,7 @@ pub(super) fn nonzero_keys(
         if let Some(hit) = DELTA.with(|d| d.borrow().as_ref().and_then(|d| d.sets.get(&busy).cloned())) {
             return Ok(hit);
         }
-    } else {
+    } else if keep {
         if let Some(out) = NZ_CACHE.read().get(&key) {
             stats::bump(|s| {
                 s.nonzero_hits += 1;
@@ -256,7 +260,7 @@ pub(super) fn nonzero_keys(
         }
         return Ok(out);
     }
-    if !used_outer {
+    if !used_outer && keep {
         if let (Some(now), Some(keys)) = (&versions, &out) {
             let mut latest = NZ_LATEST.write();
             if latest.len() >= NZ_LATEST_ENTRIES {

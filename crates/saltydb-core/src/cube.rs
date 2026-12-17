@@ -1795,7 +1795,13 @@ impl Cube {
         }
     }
 
+    // (Nothing is kept by a stamp that cannot be cached by: see
+    // `rules::cacheable`. Each is new, so none was found by one; each was
+    // a state of its own all the same, and pushed those kept out.)
     pub(crate) fn rule_cache_get(&self, generation: u64, stamp: u64, coords: &[ElementId]) -> Option<f64> {
+        if !crate::rules::cacheable(stamp) {
+            return None;
+        }
         let hit = self.rule_cache.read(coords, |c| c.get((generation, stamp), coords)).flatten();
         if hit.is_some() {
             self.used();
@@ -1805,6 +1811,9 @@ impl Cube {
 
     /// What the rule cache holds of each of several cells.
     pub(crate) fn rule_cache_get_many(&self, generation: u64, stamp: u64, cells: &[&[ElementId]]) -> Vec<Option<f64>> {
+        if !crate::rules::cacheable(stamp) {
+            return vec![None; cells.len()];
+        }
         // (Every stripe read once, shared with other readers.)
         let kept = self.rule_cache.reader();
         let out: Vec<Option<f64>> = cells.iter().map(|c| kept.get(c, |m| m.get((generation, stamp), c))).collect();
@@ -1821,6 +1830,9 @@ impl Cube {
         stamp: u64,
         cells: impl Iterator<Item = (&'a [ElementId], f64)>,
     ) {
+        if !crate::rules::cacheable(stamp) {
+            return;
+        }
         // (A stripe's lock taken once for all its cells, in batches: other
         // readers of the stripe wait no longer than one batch.)
         let limit = crate::striped::share(self.cache_limit);
@@ -1873,6 +1885,9 @@ impl Cube {
     }
 
     pub(crate) fn rule_cache_put(&self, generation: u64, stamp: u64, coords: &[ElementId], value: f64) {
+        if !crate::rules::cacheable(stamp) {
+            return;
+        }
         let limit = crate::striped::share(self.cache_limit);
         self.rule_cache.write(coords, |c| c.put((generation, stamp), coords, value, limit));
         self.used();

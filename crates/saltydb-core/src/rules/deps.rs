@@ -30,6 +30,9 @@ thread_local! {
     pub(super) static REACH: std::cell::RefCell<FxHashMap<RulesKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
     /// `rules_structure` per model generation.
     pub(super) static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, u64>> = std::cell::RefCell::new(FxHashMap::default());
+    /// Whether rules of the model may read the clock, for rules that may
+    /// read any cube (see `any_clock`), per model generation.
+    static ANY_CLOCK: std::cell::RefCell<FxHashMap<RulesKey, bool>> = std::cell::RefCell::new(FxHashMap::default());
 }
 
 /// Entries kept in `REACH` and `STRUCTURES` (older generations pile up).
@@ -450,10 +453,61 @@ pub(super) fn dependency_versions(model: &Model, cube: &Cube, compiled: &Compile
     }
 }
 
+/// Whether rules that may read any cube (a cube name worked out) may read
+/// the clock: whether any rules of the model may, by their text: a
+/// function of the clock called anywhere in it, in a comment or a quoted
+/// name too. (By the text, not compiled: rules of every cube were compiled
+/// for it otherwise.)
+fn any_clock(model: &Model, cube: &Cube) -> bool {
+    let key = rules_key(model, cube);
+    if let Some(hit) = ANY_CLOCK.with(|m| m.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let found = model.rules.values().any(|r| names_the_clock(&r.text));
+    ANY_CLOCK.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= REACH_ENTRIES {
+            m.clear();
+        }
+        m.insert(key, found);
+    });
+    found
+}
+
+/// Whether a text calls `NOW`, `TODAY` or `TIME` (in any case, a word
+/// of its own followed by `(`) anywhere.
+fn names_the_clock(text: &str) -> bool {
+    let b = text.as_bytes();
+    let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for word in [&b"NOW"[..], b"TODAY", b"TIME"] {
+        let mut at = 0;
+        while at + word.len() <= b.len() {
+            let found = b[at..at + word.len()].eq_ignore_ascii_case(word)
+                && (at == 0 || !part(b[at - 1]))
+                && b[at + word.len()..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'(');
+            if found {
+                return true;
+            }
+            at += 1;
+        }
+    }
+    false
+}
+
 /// Changes whenever data the rules can read changes.
 pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
     // Data of cubes led elsewhere can change unseen: do not cache.
     if routed(|r| r.is_some_and(|r| reaches_remote(r, model, cube, compiled))) {
+        return UNCACHEABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Nor what the clock gives, which changes with nothing written: every
+    // cache of what the rules work out (totals, slices, leaves, the kernels'
+    // cells, sets of cells, figures, totals brought up to date) is kept by
+    // this stamp and keeps nothing by one of these. (A total of `NOW` came
+    // back as it was 50 ms later, until the next write.)
+    // (What the rules reach found once for both.)
+    let reach = reach(model, cube, compiled);
+    if reach.as_ref().map_or_else(|| any_clock(model, cube), |r| r.clock) {
         return UNCACHEABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // The versions mixed, each through every bit, and kept below the stamps
@@ -468,7 +522,7 @@ pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) 
     // cubes' numbers were each listed into a vector, a lookup by name a
     // cube for either.)
     let start = mix_version(0x5174_d0b5, cube.read_version());
-    let mixed = match reach(model, cube, compiled) {
+    let mixed = match reach {
         Some(reach) => {
             let found = |d: &String| model.cube(d).ok();
             let versions =
@@ -495,4 +549,28 @@ pub(super) fn mix_version(stamp: u64, version: u64) -> u64 {
         x ^ (x >> 31)
     }
     avalanche(stamp.rotate_left(17) ^ avalanche(version.wrapping_add(0x9E37_79B9_7F4A_7C15)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_the_clock;
+
+    /// A function of the clock is called in a text, in any case and with
+    /// space before its `(`; a name that only begins or ends like one, or
+    /// one not called, is not.
+    #[test]
+    fn calls_of_the_clock_are_found_by_the_text() {
+        for text in ["['x'] = N: NOW();", "['x'] = S: today (1);", "['x'] = S: Time\n();", "time()"] {
+            assert!(names_the_clock(text), "{text}");
+        }
+        for text in [
+            "['x'] = N: DB('Time', !Time, 'now');",
+            "['x'] = N: TIMST(1, 'h');",
+            "['x'] = N: XNOW();",
+            "['TIME'] = N: 1;",
+            "",
+        ] {
+            assert!(!names_the_clock(text), "{text}");
+        }
+    }
 }

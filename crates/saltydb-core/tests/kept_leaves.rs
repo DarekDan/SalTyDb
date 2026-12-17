@@ -953,3 +953,39 @@ fn a_rule_leaf_kept_is_held_once() {
     let _none = tuning::hold(&tuning::KEPT_LEAVES_BYTES, 0);
     assert_eq!(by_group, mdx(groups));
 }
+
+/// Sets of the cells that can be non-zero the process keeps.
+fn sets_kept(model: &saltydb_core::Model) -> usize {
+    let report = rules::cache_report(model);
+    report.strip_prefix("nonzero sets ").and_then(|r| r.split(':').next()).unwrap().parse().unwrap()
+}
+
+/// Nothing is kept of what rules of the clock work out (it changes with
+/// nothing written): no totals, kernel cells, rule leaves or sets of the
+/// cells that can be non-zero; the totals read again a while later are
+/// later. (The kernels left their cells with the cube, and a total read
+/// again 50 ms later came back as it was, until the next write.)
+#[test]
+fn nothing_is_kept_of_rules_that_read_the_clock() {
+    let _one = serial();
+    // (Totals of 120 leaves worked out by kernels, as larger ones are.)
+    let _kernels = tuning::hold(&tuning::KERNEL_MIN_CELLS, 16);
+    let dir = tempfile::tempdir().unwrap();
+    let db = tolls(dir.path());
+    let rules = "['charge'] = N: IF(['volume'] > 50, ['volume'] * NOW(), ['volume']);\n['levy'] = N: ['charge'] * 2;\n['net'] = N: 2;";
+    db.execute(vec![Op::SetRules { cube: "Tolls".into(), rules: Some(rules.into()) }]).unwrap();
+    let model = db.model();
+    let tolls = model.cube("Tolls").unwrap();
+    let sets = sets_kept(&model);
+    let first = read(&db, &model, &by_quarter());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = read(&db, &model, &by_quarter());
+    // (The charge and the levy of each quarter, LINES in order.)
+    for (i, (a, b)) in first.iter().zip(&second).enumerate() {
+        assert!(i % 3 == 2 || b > a, "{}: {a} and then {b}", by_quarter()[i].join(" "));
+    }
+    assert_eq!((rules::kernel_kept_cells(tolls), rules::kept_leaves(tolls)), (0, 0));
+    assert_eq!(sets_kept(&model), sets, "{}", rules::cache_report(&model));
+    let held = rules::cache_report(&model);
+    assert!(held.contains("rule totals 0,") || !held.contains("Tolls:"), "{held}");
+}

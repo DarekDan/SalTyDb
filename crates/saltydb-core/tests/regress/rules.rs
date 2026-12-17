@@ -1087,3 +1087,196 @@ fn kernels_read_cubes_at_elements_named_by_text_cells() {
         }
     }
 }
+
+/// What `NOW` gives, in milliseconds (it reads the clock to the millisecond).
+const NOW_MS: &str = "NOW() * 86400000";
+
+/// Time slept between two reads of a rule of the clock: they differ by
+/// about as much (`SPAN` at least).
+const SLEPT: std::time::Duration = std::time::Duration::from_millis(50);
+const SPAN: f64 = 25.0;
+
+/// Nothing is kept of what the rules of a cube of the clock work out, that
+/// no read finds: no totals, kernel cells or leaves (the cube's caches are
+/// listed when they hold something; its slices may hold sums of its
+/// stored cells).
+#[track_caller]
+fn nothing_kept_of_its_rules(model: &saltydb_core::Model, cube: &str) {
+    let held = saltydb_core::rules::cache_report(model);
+    if let Some(at) = held.find(&format!("; {cube}:")) {
+        let of = held[at + 2..].split(';').next().unwrap();
+        for none in ["kernel cells 0,", "rule totals 0,", "rule leaves 0"] {
+            assert!(of.contains(none), "{held}");
+        }
+    }
+}
+
+/// Reads `f` twice with `SLEPT` between: each figure read the second time
+/// is later by `SPAN` at least, not one kept from the first (noted in
+/// `failures` otherwise).
+fn read_twice_moves_on(failures: &mut Vec<String>, what: &str, f: impl Fn() -> Vec<f64>) {
+    let first = f();
+    std::thread::sleep(SLEPT);
+    let second = f();
+    if let Some((a, b)) = first.iter().zip(&second).find(|(a, b)| *b - *a < SPAN) {
+        failures.push(format!("{what}: {a} and then {b}: a value kept from the first read"));
+    }
+}
+
+/// `C` with `v` the time now: a total over it is worked out at every read,
+/// not given as it was a read before. (A total kept by the cache of rule
+/// totals came back unchanged 50 ms later, until the next write.)
+#[test]
+fn totals_over_a_rule_of_the_clock_are_worked_out_at_every_read() {
+    let db = filled();
+    rules(&db, "C", &format!("['v'] = N: {NOW_MS};"));
+    let mut failures = Vec::new();
+    read_twice_moves_on(&mut failures, "a total", || vec![num(&db, "C", &["Tot", "vw"])]);
+    read_twice_moves_on(&mut failures, "a total of one leaf", || vec![num(&db, "C", &["a", "vw"])]);
+    read_twice_moves_on(&mut failures, "a leaf", || vec![num(&db, "C", &["a", "v"])]);
+    // (A grid of totals, read as one slice.)
+    let model = db.model();
+    let cube = model.cube("C").unwrap();
+    let cells: Vec<Vec<ElementId>> = ["Tot", "a", "b"].iter().map(|a| ids(&db, "C", &[a, "vw"])).collect();
+    let refs: Vec<&[ElementId]> = cells.iter().map(Vec::as_slice).collect();
+    read_twice_moves_on(&mut failures, "totals read together", || {
+        model.read_many(cube, &refs).unwrap().iter().map(|v| v.as_number().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+    nothing_kept_of_its_rules(&model, "C");
+}
+
+/// A grid of a few hundred totals over a rule of the clock (read as a
+/// slice, which is kept for the next read of the grid) is worked out again
+/// at the next read.
+#[test]
+fn a_grid_of_totals_over_the_clock_is_worked_out_at_every_read() {
+    let db = open();
+    let (mut names, mut edges) = (String::new(), String::new());
+    for t in 0..300 {
+        names.push_str(&format!("T{t}:C x{t} "));
+        edges.push_str(&format!("T{t}>x{t} "));
+    }
+    dim(&db, "P", &names, &edges);
+    dim(&db, "M", "v w vw:C", "vw>v vw>w");
+    cube(&db, "G", &["P", "M"]);
+    rules(&db, "G", &format!("['v'] = N: {NOW_MS};"));
+    let model = db.model();
+    let cube = model.cube("G").unwrap();
+    let cells: Vec<Vec<ElementId>> = (0..300).map(|t| ids(&db, "G", &[&format!("T{t}"), "vw"])).collect();
+    let refs: Vec<&[ElementId]> = cells.iter().map(Vec::as_slice).collect();
+    let mut failures = Vec::new();
+    read_twice_moves_on(&mut failures, "a grid of totals", || {
+        model.read_many(cube, &refs).unwrap().iter().map(|v| v.as_number().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+    nothing_kept_of_its_rules(&model, "G");
+}
+
+/// Rules that read the clock through what they read: a cube whose rules
+/// read it (by name, and by a name worked out), and an attribute whose
+/// rules read it. Their totals and leaves are worked out at every read.
+#[test]
+fn rules_that_read_the_clock_through_what_they_read_are_worked_out_at_every_read() {
+    let mut failures = Vec::new();
+    let mut through = |what: &str, k_rules: &str, attribute_rules: Option<&str>| {
+        let db = filled();
+        db.execute(vec![
+            Op::AddAttribute { dimension: "A".into(), name: "stamp".into(), kind: AttributeKind::Numeric },
+            Op::AddAttribute { dimension: "A".into(), name: "src".into(), kind: AttributeKind::String },
+        ])
+        .unwrap();
+        for a in ["a", "b", "c"] {
+            db.execute(vec![Op::SetAttribute {
+                dimension: "A".into(),
+                hierarchy: String::new(),
+                element: a.into(),
+                attribute: "src".into(),
+                value: Some(AttrValue::Text("C".into())),
+            }])
+            .unwrap();
+        }
+        rules(&db, "C", &format!("['v'] = N: {NOW_MS};"));
+        if let Some(r) = attribute_rules {
+            db.execute(vec![Op::SetRules { cube: "}ElementAttributes_A".into(), rules: Some(r.into()) }]).unwrap();
+        }
+        cube(&db, "K", &["A", "M"]);
+        rules(&db, "K", k_rules);
+        read_twice_moves_on(&mut failures, &format!("{what}, a total"), || vec![num(&db, "K", &["Tot", "vw"])]);
+        read_twice_moves_on(&mut failures, &format!("{what}, a leaf"), || vec![num(&db, "K", &["a", "v"])]);
+    };
+    through("a cube read by name", "['v'] = N: DB('C', !A, 'v');", None);
+    through("a cube read by a name worked out", "['v'] = N: DB(ATTRS('A', !A, 'src'), !A, 'v');", None);
+    through(
+        "an attribute given by rules",
+        "['v'] = N: ATTRN('A', !A, 'stamp');",
+        // (Attributes are given by text statements, numbers as text.)
+        Some(&format!("['stamp'] = S: STR({NOW_MS}, 20, 0);")),
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Rules that do not read the clock keep their totals as before: the
+/// second read of a total finds it kept, by name or by a name worked out
+/// (no rules of the model read the clock).
+#[test]
+fn totals_of_rules_without_the_clock_are_still_kept() {
+    for (what, text) in [
+        ("a cube read by name", "['w'] = N: ['v'] * 2 + DB('D', !A, 'v');"),
+        ("a cube read by a name worked out", "['w'] = N: ['v'] * 2 + DB(ATTRS('A', !A, 'src'), !A, 'v');"),
+    ] {
+        let db = filled();
+        db.execute(vec![Op::AddAttribute { dimension: "A".into(), name: "src".into(), kind: AttributeKind::String }])
+            .unwrap();
+        for a in ["a", "b", "c"] {
+            db.execute(vec![Op::SetAttribute {
+                dimension: "A".into(),
+                hierarchy: String::new(),
+                element: a.into(),
+                attribute: "src".into(),
+                value: Some(AttrValue::Text("D".into())),
+            }])
+            .unwrap();
+        }
+        cube(&db, "D", &["A", "M"]);
+        put(&db, "D", &["a", "v"], 1.0);
+        rules(&db, "C", text);
+        // a: 2 * 2 + 1, b: 3 * 2, c: -(5 * 2)
+        let want = 1.0;
+        assert_eq!(num(&db, "C", &["Tot", "w"]), want, "{what}");
+        let _ = saltydb_core::rules::stats::take();
+        assert_eq!(num(&db, "C", &["Tot", "w"]), want, "{what}");
+        let s = saltydb_core::rules::stats::take();
+        assert!(s.consolidation_hits >= 1, "{what}: the total is not kept: {s:?}");
+    }
+}
+
+/// What `NOW` gives now, in milliseconds.
+fn now_ms() -> f64 {
+    saltydb_core::scalar::serial_now() * 86_400_000.0
+}
+
+/// A rule of the clock that is 0 until a moment and 1 after it: a total
+/// over it read before the moment and after is 0 and then 1 (neither the
+/// total nor the cells that can be non-zero under it kept from the first
+/// read).
+#[test]
+fn a_total_over_a_rule_of_the_clock_that_turns_from_zero_follows_it() {
+    // (The moment far enough ahead for the first read to come before it.)
+    for ahead in [300.0, 1_000.0, 3_000.0] {
+        let db = filled();
+        let at = (now_ms() + ahead).round();
+        rules(&db, "C", &format!("['w'] = N: IF({NOW_MS} > {at}, 1, 0);"));
+        let before = num(&db, "C", &["Tot", "w"]);
+        if now_ms() >= at {
+            continue;
+        }
+        while now_ms() < at + 5.0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // a + b - c
+        assert_eq!((before, num(&db, "C", &["Tot", "w"]), num(&db, "C", &["a", "w"])), (0.0, 1.0, 1.0));
+        return;
+    }
+    panic!("the first read came after the moment every time");
+}
