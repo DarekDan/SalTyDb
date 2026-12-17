@@ -562,9 +562,10 @@ fn first_reads_of_totals_of_other_shapes() {
         }
         let tollage = model.cube("Tollage").unwrap();
         println!(
-            "  all {all:?}; kept {} leaves, {} MB of rule leaves (held in all {} MB, budget {} MB); peak {} MB over the start, {} MB held after",
+            "  all {all:?}; kept {} leaves, {} MB of rule leaves, {} MB of kernel cells (held in all {} MB, budget {} MB); peak {} MB over the start, {} MB held after",
             rules::kept_leaves(tollage),
             tollage.kept_parts().iter().find(|p| p.0 == "rule leaves").unwrap().1 >> 20,
+            model.cubes().map(|c| c.kept_parts().iter().find(|p| p.0 == "kernel cells").unwrap().1).sum::<usize>() >> 20,
             rules::kept_leaves_held() >> 20,
             budget >> 20,
             (PEAK.load(Relaxed) - before) >> 20,
@@ -884,4 +885,71 @@ fn leaves_worked_out_across_a_write_are_not_kept_for_the_cells_before_it() {
         let (got, _, _) = counted(|| read(&db, &model, &by_group()));
         assert_eq!(got, fresh(&db, &model, &by_group()), "round {round}: the snapshot's groups");
     }
+}
+
+/// A rule leaf a consolidation keeps is held once: kept as a rule leaf, and
+/// not also among the cells the cube's rule kernels leave with it for the
+/// next query read at a snapshot (it was held in both). Here each charge
+/// reads a rule cell of its cube, which the kernels remember it by.
+/// A query of another shape then finds the leaves where they are kept.
+#[test]
+fn a_rule_leaf_kept_is_held_once() {
+    let _one = serial();
+    // (A total of 120 leaves worked out by kernels, as a larger one is.)
+    let _kernels = tuning::hold(&tuning::KERNEL_MIN_CELLS, 16);
+    let dir = tempfile::tempdir().unwrap();
+    let db = tolls(dir.path());
+    extras(&db);
+    let rules = "['levy'] = N: DB('Tariffs', !Period, 'rate') / 10;\n['charge'] = N: IF(['levy'] > 0.45, ['volume'] * ['levy'], ['volume']);\n['net'] = N: 2;";
+    db.execute(vec![Op::SetRules { cube: "Tolls".into(), rules: Some(rules.into()) }]).unwrap();
+    let mdx = |q: &str| -> Vec<f64> {
+        let q = saltydb_core::mdx::parse_query(q).unwrap();
+        let r = saltydb_core::mdx::execute(
+            &db.model(),
+            &q,
+            saltydb_core::mdx::MdxOptions::default(),
+            &saltydb_core::mdx::AllowAll,
+        )
+        .unwrap();
+        r.cells.iter().map(|c| c.value.as_number().unwrap_or(0.0)).collect()
+    };
+    let quarters = "SELECT {[Period].[Period].[Year].Children} ON 0, {[Line].[Line].[charge], [Line].[Line].[levy], [Line].[Line].[net]} ON 1 FROM [Tolls] WHERE ([Branch].[Branch].[Network])";
+    let groups = "SELECT {[Branch].[Branch].[Network].Children} ON 0, {[Line].[Line].[charge]} ON 1 FROM [Tolls] WHERE ([Period].[Period].[Year])";
+    let model = db.model();
+    let tolls = model.cube("Tolls").unwrap();
+    let drop_all = || model.cubes().for_each(|c| c.drop_kept());
+    // No rule leaves kept: the kernels leave the charges with the cube.
+    let (by_quarter, in_kernels) = {
+        let _none = tuning::hold(&tuning::KEPT_LEAVES_BYTES, 0);
+        drop_all();
+        (mdx(quarters), rules::kernel_kept_cells(tolls))
+    };
+    drop_all();
+    assert!(in_kernels >= 12 * BRANCHES, "the charges, in the kernel cells: {in_kernels}");
+    // Rule leaves kept: each charge is kept once, as a rule leaf.
+    assert_eq!(mdx(quarters), by_quarter);
+    let (leaves, kernels) = (rules::kept_leaves(tolls), rules::kernel_kept_cells(tolls));
+    assert_eq!(leaves, 12 * BRANCHES);
+    assert_eq!(kernels + leaves, in_kernels, "{kernels} kernel cells beside {leaves} rule leaves");
+    // Another shape adds them up from there.
+    let (by_group, computed, reused) = counted(|| mdx(groups));
+    assert_eq!((computed, reused), (0, leaves as u64));
+    // And the kernels of a cube whose rules read them find them there.
+    db.execute(vec![
+        Op::CreateCube { name: "Report".into(), dimensions: vec!["Branch".into(), "Period".into()] },
+        Op::SetRules {
+            cube: "Report".into(),
+            rules: Some("[] = N: IF(DB('Tolls', !Branch, !Period, 'charge') > 1, DB('Tolls', !Branch, !Period, 'charge') * 2, 0);".into()),
+        },
+    ])
+    .unwrap();
+    let report = "SELECT {[Period].[Period].[Year].Children} ON 0 FROM [Report] WHERE ([Branch].[Branch].[Network])";
+    stats::take();
+    let doubled = mdx(report);
+    let s = stats::take();
+    assert!(s.kernel_kept_hits >= leaves as u64, "the charges, from the rule leaves kept: {s:?}");
+    assert_eq!(doubled.iter().sum::<f64>(), 2.0 * by_quarter.iter().take(4).sum::<f64>());
+    drop_all();
+    let _none = tuning::hold(&tuning::KEPT_LEAVES_BYTES, 0);
+    assert_eq!(by_group, mdx(groups));
 }

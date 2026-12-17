@@ -1405,6 +1405,10 @@ pub(super) fn consolidate_slice(
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    // (The leaves asked for are kept here: not left with the kernel cells too.)
+    if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
+        t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut values = Vec::new();
     for start in (0..keys.len()).step_by(KERNEL_BLOCK) {
         let block = start..keys.len().min(start + KERNEL_BLOCK);
@@ -1661,6 +1665,10 @@ pub(super) fn weighted_leaves(
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    // (The leaves asked for are kept here: not left with the kernel cells too.)
+    if let (Some(t), Some(_)) = (tables.as_ref(), keep.as_ref()) {
+        t.tables[0].leaves_kept.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let t_setup = started.elapsed();
     // Weights by element id (a lookup per position per leaf). None where
     // every leaf counts once (`unit`): the leaves found lie in the region,

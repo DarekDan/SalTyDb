@@ -384,6 +384,7 @@ pub mod tuning {
 
 mod kernel;
 pub(crate) use kernel::kept_cells_bytes;
+pub use kernel::kernel_kept_cells;
 
 mod leaves;
 use kernel::*;

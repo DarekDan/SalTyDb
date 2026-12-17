@@ -3,6 +3,11 @@
 
 use super::*;
 
+mod kept;
+pub(crate) use kept::kept_cells_bytes;
+pub use kept::kernel_kept_cells;
+pub(super) use kept::KeptCells;
+
 /// Rounds a block of leaves is evaluated in (see `leaf_values`): all but
 /// the last ask for the large totals they read instead of reading them. A
 /// cell stops at the first total it has to ask for, so a chain of totals
@@ -280,6 +285,18 @@ pub(super) struct KernelTables<'a> {
     /// Whether the kernels add the cells they worked out to those kept
     /// with the cube when they are done (see `KernelSet::giving`).
     pub(super) give: std::sync::atomic::AtomicBool,
+    /// Whether the consolidation these tables are for keeps the rule leaves
+    /// it asks for (see `leaves`): those of its cube asked for at depth 0
+    /// are then not left with the cube's kernel cells, where they were
+    /// held a second time.
+    pub(super) leaves_kept: std::sync::atomic::AtomicBool,
+    /// Those leaves as the kernels of the consolidation worked them out,
+    /// for the kernels after them in it (of later rounds and blocks), as
+    /// the cube's kernel cells are for a read at a snapshot; let go with
+    /// the tables.
+    pub(super) top_given: kept::Shards,
+    /// Whether `top_given` holds any.
+    pub(super) top_given_any: std::sync::atomic::AtomicBool,
     /// How the address of a cell of more than six positions packs into
     /// 128 bits, where the ids of the cube's dimensions fit (see
     /// `memo_key`).
@@ -540,6 +557,9 @@ impl<'a> KernelTables<'a> {
             stored_at: None,
             kept: None,
             give: std::sync::atomic::AtomicBool::new(true),
+            leaves_kept: std::sync::atomic::AtomicBool::new(false),
+            top_given: kept::Shards::new(),
+            top_given_any: std::sync::atomic::AtomicBool::new(false),
             packing64: {
                 let bits: Vec<u8> = dims
                     .iter()
@@ -1069,6 +1089,14 @@ pub(super) struct Kernel<'a> {
     /// What earlier kernels of the cube left, and how often it answered.
     pub(super) shared: Option<Arc<KeptCells>>,
     pub(super) kept_hits: Cell<u64>,
+    /// The rule leaves kept of the cube for the snapshot's stamp (see
+    /// `leaves::KeptView`), looked up after `shared`.
+    pub(super) kept_leaves: Option<super::leaves::KeptView>,
+    /// Rule leaves of the consolidation asked for at depth 0, where it
+    /// keeps them (`KernelTables::leaves_kept`): remembered for the rest
+    /// of the kernel's run as the memo's cells are, and not left with the
+    /// cube (the consolidation keeps them).
+    pub(super) top: std::cell::RefCell<CellMap<f64>>,
     /// Large totals read one by one (see `KERNEL_FETCH_AFTER`).
     pub(super) large_read: Cell<u32>,
     /// What the sub-expressions left to the general evaluation gave, when
@@ -1083,91 +1111,6 @@ pub(super) struct Kernel<'a> {
     pub(super) named: std::cell::RefCell<FxHashMap<(u32, usize, u128), u32>>,
     /// ... and those of names read at every position, for the last cell.
     pub(super) named_here: std::cell::RefCell<(Vec<ElementId>, Vec<(u32, usize, u32)>)>,
-}
-
-/// The rule cells and totals the kernels of a cube remembered, left with
-/// the cube (`Cube::with_kernel_cells`) for the next ones, with the
-/// snapshot read, what its rules read and their structure: a query asking
-/// for a balance rolled forward year by year consolidates each year on its
-/// own, and each kernel worked the years before it out again (14
-/// consolidations of a depreciation schedule took 3 s where all of them at
-/// once take 0.3 s). Only for cubes read at a snapshot: their cells cannot
-/// change under the key. Every kernel adds what it worked out, and every
-/// later one reads all of it (the threads of a consolidation each worked
-/// out their part, and only the last one's was kept: a schedule by year
-/// after its total took 0.46 s, the source 0.05).
-pub(super) struct KeptCells {
-    pub(super) key: (u64, u64, u64),
-    pub(super) memo: Shards,
-    pub(super) sums: Shards,
-    pub(super) len: std::sync::atomic::AtomicUsize,
-    /// The cells of chained statements (see `Kernel::chain`), kept when
-    /// the others are started afresh.
-    pub(super) chain: Arc<Shards>,
-    pub(super) chain_len: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-/// The cells rule kernels left with a cube (see `Cube::with_kernel_cells`):
-/// the bytes they hold, for cells of `arity` elements.
-pub(crate) fn kept_cells_bytes(slot: &Option<Box<dyn std::any::Any + Send>>, arity: usize) -> usize {
-    slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).map_or(0, |k| {
-        let held = |s: &Shards| s.0.iter().map(|m| m.read().bytes(arity)).sum::<usize>();
-        std::mem::size_of::<KeptCells>() + held(&k.memo) + held(&k.sums) + held(&k.chain)
-    })
-}
-
-/// A map read and added to by several threads, in parts by hash.
-pub(super) struct Shards(pub(super) [RwLock<CellMap<f64>>; KEPT_SHARDS]);
-
-pub(super) const KEPT_SHARDS: usize = 16;
-
-impl Shards {
-    pub(super) fn new() -> Self {
-        Shards(std::array::from_fn(|_| RwLock::new(CellMap::default())))
-    }
-
-    pub(super) fn shard(k: &CellKey) -> usize {
-        let mut h = rustc_hash::FxHasher::default();
-        std::hash::Hash::hash(k, &mut h);
-        (std::hash::Hasher::finish(&h) >> 59) as usize % KEPT_SHARDS
-    }
-
-    pub(super) fn get(&self, k: &CellKey) -> Option<f64> {
-        self.0[Self::shard(k)].read().get(k)
-    }
-
-    pub(super) fn extend(&self, items: impl IntoIterator<Item = (CellKey, f64)>) {
-        let mut parts: [Vec<(CellKey, f64)>; KEPT_SHARDS] = std::array::from_fn(|_| Vec::new());
-        for (k, v) in items {
-            parts[Self::shard(&k)].push((k, v));
-        }
-        for (shard, part) in self.0.iter().zip(parts) {
-            if !part.is_empty() {
-                let mut shard = shard.write();
-                for (k, v) in part {
-                    shard.insert(k, v);
-                }
-            }
-        }
-    }
-}
-
-impl KeptCells {
-    pub(super) fn new(key: (u64, u64, u64)) -> Self {
-        KeptCells {
-            key,
-            memo: Shards::new(),
-            sums: Shards::new(),
-            len: Default::default(),
-            chain: Arc::new(Shards::new()),
-            chain_len: Default::default(),
-        }
-    }
-
-    /// The cells of the same snapshot started afresh: the chained ones stay.
-    fn afresh(&self) -> Self {
-        KeptCells { chain: self.chain.clone(), chain_len: self.chain_len.clone(), ..KeptCells::new(self.key) }
-    }
 }
 
 /// See `KernelSet::giving`.
@@ -1191,6 +1134,11 @@ impl Drop for Kernel<'_> {
             stats::bump(|s| s.kernel_sums += summed);
         }
         let Some(key) = self.kept else { return };
+        let top = std::mem::take(&mut *self.top.borrow_mut());
+        if !top.is_empty() {
+            self.tables.top_given.extend(top.into_entries());
+            self.tables.top_given_any.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if !self.tables.give.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -1435,13 +1383,18 @@ impl<'a> Kernel<'a> {
                 slot.as_ref().and_then(|c| c.downcast_ref::<Arc<KeptCells>>()).filter(|c| c.key == key).cloned()
             })
         });
+        let kept_leaves =
+            kept.and_then(|(_, stamp, structure)| super::leaves::kept_view(tables.cube.instance(), structure, stamp));
         let (memo, memo_len, sums): ([CellMap<f64>; 2], usize, CellMap<f64>) = Default::default();
         // (The clock starts past 0 when cells are remembered: they are looked up.)
-        let reads = u64::from(shared.is_some());
+        let given = tables.top_given_any.load(std::sync::atomic::Ordering::Relaxed);
+        let reads = u64::from(shared.is_some() || kept_leaves.is_some() || given);
         Kernel {
             kept,
             shared,
             kept_hits: Cell::new(0),
+            kept_leaves,
+            top: Default::default(),
             tables,
             compiled: tables.compiled,
             dims: tables.dims,
@@ -1714,6 +1667,23 @@ impl<'a> Kernel<'a> {
         v
     }
 
+    /// A rule leaf of the consolidation an earlier kernel of it worked out
+    /// (see `KernelTables::top_given`).
+    fn top_given(&self, key: &CellKey) -> Option<f64> {
+        let any = self.tables.top_given_any.load(std::sync::atomic::Ordering::Relaxed);
+        any.then(|| self.tables.top_given.get(key)).flatten()
+    }
+
+    /// A rule leaf a consolidation kept (counted with those earlier kernels
+    /// left).
+    fn kept_leaf(&self, coords: &[ElementId]) -> Option<f64> {
+        let v = self.kept_leaves.as_ref()?.get(coords);
+        if v.is_some() {
+            self.kept_hits.set(self.kept_hits.get() + 1);
+        }
+        v
+    }
+
     /// The value of a numeric leaf cell.
     pub(super) fn leaf(&self, all: &Kernels<'a>, coords: &[ElementId], depth: u32) -> Option<f64> {
         // The statements of the cell, found once: the first here, the rest
@@ -1745,7 +1715,10 @@ impl<'a> Kernel<'a> {
             };
             if let Some(v) = found
                 .or_else(|| memo[0].get(&key).or_else(|| memo[1].get(&key)))
+                .or_else(|| self.top.borrow().get(&key))
+                .or_else(|| self.top_given(&key))
                 .or_else(|| self.shared_hit(|s| s.memo.get(&key)))
+                .or_else(|| self.kept_leaf(coords))
             {
                 return Some(v);
             }
@@ -1758,6 +1731,8 @@ impl<'a> Kernel<'a> {
             all.deferred.set(true);
             return None;
         }
+        // (Kept by the consolidation asking for it: see `top`.)
+        let kept_top = depth == 0 && !s.settled && self.tables.leaves_kept.load(std::sync::atomic::Ordering::Relaxed);
         let before = self.reads.get() + 1;
         self.reads.set(before);
         // Chains of rule cells are followed on a stack that grows on the heap.
@@ -1803,6 +1778,12 @@ impl<'a> Kernel<'a> {
         let v = v?;
         if self.reads.get() > before && s.chained && self.chain.borrow().len() < KERNEL_CHAIN_CELLS {
             self.chain.borrow_mut().insert(self.tables.cell_key(coords), v);
+        } else if self.reads.get() > before && kept_top {
+            let mut top = self.top.borrow_mut();
+            if top.len() >= KERNEL_MEMO_CELLS {
+                *top = CellMap::default();
+            }
+            top.insert(self.tables.cell_key(coords), v);
         } else if self.reads.get() > before {
             let mut memo = self.memo.borrow_mut();
             if self.memo_len.get() >= KERNEL_MEMO_CELLS {
@@ -2475,7 +2456,7 @@ mod tests {
         assert!(!m.contains(&CellKey::Packed(8)));
         m.insert(CellKey::Packed(7), 4.0);
         assert_eq!((m.len(), m.get(&CellKey::Packed(7))), (3, Some(4.0)));
-        let shards = Shards::new();
+        let shards = kept::Shards::new();
         shards.extend(m.clone().into_entries());
         assert_eq!(shards.get(&CellKey::Packed(7)), Some(4.0));
         assert_eq!(shards.get(&CellKey::Wide(MemoKey::of(&[1, 2, 3, 4, 5, 6, 7]))), Some(3.0));

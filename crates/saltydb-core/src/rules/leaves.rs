@@ -16,6 +16,15 @@
 //! it gives changes with nothing the stamp follows). Values are the same for
 //! every user (rules read no user), so they are kept once.
 //!
+//! One copy of a leaf: the leaves a consolidation keeps here are not also
+//! left with the cube's rule kernels for the next query (`KeptCells`, which
+//! held every rule cell that read another one, these as well); the kernels
+//! look them up here (`KeptView`). Left with the kernels: the cells they
+//! read below the leaves asked for, the totals they summed, the cells of
+//! chains (a balance carried forward: kept apart, and many more), and the
+//! leaves of reads that keep none here (rules that read the clock, cheap
+//! blocks, none kept: `RuleLeafCacheMb` 0).
+//!
 //! Only the leaves a statement works out from more than stored cells and
 //! numbers (`CStmt::settled`: worked out again as fast as looked up), of
 //! blocks that took `tuning::KEPT_LEAF_NANOS` a leaf or more, and only from
@@ -23,7 +32,8 @@
 //!
 //! The leaves worked out together (a part of a block of a consolidation)
 //! are kept as a run, their addresses packed into 128 bits and sorted in
-//! the store's order beside their values (24 bytes a leaf): a block's
+//! the store's order beside their values (24 bytes a leaf, and 2 to 4
+//! more for a filter of which are kept: see `Filter`): a block's
 //! leaves come in that order, and are looked for by walking the runs.
 //! Leaves of small consolidations, a few at a time, go into one table of
 //! the cube's instead (a run of each would be walked by every block).
@@ -74,6 +84,50 @@ struct Loose {
     used: AtomicU64,
 }
 
+/// Which leaves a cube may hold, a bit for each (by a hash of the packed
+/// address, eight bits a leaf): a rule kernel asks of every cell it reads
+/// whether it is kept (see `KeptView`), and most are not (each asked under
+/// the lock, a balance carried forward over two months took 26 ms where it
+/// took 20). Bits stay set when leaves go; the bits are made again, twice
+/// as many, when the leaves outgrow them.
+struct Filter {
+    bits: Box<[AtomicU64]>,
+    shift: u32,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter::for_leaves(0)
+    }
+}
+
+impl Filter {
+    fn for_leaves(n: usize) -> Filter {
+        let bits = n.saturating_mul(8).next_power_of_two().max(64);
+        Filter { bits: (0..bits / 64).map(|_| AtomicU64::new(0)).collect(), shift: 64 - bits.trailing_zeros() }
+    }
+
+    /// The leaves it is made for.
+    fn leaves(&self) -> usize {
+        self.bits.len() * 8
+    }
+
+    fn slot(&self, p: u128) -> (usize, u64) {
+        let h = ((p as u64) ^ ((p >> 64) as u64).rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift;
+        ((h >> 6) as usize, 1 << (h & 63))
+    }
+
+    fn add(&self, p: u128) {
+        let (w, b) = self.slot(p);
+        self.bits[w].fetch_or(b, Relaxed);
+    }
+
+    fn may_hold(&self, p: u128) -> bool {
+        let (w, b) = self.slot(p);
+        self.bits[w].load(Relaxed) & b != 0
+    }
+}
+
 /// The leaves kept of one cube.
 #[derive(Default)]
 struct Kept {
@@ -85,6 +139,8 @@ struct Kept {
     /// By their first address.
     runs: Vec<Run>,
     loose: Loose,
+    /// Which of them it may hold.
+    filter: Arc<Filter>,
     /// What they hold, in bytes (counted in `Store::held`).
     bytes: usize,
     /// Taken out of the store: a run put in by a reader that found it
@@ -101,7 +157,8 @@ impl Kept {
     fn recount(&mut self, held: &AtomicUsize) {
         let bytes = self.runs.iter().map(Run::bytes).sum::<usize>()
             + crate::heap::vec(&self.runs)
-            + crate::heap::map(&self.loose.values);
+            + crate::heap::map(&self.loose.values)
+            + self.filter.bits.len() * 8;
         held.fetch_add(bytes, Relaxed);
         held.fetch_sub(self.bytes, Relaxed);
         self.bytes = bytes;
@@ -174,6 +231,63 @@ pub(super) fn forget(cubes: &FxHashSet<usize>) {
     };
     for k in gone {
         k.write().let_go(&STORE.held);
+    }
+}
+
+/// The leaves kept of a cube for one structure and stamp, as the rule
+/// kernels of a read at a snapshot look them up (`Kernel::leaf`): the
+/// leaves a consolidation keeps here are not also left with the cube's
+/// kernel cells (`KeptCells`), and a kernel that reads one of them (a
+/// cell of another cube's rules, or of a later block) finds it here.
+pub(super) struct KeptView {
+    kept: Arc<RwLock<Kept>>,
+    structure: u64,
+    stamp: u64,
+    packing: Packing,
+    filter: Arc<Filter>,
+}
+
+/// The leaves kept of a cube, when any are kept for the structure and
+/// stamp (see `KeptView`).
+pub(super) fn kept_view(cube: u64, structure: u64, stamp: u64) -> Option<KeptView> {
+    if tuning::kept_leaves_bytes() == 0 {
+        return None;
+    }
+    let kept = of(cube)?;
+    let (packing, filter) = {
+        let k = kept.read();
+        if !k.at.as_ref().is_some_and(|at| at.0 == structure && at.1 == stamp) || k.len() == 0 {
+            return None;
+        }
+        (k.packing.clone()?, k.filter.clone())
+    };
+    Some(KeptView { kept, structure, stamp, packing, filter })
+}
+
+impl KeptView {
+    /// The leaf's value, where it is kept for the structure and stamp.
+    pub(super) fn get(&self, k: &[ElementId]) -> Option<f64> {
+        let (p, over) = self.packing.pack(k);
+        if over || !self.filter.may_hold(p) {
+            return None;
+        }
+        let kept = self.kept.read();
+        if !kept.at.as_ref().is_some_and(|at| at.0 == self.structure && at.1 == self.stamp) {
+            return None;
+        }
+        // (The runs begun at or before it; they may overlap.)
+        let begun = kept.runs.partition_point(|r| r.first() <= p);
+        for run in kept.runs[..begun].iter().rev().filter(|r| r.last() >= p) {
+            if let Ok(i) = run.keys.binary_search(&p) {
+                run.used.store(crate::cube::cache_tick(), Relaxed);
+                return Some(run.values[i]);
+            }
+        }
+        let v = kept.loose.values.get(&p).copied();
+        if v.is_some() {
+            kept.loose.used.store(crate::cube::cache_tick(), Relaxed);
+        }
+        v
     }
 }
 
@@ -464,6 +578,9 @@ impl Store {
             if kept.gone || !same(&kept) {
                 return;
             }
+            for (p, _) in &new {
+                kept.filter.add(*p);
+            }
             if new.len() < RUN_LEAST {
                 let loose = &mut kept.loose;
                 loose.values.extend(new);
@@ -475,6 +592,16 @@ impl Store {
                 let run = Run { id, keys, values, cost_ns, used: AtomicU64::new(now) };
                 let place = kept.runs.partition_point(|r| r.first() <= run.first());
                 kept.runs.insert(place, run);
+            }
+            let len = kept.len();
+            if len > kept.filter.leaves() {
+                let filter = Filter::for_leaves(len * 2);
+                kept.runs
+                    .iter()
+                    .flat_map(|r| r.keys.iter())
+                    .chain(kept.loose.values.keys())
+                    .for_each(|p| filter.add(*p));
+                kept.filter = Arc::new(filter);
             }
             kept.recount(&self.held);
         }
@@ -628,5 +755,21 @@ mod tests {
         store.put(1, &at(12, 6), &packing(), leaves(0, 10), 50_000_000, budget);
         assert_eq!(len(1), 10);
         assert_eq!(counted(), store.held.load(Relaxed));
+    }
+
+    /// Every leaf kept is among those the filter may hold, as leaves are
+    /// put in and the filter is made again larger; few others are.
+    #[test]
+    fn the_filter_holds_every_leaf_kept() {
+        let store = Store::default();
+        for round in 0..20u32 {
+            store.put(1, &at(10, 5), &packing(), leaves(round * 700, 700), 50_000_000, 1 << 30);
+        }
+        let kept = store.cubes.lock()[&1].clone();
+        let kept = kept.read();
+        assert_eq!(kept.len(), 14_000);
+        assert!(leaves(0, 14_000).iter().all(|(p, _)| kept.filter.may_hold(*p)));
+        let others = leaves(1_000_000, 10_000).iter().filter(|(p, _)| kept.filter.may_hold(*p)).count();
+        assert!(others < 2_500, "{others} of 10,000 others");
     }
 }
