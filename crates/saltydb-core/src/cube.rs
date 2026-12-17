@@ -158,6 +158,11 @@ pub fn set_cache_budget(bytes: usize) {
     crate::slice::set_cache_budget(bytes);
 }
 
+/// The tick the cache clock is at.
+pub(crate) fn cache_tick() -> u64 {
+    CACHE_TICK.load(Ordering::Relaxed)
+}
+
 /// Moves the cache clock on (once per round of the budget's keeper) and
 /// gives the tick it is at now.
 pub fn tick_caches() -> u64 {
@@ -1914,7 +1919,7 @@ impl Cube {
 
     /// What each kind of the cube's caches holds, in bytes (measurements).
     #[doc(hidden)]
-    pub fn kept_parts(&self) -> [(&'static str, usize); 7] {
+    pub fn kept_parts(&self) -> [(&'static str, usize); 8] {
         // (Worked out from the maps' capacities and the cube's arity, each
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
@@ -1928,6 +1933,7 @@ impl Cube {
             ("kept rule totals", self.rule_latest.bytes(|l| l.bytes(arity))),
             ("slices", self.slices.lock().bytes(arity)),
             ("kernel cells", crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity)),
+            ("rule leaves", crate::rules::kept_leaves_bytes(self.instance)),
         ]
     }
 
@@ -1944,6 +1950,7 @@ impl Cube {
         self.rule_latest.clear();
         *self.slices.lock() = crate::slice::SliceCache::default();
         *self.kernel_cells.lock() = None;
+        crate::rules::drop_kept_leaves(self.instance);
         self.kept_cost_ns.store(0, Ordering::Relaxed);
     }
 

@@ -674,6 +674,12 @@ pub struct ServerConfig {
     /// Memory, in MB, it keeps the sets of single rule statements in. Not
     /// set: as much as the databases hold.
     pub statement_set_cache_mb: Option<usize>,
+    /// Memory, in MB, the rule leaves consolidations worked out are kept
+    /// in for later consolidations of other shapes (every cube of every
+    /// database together; 0: none kept). Not set: as much as the databases
+    /// hold, within a quarter of `cache_memory_mb` (see
+    /// `server::rule_leaf_budget`).
+    pub rule_leaf_cache_mb: Option<usize>,
     /// Most requests one user runs at once in a database with security;
     /// the user's others wait for one of them to end. 0: no limit.
     pub max_requests_per_user: usize,
@@ -786,6 +792,7 @@ impl Default for ServerConfig {
             cache_memory_mb: 4096,
             rule_set_cache_mb: None,
             statement_set_cache_mb: None,
+            rule_leaf_cache_mb: None,
             allowed_origins: Vec::new(),
             trusted_proxies: Vec::new(),
             cellset_retention_seconds: 1200,

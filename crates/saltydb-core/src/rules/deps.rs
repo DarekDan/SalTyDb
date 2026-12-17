@@ -15,6 +15,9 @@ pub(super) struct Reach {
     /// Whether the rules of the cube or of one of these hold a condition
     /// that reads cells (see `Compiled::cell_conditions`).
     pub(super) cell_conditions: bool,
+    /// Whether the rules of the cube or of one of these read the clock
+    /// (see `Compiled::clock`).
+    pub(super) clock: bool,
     pub(super) dims: Option<Vec<String>>,
 }
 
@@ -315,9 +318,10 @@ pub fn cache_report(model: &Model) -> String {
         });
         let (leaves, values, _) = cube.slice_cache().lock().held();
         let totals = cube.rule_cache_len();
-        if kept + leaves + values + totals > 0 {
+        let rule_leaves = super::kept_leaves(cube);
+        if kept + leaves + values + totals + rule_leaves > 0 {
             out.push_str(&format!(
-                "; {}: kernel cells {kept}, slice leaves {leaves}, slice totals {values}, rule totals {totals}",
+                "; {}: kernel cells {kept}, slice leaves {leaves}, slice totals {values}, rule totals {totals}, rule leaves {rule_leaves}",
                 cube.name()
             ));
         }
@@ -341,6 +345,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
     let found = (|| {
         let mut cubes: Vec<String> = Vec::new();
         let mut cell_conditions = compiled.cell_conditions;
+        let mut clock = compiled.clock;
         let mut dims: Option<Vec<String>> = compiled.dims_read.clone();
         let mut todo: Vec<String> = compiled.deps.clone()?;
         let mut seen: FxHashSet<NameKey> = FxHashSet::default();
@@ -365,6 +370,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             if let Some(Ok(other)) = rules.as_deref() {
                 todo.extend(other.deps.clone()?);
                 cell_conditions |= other.cell_conditions;
+                clock |= other.clock;
                 attributes(&other.dims_read, &mut todo)?;
                 dims = match (dims, &other.dims_read) {
                     (Some(mut d), Some(more)) => {
@@ -376,7 +382,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             }
             cubes.push(name);
         }
-        Some(Arc::new(Reach { cubes, cell_conditions, dims }))
+        Some(Arc::new(Reach { cubes, cell_conditions, clock, dims }))
     })();
     REACH.with(|m| {
         let mut m = m.borrow_mut();

@@ -878,7 +878,12 @@ fn a_roll_forward_over_another_cube_lists_nothing_without_inputs_and_keeps_its_c
         s
     };
     let s = check(&amt);
-    assert!(s.kernel_kept_hits >= vanes as u64, "the year ends come from the total's kernels: {s:?}");
+    // (From the leaves the total's read kept, or from what its kernels left
+    // with the cube.)
+    assert!(
+        s.rule_leaves_reused + s.kernel_kept_hits >= vanes as u64,
+        "the year ends come from what the total's read kept: {s:?}"
+    );
     // After a write, from the cells as they are.
     write(&db, "Quorbel", vec![(vec!["a".into(), "v5".into(), "Amt".into()], 3600.0)]);
     check(&|v| if v == 5 { 3600.0 } else { amt(v) });

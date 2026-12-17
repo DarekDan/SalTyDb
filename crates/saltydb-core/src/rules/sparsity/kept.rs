@@ -368,6 +368,7 @@ pub(crate) fn forget_cubes(cubes: &FxHashSet<usize>) {
     STATEMENT_SETS.write().forget(cubes);
     OPEN_SCANS.lock().retain(|k, _| !cubes.contains(&k.0));
     super::eval::CONSOLIDATED_KEPT.each_mut(|m| m.retain(|k, _| !cubes.contains(&k.cube)));
+    crate::rules::leaves::forget(cubes);
 }
 
 /// Statement sets kept before they are let go.

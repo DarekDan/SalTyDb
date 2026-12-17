@@ -35,7 +35,17 @@ const COUNTERS: &[&str] = &[
     "kernel_rounds",
     "slices_computed",
     "closed_forms",
+    "rule_leaves_computed",
+    "rule_leaves_reused",
 ];
+
+/// Every rule leaf a consolidation works out is kept, whatever it took (by
+/// default leaves cheaper than `tuning::KEPT_LEAF_NANOS` are not: how many
+/// are kept would follow the machine). Each test sets it; they all set it
+/// alike.
+fn keep_every_leaf() {
+    saltydb_core::rules::tuning::KEPT_LEAF_NANOS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn kept_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/work_counters.json")
@@ -60,6 +70,8 @@ fn counters() -> BTreeMap<String, u64> {
         ("kernel_rounds", s.kernel_rounds),
         ("slices_computed", s.slices_computed),
         ("closed_forms", s.closed_forms),
+        ("rule_leaves_computed", s.rule_leaves_computed),
+        ("rule_leaves_reused", s.rule_leaves_reused),
     ]
     .into_iter()
     .collect();
@@ -147,6 +159,7 @@ fn grid_sum(r: &mdx::CellsetResult) -> f64 {
 /// cold for every unit at the last month, and every line at that month.
 #[test]
 fn a_balance_carried_forward() {
+    keep_every_leaf();
     const UNITS: usize = 20;
     const DESKS: usize = 40;
     const LINES: usize = 12;
@@ -257,9 +270,11 @@ fn a_balance_carried_forward() {
 }
 
 /// Revenue as quantity times a price of another cube, on few of the cells
-/// (sparse), read cold at the grand total and by product group.
+/// (sparse), read cold at the grand total and by product group, then by
+/// store group (its leaves kept from the groups' read).
 #[test]
 fn revenue_from_a_price_list() {
+    keep_every_leaf();
     const PRODUCTS: usize = 60;
     const STORES: usize = 50;
     let dir = tempfile::tempdir().unwrap();
@@ -352,6 +367,21 @@ fn revenue_from_a_price_list() {
     assert_eq!(r.cells.len(), 6 * 4);
     assert_eq!(grid_sum(&r), revenue);
     check("revenue_from_a_price_list/groups_by_quarter", counters());
+
+    // The stores' totals, a shape over the same leaves with nothing changed:
+    // each leaf is found kept, none is worked out again.
+    let stores = mdx::parse_query(
+        "SELECT {[Month].[Month].[Year]} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Store].[Store])}, 1)} ON 1 \
+         FROM [Sales] WHERE ([Product].[Product].[All Products], [Measure].[Measure].[Revenue])",
+    )
+    .unwrap();
+    let _ = counters();
+    let r = mdx::execute(&db.model(), &stores, MdxOptions::default(), &AllowAll).unwrap();
+    assert_eq!(r.cells.len(), 5);
+    assert_eq!(grid_sum(&r), revenue);
+    let now = counters();
+    assert_eq!((now["rule_leaves_computed"], now["rule_leaves_reused"]), (0, qty.len() as u64));
+    check("revenue_from_a_price_list/stores_after_groups", now);
 }
 
 /// The check itself: a figure a tenth above or below the kept one fails,
