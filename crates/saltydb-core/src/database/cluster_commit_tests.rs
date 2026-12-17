@@ -1935,3 +1935,61 @@ fn a_lock_set_before_the_shard_prepares_refuses_the_write_and_the_publish() {
     db.execute(vec![publish_s()]).unwrap();
     assert_eq!((units(&db, "North"), db.prepared_transactions()), (5.0, 0));
 }
+
+/// Publishes of this thread whose writes worked out before the gate were
+/// kept under it.
+fn kept() -> u32 {
+    transaction::PUBLISHES_KEPT.with(std::cell::Cell::get)
+}
+
+/// ann's S published on a database alone, `meanwhile` run just before the
+/// commit takes the gate; whether the writes worked out before it were
+/// kept.
+fn publish_with(db: &Database, meanwhile: impl FnOnce(&Database) + 'static) -> bool {
+    let before = kept();
+    transaction::BEFORE_GATE.with(|h| *h.borrow_mut() = Some(Box::new(meanwhile)));
+    db.execute(vec![publish_s()]).unwrap();
+    kept() == before + 1
+}
+
+/// A publish is worked out before the commit takes the gate, and what it
+/// came to is kept under the gate when nothing it depends on has changed:
+/// nothing written meanwhile, or a cube its rules do not read. A write to
+/// a cube the rules' condition reads, landing in between, has it worked
+/// out again under the gate, and the cell it now calculates is left out.
+#[test]
+fn a_publish_worked_out_before_the_gate_is_kept_only_while_its_inputs_stay() {
+    for (case, other) in [("nothing", None), ("another cube", Some("Other")), ("the flags", Some("Flags"))] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region(dir.path(), false);
+        flagged(&db);
+        db.execute(vec![Op::CreateCube { name: "Other".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
+            .unwrap();
+        into_s(&db, "North", 5.0);
+        into_s(&db, "South", 6.0);
+        let kept = publish_with(&db, move |db| {
+            if let Some(cube) = other {
+                db.write_cell(cube, &["North".into(), "Units".into()], 1.0).unwrap();
+            }
+        });
+        assert_eq!(kept, other != Some("Flags"), "{case}");
+        assert_eq!(inside(&db), Some(Vec::new()), "{case}");
+        db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        let north = if other == Some("Flags") { 0.0 } else { 5.0 };
+        assert_eq!((units(&db, "North"), units(&db, "South")), (north, 6.0), "{case}");
+    }
+}
+
+/// A publish whose rules read the clock is worked out again under the gate:
+/// what it depends on cannot be known to stay.
+#[test]
+fn a_publish_whose_rules_read_the_clock_is_worked_out_under_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), false);
+    let rules = "['Units'] = N: IF(NOW() > 1e12, 100, STET);";
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: Some(rules.into()) }]).unwrap();
+    into_s(&db, "North", 5.0);
+    assert!(!publish_with(&db, |_| {}));
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+    assert_eq!(units(&db, "North"), 5.0);
+}

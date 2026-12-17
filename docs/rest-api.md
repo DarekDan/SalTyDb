@@ -711,9 +711,12 @@ changes from every sandbox; deleting a user drops their sandboxes.
 and the sandbox is emptied, those cells with the rest; the base then shows the rule's value at
 them, as the sandbox did. Nothing of a cell left out is written: once the rule lets go of it,
 the cell shows what the base held before. A text cell that a text rule (`S:`) calculates is
-left out the same way. Which cells a rule calculates is decided as the publish commits, with
-other writers held off, on the base data as it is just before the publish's own cells go in:
-a cell the publish writes does not decide it for another cell it publishes. (A sandbox that
+left out the same way. Which cells a rule calculates is decided as the publish commits, on
+the base data as it is just before the publish's own cells go in: a cell the publish writes
+does not decide it for another cell it publishes. (It is worked out first while other writers
+go on, and kept once they are held off only where nothing it depends on has changed meanwhile:
+the cubes the rules read, the rules, the dimensions, the sandbox; otherwise, and for rules that
+read the clock, it is worked out again then.) (A sandbox that
 changes a condition and a cell the condition governs publishes that cell if the rule left it
 alone before the publish, and the rule's value shows over it afterwards; it leaves the cell out
 if the rule calculated it before the publish, and the cell keeps the base's value, where

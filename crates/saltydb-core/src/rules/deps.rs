@@ -496,3 +496,23 @@ pub(super) fn mix_version(stamp: u64, version: u64) -> u64 {
     }
     avalanche(stamp.rotate_left(17) ^ avalanche(version.wrapping_add(0x9E37_79B9_7F4A_7C15)))
 }
+
+/// Changes whenever whether a rule of `cube` calculates a cell may change
+/// with the model's generation unchanged ([`applies`] asked of the same
+/// cell): a write to the cube or to a cube its rules lead to (through
+/// `DB`, attributes rules give, other cubes' rules), and what the rules
+/// read of dimensions. A model change (rules, dimensions, attributes,
+/// locks) changes the generation, which the caller compares too. `None`
+/// where it cannot be known so: rules that read the clock or compute the
+/// name of a cube they read, or read the cubes of other nodes. Rules that
+/// do not compile, and a cube without rules: a constant (no rule
+/// calculates its cells).
+pub(crate) fn applies_stamp(model: &Model, cube: &Cube) -> Option<u64> {
+    let compiled = model.compiled_rules(cube);
+    let Some(rules) = compiled.as_deref().and_then(|r| r.as_ref().ok()) else { return Some(0) };
+    if reach(model, cube, rules)?.clock {
+        return None;
+    }
+    let stamp = dependency_stamp(model, cube, rules);
+    cacheable(stamp).then(|| mix_version(rules_structure(model, cube, rules), stamp))
+}

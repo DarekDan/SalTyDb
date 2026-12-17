@@ -71,3 +71,32 @@ pub fn report_left_out(lines: Vec<String>) {
         left_out(line);
     }
 }
+
+/// What the publishes among `ops`, worked out on `model`, depend on beside
+/// the cells they write and the sandboxes' contents (a commit compares the
+/// count of writes into sandboxes): the model's generation (rules,
+/// dimensions, attributes, locks, elements gone), each sandbox's revision,
+/// and per cube it changed what whether a rule calculates its cells
+/// depends on (`rules::applies_stamp`: the cube's data and that of the
+/// cubes its rules lead to). Equal on two models, the publishes come to
+/// the same writes on both. `None` where that cannot be known: a cube
+/// whose rules read the clock, compute a cube's name or read other nodes,
+/// a sandbox or cube that is gone, and operations beside the publishes
+/// other than cell writes (a model change staged before a publish changes
+/// what it is worked out on).
+pub(super) fn publish_inputs(model: &Model, ops: &[Op]) -> Option<Vec<u64>> {
+    let only = |o: &Op| matches!(o, Op::PublishSandbox { .. } | Op::WriteCells { .. } | Op::IncrementCells { .. });
+    if !ops.iter().all(only) {
+        return None;
+    }
+    let mut inputs = vec![model.generation];
+    for op in ops {
+        let Op::PublishSandbox { owner, name, .. } = op else { continue };
+        let s = model.sandbox(owner, name)?;
+        inputs.push(s.revision());
+        for cube in s.cubes() {
+            inputs.push(crate::rules::applies_stamp(model, model.cube(&cube).ok()?)?);
+        }
+    }
+    Some(inputs)
+}
