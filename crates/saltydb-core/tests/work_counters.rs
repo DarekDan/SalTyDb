@@ -388,10 +388,14 @@ fn revenue_from_a_price_list() {
 
     // The stores' totals, a shape over the same leaves with nothing changed:
     // each leaf is found kept, none is worked out again.
-    let stores = mdx::parse_query(
-        "SELECT {[Month].[Month].[Year]} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Store].[Store])}, 1)} ON 1 \
+    let stores = mdx::parse_query(concat!(
+        "SELECT {[Month].[Month].[Year]} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Store].[Store])}, 1)} ON 1 \
          FROM [Sales] WHERE ([Product].[Product].[All Products], [Measure].[Measure].[Revenue])",
-    )
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &stores, MdxOptions::default(), &AllowAll).unwrap();

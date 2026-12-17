@@ -228,8 +228,14 @@ fn a_users_sandbox_cells_are_limited_where_users_sign_in() {
             assert_eq!(r.status, 201, "{}", r.text);
         }
         let inside = [("Authorization", auth.as_str()), IN];
-        let put =
-            |a: &str, v: i32| s.send("POST", &format!("{root}/Cubes('C')/tm1.Update"), &inside, &update(a, "v", v));
+        let put = |a: &str, v: i32| {
+            s.send(
+                "POST",
+                &format!(concat!("{}/Cubes('C')/", schema_alias!(), ".Update"), root),
+                &inside,
+                &update(a, "v", v),
+            )
+        };
         assert_eq!(put("a", 1).status, 204);
         assert_eq!(put("b", 2).status, 204);
         let third = put("c", 3);
@@ -270,7 +276,7 @@ fn ruled() -> Server {
 #[test]
 fn a_publish_leaves_out_a_cell_a_rule_calculates() {
     let s = ruled();
-    let a = s.post("Sandboxes('S')/tm1.Publish", json!({}));
+    let a = s.post(concat!("Sandboxes('S')/", schema_alias!(), ".Publish"), json!({}));
     assert_eq!(a.status, 204, "{}", a.text);
     assert_eq!((cell(&s, "a", "w"), cell(&s, "b", "w"), changed(&s, "S")), (json!(40), json!(6), json!(0)));
     // The rule lets go of a's w: nothing was written there.
@@ -284,7 +290,8 @@ fn a_publish_leaves_out_a_cell_a_rule_calculates() {
 fn a_merge_leaves_out_a_cell_a_rule_calculates() {
     let s = ruled();
     make(&s, "T");
-    let a = s.post("Sandboxes('S')/tm1.Merge", json!({ "Target@odata.bind": "Sandboxes('T')" }));
+    let a =
+        s.post(concat!("Sandboxes('S')/", schema_alias!(), ".Merge"), json!({ "Target@odata.bind": "Sandboxes('T')" }));
     assert_eq!(a.status, 204, "{}", a.text);
     assert_eq!((changed(&s, "T"), changed(&s, "S")), (json!(1), json!(2)));
     put(&s, "a", "v", 1);
@@ -292,7 +299,7 @@ fn a_merge_leaves_out_a_cell_a_rule_calculates() {
         values_at(
             &s,
             "",
-            &[("TM1-Sandbox", "T")],
+            &[(sandbox_header!(), "T")],
             &format!("SELECT {{[A].[A].[{m}]}} ON 0 FROM [C] WHERE ([M].[M].[w])"),
         )
         .remove(0)
