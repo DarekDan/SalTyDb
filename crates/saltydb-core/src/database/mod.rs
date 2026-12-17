@@ -1010,6 +1010,8 @@ impl Database {
             _ => false,
         });
         if let Some(role) = self.config.sharding.role.clone() {
+            // (A publish comes to its discard too: not cells alone.)
+            let ops = publish_resolved(&self.model(), ops)?;
             return self.execute_clustered(ops, cells_only, role.catalog);
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
@@ -2281,8 +2283,43 @@ impl MoveHold {
     }
 }
 
+/// `ops` with each `PublishSandbox` worked out on `model` into the writes
+/// and the discard it comes to (what a cluster's groups take: see
+/// [`Op::PublishSandbox`]). On a cluster the cells a rule calculates are
+/// decided on this node's model as the publish is sent, not under a hold
+/// of the groups: a cell a rule came to calculate meanwhile is refused by
+/// its shard's leader (the publish fails whole, as a write of it does),
+/// and one whose rule stopped meanwhile stays left out.
+fn publish_resolved(model: &Model, ops: Vec<Op>) -> Result<Vec<Op>> {
+    if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
+        return Ok(ops);
+    }
+    let mut out = Vec::with_capacity(ops.len() + 1);
+    for op in ops {
+        match op {
+            Op::PublishSandbox { owner, name, at_revision } => {
+                let (resolved, left) = stage::publish_ops(model, &owner, &name, at_revision)?;
+                report_left_out(left);
+                out.extend(resolved);
+            }
+            op => out.push(op),
+        }
+    }
+    Ok(out)
+}
+
 /// See `Database::shard_writes_left_out`.
 static LEFT_OUT: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Says what a publish or a merge of a sandbox left out for a rule (see
+/// [`publish_ops`]): in the server's log, and among
+/// `Database::shard_writes_left_out`.
+pub fn report_left_out(lines: Vec<String>) {
+    for line in lines {
+        tracing::info!("{line}");
+        left_out(line);
+    }
+}
 
 fn left_out(what: String) {
     let mut all = LEFT_OUT.lock();

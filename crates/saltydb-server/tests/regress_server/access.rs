@@ -311,3 +311,25 @@ fn a_sandbox_write_is_checked_as_a_write_to_the_cube() {
     let none = s.by("u1", "POST", "Cubes('C')/tm1.Update?!sandbox=Other", update("a", "v", 8));
     assert!(none.status >= 400, "{} {}", none.status, none.text);
 }
+
+/// Publishing a sandbox needs what writes of its changes to the cube need:
+/// refused where the user may only read, with the sandbox kept.
+#[test]
+fn a_publish_is_checked_as_writes_to_the_cube() {
+    let s = guarded();
+    for u in ["u1", "u2"] {
+        let made = s.by(u, "POST", "Sandboxes", json!({ "Name": "S", "IncludeInSandboxDimension": false }));
+        assert_eq!(made.status, 201, "{}", made.text);
+        assert_eq!(s.by(u, "POST", "Cubes('C')/tm1.Update?!sandbox=S", update("a", "v", 5)).status, 204);
+    }
+    sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
+    right(&s, "}CubeSecurity", "C", "G1", "READ");
+    right(&s, "}CubeSecurity", "C", "G2", "WRITE");
+    let refused = s.by("u1", "POST", "Sandboxes('S')/tm1.Publish", json!({}));
+    assert!(refused.status >= 400 && refused.text.contains("No write access"), "{} {}", refused.status, refused.text);
+    let changed =
+        |u: &str| s.by(u, "GET", "Sandboxes('S')?$select=ChangedCells", Value::Null).body["ChangedCells"].clone();
+    assert_eq!(changed("u1"), 1);
+    assert_eq!(s.by("u2", "POST", "Sandboxes('S')/tm1.Publish", json!({})).status, 204);
+    assert_eq!(changed("u2"), 0);
+}

@@ -688,17 +688,36 @@ the base data.
 | `GET Sandboxes`, `Sandboxes('s')` | The caller's sandboxes and those shared with them: `Name`, `IsLoaded`, `IsActive`, `IsQueued`, `IncludeInSandboxDimension`; on `$select` also `Owner`, `SharedWith`, `ChangedCells` |
 | `POST Sandboxes` | `{"Name"}` creates an empty sandbox of the caller; a duplicate name is `400` |
 | `DELETE Sandboxes('s')` | Deletes it (its owner only) |
-| `POST Sandboxes('s')/tm1.Publish` | Writes the changed cells to the base data in one transaction and empties the sandbox. If the base refuses a cell, nothing is published |
+| `POST Sandboxes('s')/tm1.Publish` | Writes the changed cells to the base data in one transaction and empties the sandbox. A changed cell that a rule calculates at that moment is left out and discarded with the rest (see below). If the base refuses any other cell (a locked cube or element, a cell that has become a total, a value the cell cannot take, a cell the caller may not write), nothing is published and the sandbox stays as it is |
 | `POST Sandboxes('s')/tm1.DiscardChanges` | Empties the sandbox |
-| `POST Sandboxes('s')/tm1.Merge` | `{"Target@odata.bind": "Sandboxes('t')"}` writes the changes into another sandbox; this one keeps them |
+| `POST Sandboxes('s')/tm1.Merge` | `{"Target@odata.bind": "Sandboxes('t')"}` writes the changes into another sandbox; this one keeps them. A changed cell that a rule calculates at that moment is not written into the other sandbox, as publishing leaves it out |
 | `POST Sandboxes('s')/saltydb.Share` | `{"Users": ["u1", ...]}`: the users who read and write the sandbox with its owner (an empty list ends the sharing). They see it in `Sandboxes` and name it as the owner does |
 | `POST Sandboxes('s')/saltydb.CopyTo` | `{"User": "u", "Name": "n"?}`: a copy of the sandbox for another user (or for oneself under another name); the copy goes its own way |
 
 A user's own sandbox takes precedence over a shared one of the same name. A changed cell
 whose element was deleted since is dropped: the sandbox does not show it and does not publish
-it. A changed cell that a rule calculates since is not shown either, and publishing fails as
-a whole (nothing is written) while the sandbox holds one. Deleting a cube drops its changes
-from every sandbox; deleting a user drops their sandboxes.
+it. A changed cell that a rule calculates since (a rule that leaves the cell alone with `STET`
+or `CONTINUE` until its condition holds) is not shown either: reads through the sandbox show
+the rule's value, and the sandbox refuses a new write of the cell.
+
+**Publishing leaves out the cells a rule calculates.** The other changed cells are written,
+and the sandbox is emptied, those cells with the rest; the base then shows the rule's value at
+them, as the sandbox did. Nothing of a cell left out is written: once the rule lets go of it,
+the cell shows what the base held before. A text cell that a text rule (`S:`) calculates is
+left out the same way. Which cells a rule calculates is decided as the publish commits, with
+other writers held off, on the base data as it is just before the publish's own cells go in:
+a cell the publish writes does not decide it for another cell it publishes. (A sandbox that
+changes a condition and a cell the condition governs publishes that cell if the rule left it
+alone before the publish, and the rule's value shows over it afterwards; it leaves the cell out
+if the rule calculated it before the publish, and the cell keeps the base's value.) The reply
+is `204` either way; how many cells of each cube were left out, with the first of them, goes
+to the server's log (`INFO`). A merge leaves out the same cells, decided as it writes into
+the other sandbox. On a cluster the cells are decided on the node that takes the request, as it
+sends the publish on: a cell that a rule comes to calculate before the shard takes the write
+fails the publish as a whole (publish again), and a cell whose rule lets go of it in that
+moment stays left out.
+
+Deleting a cube drops its changes from every sandbox; deleting a user drops their sandboxes.
 
 On a cluster a sandbox is known to every node (it is part of the catalog). A query through a
 sandbox may be sent to any node: it runs where the cube's cells are, with the sandbox as the

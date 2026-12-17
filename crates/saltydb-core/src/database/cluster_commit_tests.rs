@@ -1424,3 +1424,79 @@ fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
         assert_eq!(units(&db, "North"), if commit { 4.0 } else { 1.0 }, "{commit}");
     }
 }
+
+/// Cube Flags beside Sales, and a rule of Sales that calculates a
+/// region's Units while its flag is set.
+fn flagged(db: &Database) {
+    db.execute(vec![Op::CreateCube { name: "Flags".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
+        .unwrap();
+    let rules = "['Units'] = N: IF(DB('Flags', !Region, 'Units') > 0, 100, STET);";
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: Some(rules.into()) }]).unwrap();
+}
+
+/// The flag of `region` set to `v`.
+fn flag(db: &Database, region: &str, v: f64) {
+    db.write_cell("Flags", &[region.into(), "Units".into()], v).unwrap();
+}
+
+/// `region`'s Units written into sandbox S of ann.
+fn into_s(db: &Database, region: &str, v: f64) {
+    let t = db.begin();
+    let coords = at(&t, "Sales", &[region, "Units"]);
+    drop(t);
+    db.execute(vec![Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords, value: CellValue::Number(v) }],
+    }])
+    .unwrap();
+}
+
+fn publish_s() -> Op {
+    Op::PublishSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }
+}
+
+/// A publish leaves out a cell a rule calculates (its rule reads another
+/// cube) on a cluster as on one node: what the groups take, and every
+/// node applies, is the writes it came to, not the publish.
+#[test]
+fn a_publish_leaves_a_rules_cell_out_on_a_cluster_as_on_one_node() {
+    let seen = on_both(
+        |db| {
+            flagged(db);
+            into_s(db, "North", 5.0);
+            into_s(db, "South", 6.0);
+            flag(db, "North", 1.0);
+            db.execute(vec![publish_s()]).unwrap();
+            assert_eq!(units(db, "North"), 100.0);
+            db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        },
+        |db| (inside(db), units(db, "North"), units(db, "South")),
+    );
+    assert_eq!(seen, (Some(Vec::new()), 0.0, 6.0));
+}
+
+/// Which cells a rule calculates is decided as the publish commits, under
+/// the gate, not when it was staged: a flag another writer clears or sets
+/// in between, in another cube, decides it either way.
+#[test]
+fn a_publish_decides_the_rules_cells_as_it_commits() {
+    for set in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region(dir.path(), false);
+        flagged(&db);
+        into_s(&db, "North", 5.0);
+        flag(&db, "North", if set { 0.0 } else { 1.0 });
+        let mut t = db.begin();
+        t.execute(vec![publish_s()]).unwrap();
+        transaction::BEFORE_GATE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |db: &Database| flag(db, "North", if set { 1.0 } else { 0.0 })))
+        });
+        t.commit().unwrap();
+        assert_eq!(inside(&db), Some(Vec::new()), "{set}");
+        db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        // Set in between: left out. Cleared in between: written.
+        assert_eq!(units(&db, "North"), if set { 0.0 } else { 5.0 }, "{set}");
+    }
+}
