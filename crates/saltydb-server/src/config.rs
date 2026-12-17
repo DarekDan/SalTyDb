@@ -808,8 +808,9 @@ pub struct LoggingConfig {
     pub level: String,
     /// Also log human-readable lines to stdout.
     pub console: bool,
-    /// Daily event log files kept; older ones are deleted when a new day's
-    /// file is begun. 0: all are kept.
+    /// Daily event log files kept, by the date in their names; older ones
+    /// are deleted at start and when a new day's file is begun
+    /// (`logs::PrunedEventLog`). 0: all are kept.
     pub keep_days: u32,
 }
 

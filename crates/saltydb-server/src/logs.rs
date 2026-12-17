@@ -595,6 +595,104 @@ pub(crate) fn event_log_files(directory: &std::path::Path) -> std::io::Result<Ve
     Ok(files)
 }
 
+/// What the event log's files are named before their date
+/// (`saltydb-events.ndjson.2026-12-15`, one a day, UTC).
+pub const EVENT_LOG_PREFIX: &str = "saltydb-events.ndjson";
+
+/// Held while ForgetUser rewrites the event log's files: they are not
+/// pruned meanwhile (see `PrunedEventLog`).
+static REWRITING: Mutex<()> = Mutex::new(());
+
+/// The day (counted from 1970-01-01) in the name of a file of the event
+/// log, or of the copy ForgetUser writes beside one
+/// (`<prefix>.2026-12-15.rewritten`); `None` for any other name.
+fn day_of_event_log(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix(EVENT_LOG_PREFIX)?.strip_prefix('.')?;
+    let date = rest.strip_suffix(".rewritten").unwrap_or(rest);
+    let b = date.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let part = |r: std::ops::Range<usize>| -> Option<u32> {
+        b[r.clone()].iter().all(u8::is_ascii_digit).then(|| date[r].parse().ok())?
+    };
+    let (y, m, d) = (i64::from(part(0..4)?), part(5..7)?, part(8..10)?);
+    let day = saltydb_core::time::days_from_civil(y, m, d);
+    (saltydb_core::time::civil_from_days(day) == (y, m, d)).then_some(day)
+}
+
+/// Removes the files of the event log in `directory` (and copies
+/// ForgetUser left beside them) whose name's date is `keep_days` or more
+/// days before `today`: today's file and the `keep_days - 1` before it are
+/// kept. By the name, not the file's times: ForgetUser puts a rewritten
+/// file in place of its own, with the times of a new file. Files of other
+/// names are left. The files removed.
+fn prune_event_log_in(directory: &std::path::Path, keep_days: u32, today: i64) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for path in entries.flatten().map(|e| e.path()) {
+        let day = path.file_name().and_then(|n| n.to_str()).and_then(day_of_event_log);
+        if day.is_some_and(|day| today - day >= i64::from(keep_days)) && std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// The event log's writer, which removes the files older than
+/// `Logging.KeepDays` by the date in their names (`prune_event_log_in`):
+/// when it is made, and at the first line written each day (as the
+/// writer within begins the day's file). Never while ForgetUser rewrites
+/// the files: then at the next line after it.
+pub struct PrunedEventLog<W> {
+    inner: W,
+    directory: PathBuf,
+    keep_days: u32,
+    /// The day the files were last pruned.
+    pruned: Option<i64>,
+    /// Seconds since the Unix epoch (the tests: a day that comes).
+    clock: fn() -> u64,
+}
+
+impl<W> PrunedEventLog<W> {
+    /// `inner` writing into `directory`, its files kept `keep_days` (`0`:
+    /// all are kept).
+    pub fn new(inner: W, directory: PathBuf, keep_days: u32) -> PrunedEventLog<W> {
+        Self::with_clock(inner, directory, keep_days, saltydb_core::time::now_secs)
+    }
+
+    fn with_clock(inner: W, directory: PathBuf, keep_days: u32, clock: fn() -> u64) -> PrunedEventLog<W> {
+        let mut log = PrunedEventLog { inner, directory, keep_days, pruned: None, clock };
+        log.prune();
+        log
+    }
+
+    fn prune(&mut self) {
+        let today = ((self.clock)() / 86_400) as i64;
+        if self.keep_days == 0 || self.pruned == Some(today) {
+            return;
+        }
+        let _held = match REWRITING.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        prune_event_log_in(&self.directory, self.keep_days, today);
+        self.pruned = Some(today);
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for PrunedEventLog<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.prune();
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Replaces a name by `stand_in` in the event log's files the server no
 /// longer writes to (see `forget_name_in`): the lines changed, and the
 /// file left. Nothing without an event log.
@@ -615,14 +713,16 @@ fn forget_name_in(
     name: &str,
     stand_in: &str,
 ) -> std::io::Result<(usize, Option<PathBuf>)> {
+    // (Not pruned meanwhile.)
+    let _held = REWRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut files = event_log_files(directory)?;
     let left = files.pop();
     Ok((forget_name_in_files(files, name, stand_in, |_| ())?, left))
 }
 
-/// `forget_name_in` for the files listed. The event log's writer removes
-/// the oldest files as a day begins (`Logging.KeepDays`), which may be
-/// while these are rewritten: a file gone since it was listed has nothing
+/// `forget_name_in` for the files listed. A file may be removed while
+/// these are rewritten (by hand, or by another server's writer in the same
+/// folder; this server's waits, `PrunedEventLog`): a file gone since it was listed has nothing
 /// left to replace and is passed over (it failed the request, a copy left
 /// beside where it was), and one gone while it was read is not put back by
 /// its rewritten copy. `before_replacing` is told each file about to be
@@ -712,10 +812,135 @@ fn replace_text(text: &str, name: &str, stand_in: &str) -> Option<String> {
 mod message_tests {
     use super::*;
 
+    /// The tests that take `REWRITING`, one at a time (one that prunes
+    /// waits for none of them).
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn day(date: &str) -> i64 {
+        day_of_event_log(&format!("{EVENT_LOG_PREFIX}.{date}")).unwrap()
+    }
+
+    /// Gives a file the times (written, and made where they can be set) of
+    /// `secs` since the Unix epoch.
+    fn set_times(path: &std::path::Path, secs: u64) {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let times = std::fs::FileTimes::new().set_modified(t).set_accessed(t);
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, t);
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_times(times).unwrap();
+    }
+
+    /// Regression (robustness X15): the event log's files were pruned by
+    /// the writer's count of files by the times they were made, and the
+    /// files ForgetUser had rewritten (put in place of their own, made
+    /// anew) outlived `Logging.KeepDays` by up to as long again while older
+    /// ones went first. They are pruned by the dates in their names, whatever
+    /// their times, a copy ForgetUser left with them; other files are left.
+    #[test]
+    fn the_event_log_is_pruned_by_the_dates_in_its_names() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let name = |date: &str| format!("{EVENT_LOG_PREFIX}.{date}");
+        let write = |file: &str| std::fs::write(dir.path().join(file), "{\"fields\":{\"user\":\"ann\"}}\n").unwrap();
+        // (Old by name, made now; new by name, made and written long ago.)
+        for f in [
+            name("2026-11-14"),
+            name("2026-11-15"),
+            name("2026-11-16"),
+            name("2026-12-14"),
+            name("2026-12-15"),
+            name("2026-11-01.rewritten"),
+            name("2026-02-30"),
+            name("2026-11-01.bak"),
+            name("2026-11-1"),
+            format!("{EVENT_LOG_PREFIX}-2026-11-01"),
+            "saltydb-events.2026-11-01.log".into(),
+            "other.txt".into(),
+        ] {
+            write(&f);
+        }
+        // ForgetUser rewrites every file but today's: they are made anew.
+        let (changed, _) = forget_name_in(dir.path(), "ann", "erased-1").unwrap();
+        assert_eq!(changed, 9);
+        set_times(&dir.path().join(name("2026-12-14")), 86_400);
+        set_times(&dir.path().join(name("2026-11-16")), 86_400);
+        let mut removed = prune_event_log_in(dir.path(), 30, day("2026-12-15"));
+        removed.sort();
+        let gone: Vec<PathBuf> =
+            [name("2026-11-01.rewritten"), name("2026-11-14"), name("2026-11-15")].map(|f| dir.path().join(f)).into();
+        assert_eq!(removed, gone);
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        let mut kept = vec![
+            name("2026-11-16"),
+            name("2026-12-14"),
+            name("2026-12-15"),
+            name("2026-02-30"),
+            name("2026-11-01.bak"),
+            name("2026-11-1"),
+            format!("{EVENT_LOG_PREFIX}-2026-11-01"),
+            "saltydb-events.2026-11-01.log".into(),
+            "other.txt".into(),
+        ];
+        kept.sort();
+        assert_eq!(left, kept);
+    }
+
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The event log's writer prunes when it is made and at the first line
+    /// of each day, never while ForgetUser rewrites the files (then at the
+    /// next line after it).
+    #[test]
+    fn the_event_log_is_pruned_as_it_starts_and_as_each_day_begins() {
+        let _serial = serial();
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |date: &str| dir.path().join(format!("{EVENT_LOG_PREFIX}.{date}"));
+        let at = |date: &str| NOW.store(day(date) as u64 * 86_400 + 3600, std::sync::atomic::Ordering::SeqCst);
+        for date in ["2026-12-01", "2026-12-02", "2026-12-03"] {
+            std::fs::write(file(date), "").unwrap();
+        }
+        at("2026-12-03");
+        let mut log = PrunedEventLog::with_clock(Vec::new(), dir.path().to_path_buf(), 2, now);
+        assert!(!file("2026-12-01").exists(), "pruned as it starts");
+        assert!(file("2026-12-02").exists());
+        log.write_all(b"a\n").unwrap();
+        assert!(file("2026-12-02").exists());
+        at("2026-12-04");
+        {
+            let _rewriting = REWRITING.lock().unwrap();
+            log.write_all(b"b\n").unwrap();
+            assert!(file("2026-12-02").exists(), "not while the files are rewritten");
+        }
+        log.write_all(b"c\n").unwrap();
+        assert!(!file("2026-12-02").exists(), "pruned as the day begins");
+        assert!(file("2026-12-03").exists());
+        assert_eq!(log.inner, b"a\nb\nc\n");
+        // (A file of a day past that comes later the same day waits for the
+        // next.)
+        std::fs::write(file("2026-12-01"), "").unwrap();
+        log.write_all(b"d\n").unwrap();
+        assert!(file("2026-12-01").exists());
+        // (`Logging.KeepDays` 0: all are kept.)
+        let mut all = PrunedEventLog::with_clock(Vec::new(), dir.path().to_path_buf(), 0, now);
+        all.write_all(b"e\n").unwrap();
+        assert!(file("2026-12-01").exists());
+    }
+
     /// A file of the event log another program holds for a moment is
     /// rewritten once it is let go, not refused.
     #[test]
     fn a_name_is_replaced_in_an_event_log_held_for_a_moment() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("saltydb-events.ndjson.2026-12-01");
         std::fs::write(&file, "{\"fields\":{\"user\":\"ann\"}}\n").unwrap();
@@ -745,6 +970,7 @@ mod message_tests {
     /// that is no JSON; other lines and names are left as they were.
     #[test]
     fn a_name_is_replaced_in_the_event_logs_put_aside() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
         write(
