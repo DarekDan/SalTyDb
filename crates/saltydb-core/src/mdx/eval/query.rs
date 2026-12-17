@@ -1348,7 +1348,7 @@ impl<'a> Evaluator<'a> {
                         values.push(v);
                     }
                 }
-                values.sort_by(|a, b| b.partial_cmp(a).expect("no NaN"));
+                values.sort_by(|a, b| b.total_cmp(a));
                 let table = Arc::new(RankTable { places, values });
                 if self.collecting.is_some() {
                     // (Values read as empty while cells are noted: not kept.)

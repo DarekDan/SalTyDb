@@ -616,6 +616,9 @@ pub struct ServerConfig {
     pub request_threads: usize,
     /// Maximum accepted request body size in bytes.
     pub max_request_bytes: usize,
+    /// Maximum accepted document upload size in bytes (`Contents('Blobs')/.../Content`).
+    /// 0: no limit.
+    pub max_upload_bytes: usize,
     /// A request whose body stops arriving for this long is answered 408
     /// and its connection closed. 0: never.
     pub request_body_idle_seconds: u64,
@@ -759,6 +762,7 @@ impl Default for ServerConfig {
             worker_threads: 0,
             request_threads: 2048,
             max_request_bytes: 64 * 1024 * 1024,
+            max_upload_bytes: 1024 * 1024 * 1024,
             request_body_idle_seconds: 60,
             request_header_seconds: 30,
             shutdown_seconds: 30,

@@ -1,0 +1,54 @@
+# Rust / Cargo build & PGO artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Local server runtime data, logs, backups & fault reports
+/data/
+/logs/
+/backups/
+/reports/
+/audit/
+/cluster-logs/
+cluster-test.txt
+cluster-chaos.txt
+
+# Release & packaging outputs
+/dist/
+/release/
+
+# Local test & performance measurement outputs
+/mdx_test_cases_temp/
+/rule_test_cases_temp/
+/tools/*/data/
+/tools/*/logs/
+/tools/*/*.cfg
+/tools/perf/results/
+/tools/perf/local.json
+/migrate/
+
+# Secrets, private keys & local certificates (never commit)
+*.key
+*.key.sealed
+*.secret
+*.cred
+/cluster-ca/
+
+# Node / JS tooling (if installed locally)
+node_modules/
+
+# Temporary files
+*.tmp
+*.part
+*.rewritten
+
+# Editor, IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+.claude/
+.gemini/
+.DS_Store
+Thumbs.db

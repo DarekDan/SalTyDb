@@ -798,7 +798,14 @@ pub(super) fn earlier_kept(db: &dyn Backend) -> u32 {
     db.database().map_or(0, |d| d.config().security.password_history.saturating_sub(1))
 }
 
-pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value, earlier_kept: u32) -> R<Vec<Op>> {
+pub(super) fn patch_ops(
+    db: &dyn Backend,
+    svc: &Services,
+    model: &Model,
+    node: &Node,
+    body: &Value,
+    earlier_kept: u32,
+) -> R<Vec<Op>> {
     match node {
         Node::Element(..) => {
             if body.get("Attributes").is_some() {
@@ -876,8 +883,10 @@ pub(super) fn patch_ops(model: &Model, node: &Node, body: &Value, earlier_kept: 
                         if let Some(set) =
                             expression.take().filter(|_| !body.get("Expression").is_some_and(Value::is_string))
                         {
-                            let opts = saltydb_core::mdx::MdxOptions::default();
-                            let axis = saltydb_core::mdx::execute_set(model, &set, opts, &saltydb_core::mdx::AllowAll)?;
+                            let p = principal();
+                            let filter = saltydb_core::security::ElementFilter::new(model, &p);
+                            let source = db.database().map(|d| d.as_ref() as &dyn saltydb_core::mdx::CellSource);
+                            let axis = saltydb_core::mdx::execute_set_with(model, &set, svc.mdx, &filter, source)?;
                             elements =
                                 axis.tuples.iter().filter_map(|t| t.first().map(|m| m.name.to_string())).collect();
                         }

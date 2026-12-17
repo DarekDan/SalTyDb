@@ -1626,7 +1626,7 @@ pub(super) fn ensure_chores_dimension(
     Ok(())
 }
 
-/// Keeps }Cubes / }Dimensions in step with the database's objects.
+/// Keeps }Cubes / }Dimensions / }Processes / }Chores in step with the database's objects.
 pub(super) fn track_control_element(
     model: &mut Model,
     dim: &str,
@@ -1636,7 +1636,8 @@ pub(super) fn track_control_element(
     cache_limit: usize,
     now: u64,
 ) -> Result<()> {
-    if name.starts_with('}') || !model.dimensions.contains_key(&NameKey::new(dim)) {
+    let skip_ctrl = name.starts_with('}') && !matches!(dim, crate::security::PROCESSES | crate::security::CHORES);
+    if skip_ctrl || !model.dimensions.contains_key(&NameKey::new(dim)) {
         return Ok(());
     }
     let op = if add {

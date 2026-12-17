@@ -45,10 +45,16 @@ fn blob_path(db: &Database, id: &str) -> R<PathBuf> {
 
 /// Where the content of a document upload (`PUT`, `PATCH` or `POST` of
 /// `Contents('Blobs')/Contents('<id>')/Content`) is written while it
-/// arrives, before the request is taken: a file of its own in the
-/// documents' folder, so putting it in place is a rename. `None` for any
-/// other request (its body is read into memory as usual).
-pub fn upload_file(db: &Database, method: &str, resource: &str) -> Option<PathBuf> {
+/// arrives, once the caller's rights and the target document are checked:
+/// a file of its own in the documents' folder, so putting it in place is a
+/// rename. `None` for any other request (its body is read into memory as
+/// usual).
+pub fn prepare_upload(
+    db: &Database,
+    identity: &crate::auth::Identity,
+    method: &str,
+    resource: &str,
+) -> Option<R<PathBuf>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if !matches!(method, "PUT" | "PATCH" | "POST") {
         return None;
@@ -62,8 +68,26 @@ pub fn upload_file(db: &Database, method: &str, resource: &str) -> Option<PathBu
                 && x.key.is_none()
                 && x.name.eq_ignore_ascii_case("Content") =>
         {
+            let folder_name = s.key_text().unwrap_or_default();
+            let Some(f) = FOLDERS.iter().find(|f| f.eq_ignore_ascii_case(folder_name)).copied() else {
+                return Some(Err(not_found(folder_name, "Folder")));
+            };
+            if f != "Blobs" {
+                return Some(Err(not_found(c.key_text().unwrap_or_default(), "Entry")));
+            }
+            if !identity.principal().can_change_model() {
+                return Some(Err(Reply::error(403, "63", "ObjectSecurityNoAdminRights")));
+            }
+            let id = c.key_text().unwrap_or_default();
+            let path = match blob_path(db, id) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                return Some(Err(not_found(id, "Entry")));
+            }
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            Some(blob_root(db).join(format!(".upload-{}-{n}.part", std::process::id())))
+            Some(Ok(blob_root(db).join(format!(".upload-{}-{n}.part", std::process::id()))))
         }
         _ => None,
     }

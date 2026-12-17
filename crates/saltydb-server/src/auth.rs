@@ -523,20 +523,32 @@ fn may_sign_in(db: &Arc<Database>, user: &saltydb_core::security::UserInfo, from
             );
         } else {
             let n = cfg.max_inactive_days;
-            tracing::warn!(
-                database = db.name(),
-                user = user.name,
-                days = n,
-                "account disabled: not used for longer than Security.MaxInactiveDays"
-            );
-            db.audit_event(&user.name, "User", &user.name, format!("Disabled after {n} days unused"));
-            let _ = db.execute(vec![Op::UpdateUser {
+            match db.execute(vec![Op::UpdateUser {
                 name: user.name.clone(),
                 friendly_name: None,
                 password_hash: None,
                 enabled: Some(false),
                 earlier_kept: 0,
-            }]);
+            }]) {
+                Ok(_) => {
+                    tracing::warn!(
+                        database = db.name(),
+                        user = user.name,
+                        days = n,
+                        "account disabled: not used for longer than Security.MaxInactiveDays"
+                    );
+                    db.audit_event(&user.name, "User", &user.name, format!("Disabled after {n} days unused"));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        database = db.name(),
+                        user = user.name,
+                        days = n,
+                        error = %e,
+                        "could not disable account after Security.MaxInactiveDays"
+                    );
+                }
+            }
             return false;
         }
     }
@@ -1151,16 +1163,28 @@ fn failed_login(db: &Arc<Database>, user: &str, max: u32) {
             FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), user.to_lowercase()));
             return;
         }
-        tracing::warn!(database = db.name(), user, attempts = n, "account disabled after failed logins");
-        db.audit_event(user, "User", user, format!("Disabled after {n} failed sign-ins"));
-        FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), user.to_lowercase()));
-        let _ = db.execute(vec![Op::UpdateUser {
+        match db.execute(vec![Op::UpdateUser {
             name: user.to_string(),
             friendly_name: None,
             password_hash: None,
             enabled: Some(false),
             earlier_kept: 0,
-        }]);
+        }]) {
+            Ok(_) => {
+                tracing::warn!(database = db.name(), user, attempts = n, "account disabled after failed logins");
+                db.audit_event(user, "User", user, format!("Disabled after {n} failed sign-ins"));
+                FAILED_LOGINS.lock().remove(&(db.name().to_lowercase(), user.to_lowercase()));
+            }
+            Err(e) => {
+                tracing::error!(
+                    database = db.name(),
+                    user,
+                    attempts = n,
+                    error = %e,
+                    "could not disable account after failed logins"
+                );
+            }
+        }
     }
 }
 

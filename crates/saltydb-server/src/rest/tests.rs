@@ -220,3 +220,41 @@ fn keys_are_escaped() {
     assert_eq!(key("}ElementAttributes_P"), "('%7DElementAttributes_P')");
     assert_eq!(key("it's"), "('it''s')");
 }
+
+/// Regression [Bug-C2]: `Backend` decorators (`Secured` and `Sandboxed`)
+/// forward `sandbox()` and `session_subsets()` regardless of decorator order.
+#[test]
+fn backend_decorators_forward_sandbox_and_session_subsets() {
+    struct Stub {
+        model: Arc<Model>,
+    }
+    impl Backend for Stub {
+        fn model(&self) -> Arc<Model> {
+            self.model.clone()
+        }
+        fn execute(&mut self, _ops: Vec<Op>) -> saltydb_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut stub = Stub { model: Arc::new(Model::default()) };
+    let subsets = vec![(
+        "D".to_string(),
+        "D".to_string(),
+        saltydb_core::dimension::Subset { name: "S".into(), elements: vec!["a".into()], expression: None },
+    )];
+    let mut in_session = InSession { inner: &mut stub, subsets: subsets.clone(), seen: std::cell::RefCell::new(None) };
+    let mut sandboxed = Sandboxed { inner: &mut in_session, owner: "u1".into(), name: "sb".into() };
+    // Sandboxed wrapping InSession must still expose session_subsets.
+    assert_eq!(sandboxed.session_subsets().len(), 1);
+    assert_eq!(sandboxed.sandbox(), Some(("u1".into(), "sb".into())));
+
+    // Secured wrapping Sandboxed + InSession must preserve both sandbox() and session_subsets().
+    let secured = Secured {
+        inner: &mut sandboxed,
+        principal: saltydb_core::security::Principal::new("u1".into(), Vec::new(), false).into(),
+        fresh: true,
+    };
+    assert_eq!(secured.sandbox(), Some(("u1".into(), "sb".into())));
+    assert_eq!(secured.session_subsets().len(), 1);
+}

@@ -52,3 +52,65 @@ fn notes_go_with_what_they_are_about() {
     s.ok("DELETE", "Cubes('C')", Value::Null);
     assert_eq!(s.get("Annotations/$count").text, "0");
 }
+
+/// Regression [Sec-S4]: annotations obey `}ElementSecurity`, `}CellSecurity`,
+/// and `ReadOnlyUser` in `}ClientProperties`.
+#[test]
+fn notes_respect_element_cell_security_and_read_only_users() {
+    let s = guarded();
+    let a_cell = admin(&s, "POST", "Annotations", note("cell-secret", &[("A", "a"), ("M", "v")]));
+    let id_cell = a_cell.body["ID"].as_str().unwrap().to_string();
+    let a_elem = admin(&s, "POST", "Annotations", note("elem-secret", &[("A", "b"), ("M", "v")]));
+    let id_elem = a_elem.body["ID"].as_str().unwrap().to_string();
+    let a_open = admin(&s, "POST", "Annotations", note("public-note", &[("A", "c"), ("M", "v")]));
+    let id_open = a_open.body["ID"].as_str().unwrap().to_string();
+
+    // Hide element "b" from G1 via }ElementSecurity_A
+    admin(&s, "POST", "Cubes", cube("}ElementSecurity_A", &["A", "}Groups"]));
+    right(&s, "}ElementSecurity_A", "a", "G1", "READ");
+    right(&s, "}ElementSecurity_A", "c", "G1", "READ");
+
+    // Hide cell ("a", "v") from G1 via }CellSecurity_C
+    admin(&s, "POST", "Cubes", cube("}CellSecurity_C", &["A", "M", "}Groups"]));
+    admin(
+        &s,
+        "POST",
+        "Cubes('}CellSecurity_C')/tm1.UpdateCells",
+        json!({
+            "Updates": [
+                { "Tuple": ["a", "v", "G1"], "Value": "NONE" },
+                { "Tuple": ["c", "v", "G1"], "Value": "READ" }
+            ]
+        }),
+    );
+
+    // u1 must only see "public-note", not "cell-secret" or "elem-secret"
+    let list = s.by("u1", "GET", "Annotations?$expand=DimensionalContext($select=Name)", Value::Null);
+    assert_eq!(list.status, 200, "{}", list.text);
+    assert!(!list.text.contains("cell-secret") && !list.text.contains("elem-secret"), "{}", list.text);
+    assert!(list.text.contains("public-note"), "{}", list.text);
+
+    for hidden_id in [&id_cell, &id_elem] {
+        assert!(s.by("u1", "GET", &format!("Annotations('{hidden_id}')"), Value::Null).status >= 400);
+        assert!(
+            s.by("u1", "GET", &format!("Annotations('{hidden_id}')/DimensionalContext"), Value::Null).status >= 400
+        );
+        assert!(s.by("u1", "PATCH", &format!("Annotations('{hidden_id}')"), json!({ "Text": "tamper" })).status >= 400);
+        assert!(s.by("u1", "DELETE", &format!("Annotations('{hidden_id}')"), Value::Null).status >= 400);
+    }
+
+    // u1 cannot create an annotation on hidden cell ("a", "v")
+    let post_hidden = s.by("u1", "POST", "Annotations", note("sneak", &[("A", "a"), ("M", "v")]));
+    assert!(post_hidden.status >= 400, "created note on hidden cell: {} {}", post_hidden.status, post_hidden.text);
+
+    // Mark u1 as ReadOnlyUser -> cannot POST, PATCH, or DELETE even on readable ("c", "v")
+    admin(
+        &s,
+        "POST",
+        "Cubes('}ClientProperties')/tm1.Update",
+        json!({ "Cells": [{ "Tuple": ["u1", "ReadOnlyUser"] }], "Value": 1 }),
+    );
+    assert!(s.by("u1", "POST", "Annotations", note("ro", &[("A", "c"), ("M", "v")])).status >= 400);
+    assert!(s.by("u1", "PATCH", &format!("Annotations('{id_open}')"), json!({ "Text": "ro" })).status >= 400);
+    assert!(s.by("u1", "DELETE", &format!("Annotations('{id_open}')"), Value::Null).status >= 400);
+}

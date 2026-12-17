@@ -162,10 +162,12 @@ async fn a_body_that_stops_arriving_ends_its_request() {
     // An upload, likewise.
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("upload");
-    let e = receive_into(body(&["half"], false), &file, idle).await.unwrap_err();
+    let e = receive_into(body(&["half"], false), &file, 0, idle).await.unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
-    receive_into(body(&["all ", "of it"], true), &file, idle).await.unwrap();
+    receive_into(body(&["all ", "of it"], true), &file, 0, idle).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "all of it");
+    let capped = receive_into(body(&["all ", "of it"], true), &file, 5, idle).await.unwrap_err();
+    assert_eq!(capped.kind(), std::io::ErrorKind::FileTooLarge);
 }
 
 /// The room made for a body from the length its request states counts

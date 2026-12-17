@@ -451,7 +451,7 @@ impl Cells {
     /// Hides cell `i` from the user: it reads as empty.
     pub fn hide(&mut self, i: usize) {
         self.values[i] = 0.0;
-        self.flags[i] = (self.flags[i] & !STRING) | NULL | HIDDEN;
+        self.flags[i] = (self.flags[i] & !(STRING | ANNOTATED)) | NULL | HIDDEN;
     }
 
     /// Says whether cell `i` has an annotation.

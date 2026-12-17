@@ -554,7 +554,7 @@ pub(super) fn write_cells_picked(
                         7 => buf.extend_from_slice(if c.annotated { b"true" } else { b"false" }),
                         13 => {
                             let coords = cells.get(i).and_then(|r| r.coords);
-                            buf.extend_from_slice(if has_drillthrough(model, cs, coords.as_deref()) {
+                            buf.extend_from_slice(if has_drillthrough(model, cs, coords.as_deref(), c.hidden) {
                                 b"true"
                             } else {
                                 b"false"

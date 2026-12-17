@@ -400,13 +400,14 @@ impl Database {
             } else {
                 // Too big for one shard: cube by cube, each where it costs
                 // least in load and cut edges (its current shard preferred).
+                let denom = target.max(1.0);
                 for &i in members {
                     let cost = |s: usize| {
-                        (load[s] + weight[i]) / target
-                            + cut_cost(i, s, &placed) / target
+                        (load[s] + weight[i]) / denom
+                            + cut_cost(i, s, &placed) / denom
                             + if current[i] == s { 0.0 } else { 0.01 }
                     };
-                    let s = (0..shards).min_by(|a, b| cost(*a).partial_cmp(&cost(*b)).unwrap()).unwrap();
+                    let s = least_cost_shard(shards, cost);
                     placed[i] = s;
                     load[s] += weight[i];
                 }
@@ -471,5 +472,27 @@ impl Database {
             }
         }
         Ok(plan)
+    }
+}
+
+fn least_cost_shard(shards: usize, cost: impl Fn(usize) -> f64) -> usize {
+    (0..shards).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Regression [Bug-C1]: `rebalance_plan` cost comparison must never panic
+    /// even when `target == 0.0` produces `0.0 / 0.0` (`NaN`) in `cost()`.
+    #[test]
+    fn rebalance_cost_comparison_tolerates_zero_target_nan() {
+        let shards = 2usize;
+        let target = 0.0f64;
+        let load = [0.0f64; 2];
+        let weight = [0.0f64];
+        let current = [0usize];
+        let cost = |s: usize| (load[s] + weight[0]) / target + if current[0] == s { 0.0 } else { 0.01 };
+        assert!(cost(0).is_nan());
+        let chosen = super::least_cost_shard(shards, cost);
+        assert!(chosen < shards);
     }
 }

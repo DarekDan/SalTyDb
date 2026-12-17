@@ -304,7 +304,9 @@ impl<T: Numbered> Log<T> {
     /// than the log keeps them.
     fn put_aside(&self, w: &mut Writer) {
         if let Some(mut out) = w.out.take() {
-            let _ = out.flush();
+            if let Err(e) = out.flush() {
+                tracing::warn!(error = %e, "the audit log could not be flushed before being put aside");
+            }
         }
         let stamp: String = crate::time::utc(crate::time::now_secs() as i64)
             .iso()

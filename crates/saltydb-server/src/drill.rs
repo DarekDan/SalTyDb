@@ -31,6 +31,55 @@ pub fn handles(segs: &[Segment]) -> bool {
     }
 }
 
+/// Whether the current principal may read a cell of `cube` at `coords`.
+pub(crate) fn cell_readable(
+    model: &saltydb_core::Model,
+    p: &saltydb_core::security::Principal,
+    cube: &saltydb_core::Cube,
+    coords: &[saltydb_core::ElementId],
+) -> bool {
+    if p.admin {
+        return true;
+    }
+    if !p.cube_level(model, cube.name()).can_read() {
+        return false;
+    }
+    let Ok(dims) = model.cube_dimensions(cube) else { return false };
+    if dims.len() != coords.len() {
+        return false;
+    }
+    for (d, &e) in dims.iter().zip(coords) {
+        if !p.element_allows(model, d.name(), e, saltydb_core::security::Level::Read) {
+            return false;
+        }
+    }
+    p.cell_level(model, cube, coords).is_none_or(|l| l.can_read())
+}
+
+/// The drill scripts on `cube` at `coords` that the current principal may see
+/// and execute (`READ` on the cell, its elements, and each `}Drill_<name>`
+/// process when `}ProcessSecurity` governs processes).
+pub(crate) fn allowed_scripts(
+    model: &saltydb_core::Model,
+    cube: &saltydb_core::Cube,
+    coords: &[saltydb_core::ElementId],
+    hidden: bool,
+) -> Vec<drill::Script> {
+    let p = principal();
+    if hidden || !cell_readable(model, &p, cube, coords) {
+        return Vec::new();
+    }
+    drill::scripts(model, cube, coords)
+        .into_iter()
+        .filter(|s| {
+            p.admin
+                || model.cube(saltydb_core::security::PROCESS_SECURITY).is_err()
+                || p.process_level(model, &format!("{}{}", drill::PROCESS_PREFIX, s.name))
+                    >= saltydb_core::security::Level::Read
+        })
+        .collect()
+}
+
 pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     let Call { svc, method, segs, opts, body, prefix, .. } = *call;
     let model = db.model();
@@ -48,6 +97,14 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             .and_then(|r| r.strip_suffix("')"))
             .map(|n| n.replace("''", "'"))
             .ok_or_else(|| bad_request(format!("'{bind}' is not a process")))?;
+        let is_drill = name.len() > drill::PROCESS_PREFIX.len()
+            && name[..drill::PROCESS_PREFIX.len()].eq_ignore_ascii_case(drill::PROCESS_PREFIX);
+        if !is_drill {
+            return Err(bad_request(format!("'{name}' is not a drill-through process")));
+        }
+        if principal().process_level(&model, &name) < saltydb_core::security::Level::Read {
+            return Err(Reply::from(saltydb_core::Error::not_found("Process", name)));
+        }
         let process = model.process(&name).map_err(Reply::from)?.clone();
         let params = json!({ "Parameters": body.get("Parameters").cloned().unwrap_or(json!([])) });
         let outcome = crate::process::run(db, svc, &process, &params)?;
@@ -61,7 +118,7 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
         segs[1].key_text().and_then(|k| k.parse().ok()).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;
     let cell = cs.cells.read().get(i).ok_or_else(|| Reply::error(404, "278", "Cell not found"))?;
     let scripts = match (&cs.database, model.cube(&cs.cube), &cell.coords) {
-        (None, Ok(cube), Some(coords)) => drill::scripts(&model, cube, coords),
+        (None, Ok(cube), Some(coords)) => allowed_scripts(&model, cube, coords, cell.hidden),
         _ => Vec::new(),
     };
     let ctx = format!("{prefix}$metadata#Cellsets('{}')/Cells({i})/DrillthroughScripts", cs.id);
