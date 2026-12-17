@@ -1500,3 +1500,29 @@ fn a_publish_decides_the_rules_cells_as_it_commits() {
         assert_eq!(units(&db, "North"), if set { 0.0 } else { 5.0 }, "{set}");
     }
 }
+
+/// A write of a cell a rule calculates, beside a model change, is refused
+/// on a cluster as on one node, and nothing of it is written. (It went
+/// through the two-phase commit, which asked nothing of the cells, and the
+/// value was stored under the rule, to show once the rule let go.)
+#[test]
+fn a_cell_a_rule_calculates_is_refused_beside_a_model_change_on_a_cluster_too() {
+    let seen = on_both(
+        |db| {
+            flagged(db);
+            flag(db, "North", 1.0);
+            let t = db.begin();
+            let coords = at(&t, "Sales", &["North", "Units"]);
+            drop(t);
+            let write = Op::WriteCells {
+                cube: "Sales".into(),
+                cells: vec![CellWrite { coords, value: CellValue::Number(7.0) }],
+            };
+            let refused = db.execute(vec![write, Op::CreateDimension { name: "Year".into() }]);
+            assert!(matches!(refused, Err(Error::RuleApplies(_))), "{refused:?}");
+            db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+        },
+        |db| (units(db, "North"), db.model().dimension("Year").is_ok()),
+    );
+    assert_eq!(seen, (0.0, false));
+}

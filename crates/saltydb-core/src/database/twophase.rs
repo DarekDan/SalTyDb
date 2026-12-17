@@ -273,6 +273,12 @@ impl Database {
         let mut shards: BTreeMap<u32, Vec<NamedCells>> = BTreeMap::new();
         for op in &cells {
             let Some((cube, cells)) = op.cell_writes() else { continue };
+            // What a write refuses (a cell a rule calculates, a lock, a
+            // total), refused here, on this node's model: a shard's prepare
+            // asks nothing of the cells. (Asked nothing, such a transaction
+            // wrote a cell a rule calculated under the rule, where one node
+            // refused it.)
+            validate_writes(model, cube, cells, op.adds())?;
             let shard = model.cube(cube)?.shard();
             shards.entry(shard).or_default().push(named(model, cube, cells, op.adds())?);
         }
