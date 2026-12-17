@@ -171,6 +171,13 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::AssignShard { .. }
         | Op::WriteCells { .. }
         | Op::IncrementCells { .. } => stage_objects(model, op, effects, cache_limit, now),
+        // (Worked out on the model as it is here: see `publish_ops`.)
+        Op::PublishSandbox { owner, name, at_revision } => {
+            for op in publish_ops(model, owner, name, *at_revision)?.0 {
+                stage(model, &op, effects, cache_limit, now)?;
+            }
+            Ok(())
+        }
         // (Its addresses followed onto the model as it is here.)
         Op::Addressed { .. } => match super::transaction::followed_on(model, op) {
             Some(op) => stage(model, &op, effects, cache_limit, now),
@@ -755,6 +762,77 @@ pub(super) fn check_sandbox_write(
     Ok(checked)
 }
 
+/// What publishing sandbox `name` of `owner` comes to on `model` (see
+/// [`Op::PublishSandbox`]): a `WriteCells` per cube of its changes that
+/// still have a place, without the cells a rule calculates, and the
+/// `DiscardSandbox` that empties it; with, per cube that had cells left
+/// out for a rule, a line that says so. Every cell is judged on `model`
+/// as it is before any of the writes: a cell the publish writes does not
+/// change whether a rule calculates another it publishes.
+///
+/// Only a rule's cells are left out: a locked cell, a cell that has become
+/// a total, a value the cell cannot take still refuse the publish whole,
+/// when the writes are staged (a lock before a rule, as for a write).
+///
+/// (A merge into another sandbox leaves the same cells out: its writes
+/// into the other sandbox are these writes.)
+pub fn publish_ops(model: &Model, owner: &str, name: &str, at_revision: Option<u64>) -> Result<(Vec<Op>, Vec<String>)> {
+    let s = model
+        .sandboxes
+        .get(&(NameKey::new(owner), NameKey::new(name)))
+        .ok_or_else(|| Error::not_found("Sandbox", name.to_string()))?;
+    if at_revision.is_some_and(|at| at != s.revision()) {
+        return Err(Error::invalid(format!("sandbox '{name}' was changed while it was published")));
+    }
+    let mut ops = Vec::new();
+    let mut left_out = Vec::new();
+    for (cube, cells) in s.current_changes(model) {
+        let (kept, ruled, first) = leave_out_ruled(model, &cube, cells)?;
+        if let Some(first) = first {
+            left_out.push(format!(
+                "{ruled} cells of '{cube}' of sandbox '{name}' of '{owner}', published: a rule calculates them, the first {first}"
+            ));
+        }
+        if !kept.is_empty() {
+            ops.push(Op::WriteCells { cube, cells: kept });
+        }
+    }
+    ops.push(Op::DiscardSandbox { owner: owner.to_string(), name: name.to_string(), at_revision });
+    Ok((ops, left_out))
+}
+
+/// `cells` of `cube` without those a rule of the cube calculates on
+/// `model` (leaf cells: a total is left to the write to refuse), how many
+/// those are and where the first is. A lock on any of them refuses them
+/// all first, as it refuses a write.
+fn leave_out_ruled(
+    model: &Model,
+    cube: &str,
+    cells: Vec<CellWrite>,
+) -> Result<(Vec<CellWrite>, usize, Option<String>)> {
+    let c = model.cube(cube)?.clone();
+    let dims = model.cube_dims(&c)?;
+    if model.has_locks() {
+        check_cell_locks(model, &c, &dims, &cells)?;
+    }
+    let compiled = model.compiled_rules(&c);
+    let Some(rules) = compiled.as_deref().and_then(|r| r.as_ref().ok()) else { return Ok((cells, 0, None)) };
+    let (mut kept, mut ruled, mut first) = (Vec::with_capacity(cells.len()), 0, None);
+    for cell in cells {
+        let leaf = !matches!(Cube::classify(&dims, &cell.coords), CellKind::ConsolidatedNumeric);
+        if leaf && crate::rules::applies(model, &c, rules, &dims, &cell.coords)? {
+            ruled += 1;
+            first.get_or_insert_with(|| {
+                let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &e)| d.element_name(e)).collect();
+                format!("({})", names.join(", "))
+            });
+        } else {
+            kept.push(cell);
+        }
+    }
+    Ok((kept, ruled, first))
+}
+
 /// Whether staging an operation copies what was written into a sandbox
 /// (writes into sandboxes go into them in place, outside model changes:
 /// a model change staged with such a copy is staged again if a sandbox
@@ -764,6 +842,7 @@ pub(super) fn copies_sandbox_contents(op: &Op) -> bool {
         op,
         Op::SandboxWrite { .. }
             | Op::DiscardSandbox { .. }
+            | Op::PublishSandbox { .. }
             | Op::ShareSandbox { .. }
             | Op::CopySandbox { .. }
             | Op::DeleteCube { .. }

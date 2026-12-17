@@ -229,3 +229,57 @@ fn a_users_sandbox_cells_are_limited_where_users_sign_in() {
         assert_eq!(shown.body["ChangedCells"], if limited { 2 } else { 3 }, "{}", shown.text);
     }
 }
+
+/// The sandbox's changed cells, by `$select`.
+fn changed(s: &Server, name: &str) -> Value {
+    s.get(&format!("Sandboxes('{name}')?$select=ChangedCells")).body["ChangedCells"].clone()
+}
+
+/// S with a's w and b's w changed, and a rule that calculates a's w from
+/// then on (it was written while the rule left it alone).
+fn ruled() -> Server {
+    let s = boxed();
+    s.ok("PATCH", "Cubes('C')", json!({ "Rules": "['w'] = N: IF(['v'] > 10, ['v'] * 2, STET);" }));
+    assert_eq!(put_in(&s, "a", "w", 5).status, 204);
+    assert_eq!(put_in(&s, "b", "w", 6).status, 204);
+    put(&s, "a", "v", 20);
+    assert_eq!(seen(&s, "a", "w"), 40);
+    s
+}
+
+/// Publishing a sandbox that holds a cell a rule calculates publishes the
+/// other cells and leaves that one out, discarded with the rest: 204, an
+/// empty sandbox, the rule's value in the base. (It failed whole, and the
+/// cell could not be cleared inside either.)
+#[test]
+fn a_publish_leaves_out_a_cell_a_rule_calculates() {
+    let s = ruled();
+    let a = s.post("Sandboxes('S')/tm1.Publish", json!({}));
+    assert_eq!(a.status, 204, "{}", a.text);
+    assert_eq!((cell(&s, "a", "w"), cell(&s, "b", "w"), changed(&s, "S")), (json!(40), json!(6), json!(0)));
+    // The rule lets go of a's w: nothing was written there.
+    put(&s, "a", "v", 1);
+    assert_eq!(cell(&s, "a", "w"), Value::Null);
+}
+
+/// A merge into another sandbox leaves the same cells out, and the
+/// sandbox merged keeps its own.
+#[test]
+fn a_merge_leaves_out_a_cell_a_rule_calculates() {
+    let s = ruled();
+    make(&s, "T");
+    let a = s.post("Sandboxes('S')/tm1.Merge", json!({ "Target@odata.bind": "Sandboxes('T')" }));
+    assert_eq!(a.status, 204, "{}", a.text);
+    assert_eq!((changed(&s, "T"), changed(&s, "S")), (json!(1), json!(2)));
+    put(&s, "a", "v", 1);
+    let in_t = |m: &str| {
+        values_at(
+            &s,
+            "",
+            &[("TM1-Sandbox", "T")],
+            &format!("SELECT {{[A].[A].[{m}]}} ON 0 FROM [C] WHERE ([M].[M].[w])"),
+        )
+        .remove(0)
+    };
+    assert_eq!((in_t("a"), in_t("b")), (Value::Null, json!(6)));
+}
