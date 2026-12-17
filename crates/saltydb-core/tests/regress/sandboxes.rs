@@ -649,3 +649,81 @@ fn cell_writes_between_writes_inside_come_back() {
     check(&db, 20);
     check(&db.reopen(), 20);
 }
+
+/// A cell a rule takes only while the data says so (its statement can
+/// leave the cell to what is stored: `STET`) is not dropped when a model
+/// change is published while the rule takes it: the rule hides it while it
+/// takes it, and it is there again once the data says otherwise, live, from
+/// the log and from a checkpoint. (It was dropped for good, or not, by
+/// what the data said as the model change came: a node that replays the
+/// change, or another replica, can see other data then.)
+#[test]
+fn a_cell_a_rule_takes_only_while_the_data_says_so_stays() {
+    let db = boxed();
+    rules(&db, "C", "['w'] = N: IF(['v'] = 1, STET, 5);");
+    inside(&db, &["a", "w"], 10.0);
+    assert_eq!(shown(&db, &["a", "w"]), 10.0);
+    put(&db, "C", &["a", "v"], 0.0);
+    assert_eq!(shown(&db, &["a", "w"]), 5.0);
+    db.execute(vec![add("A", "", "d", ElementType::Numeric)]).unwrap();
+    assert_eq!(shown(&db, &["a", "w"]), 5.0);
+    // Published meanwhile: refused whole.
+    let publish = |db: &Db| {
+        let s = db.model().sandbox("ann", "S").unwrap().clone();
+        db.execute(s.changes().into_iter().map(|(cube, cells)| Op::WriteCells { cube, cells }).collect())
+    };
+    refused(publish(&db));
+    put(&db, "C", &["a", "v"], 1.0);
+    let check = |db: &Db| {
+        assert_eq!(shown(db, &["a", "w"]), 10.0);
+        assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
+    };
+    check(&db);
+    let db = db.reopen();
+    check(&db);
+    db.checkpoint().unwrap();
+    let db = db.reopen();
+    check(&db);
+    publish(&db).unwrap();
+    assert_eq!(num(&db, "C", &["a", "w"]), 10.0);
+}
+
+/// Many sandboxes holding many cells are checked side by side when a model
+/// change is published (the database's writers wait meanwhile): each drops
+/// the cells a rule now takes, as one checked alone does, live and from
+/// the log.
+#[test]
+fn many_sandboxes_of_many_cells_drop_what_a_rule_takes() {
+    let db = open();
+    let mut ops = Vec::new();
+    for d in ["X", "Y"] {
+        ops.push(Op::CreateDimension { name: d.into() });
+        for i in 0..300 {
+            ops.push(add(d, "", &format!("{d}{i}"), ElementType::Numeric));
+        }
+    }
+    ops.push(Op::CreateCube { name: "Big".into(), dimensions: vec!["X".into(), "Y".into()] });
+    for owner in ["ann", "bob", "cy"] {
+        ops.push(Op::CreateSandbox { owner: owner.into(), name: "S".into() });
+    }
+    db.execute(ops).unwrap();
+    let x0 = ids(&db, "Big", &["X0", "Y0"]);
+    for owner in ["ann", "bob", "cy"] {
+        let cells = (0..300u32)
+            .flat_map(|x| (0..300u32).map(move |y| (x, y)))
+            .map(|(x, y)| CellWrite { coords: vec![x0[0] + x, x0[1] + y], value: CellValue::Number(1.0) })
+            .collect();
+        db.execute(vec![Op::SandboxWrite { owner: owner.into(), name: "S".into(), cube: "Big".into(), cells }])
+            .unwrap();
+    }
+    let held = |db: &Db| {
+        ["ann", "bob", "cy"].map(|o| {
+            let s = db.model().sandbox(o, "S").unwrap().clone();
+            (s.changed_cells(), s.revision())
+        })
+    };
+    assert_eq!(held(&db), [(90_000, 1); 3]);
+    rules(&db, "Big", "['X7'] = N: 1;");
+    assert_eq!(held(&db), [(89_700, 2); 3]);
+    assert_eq!(held(&db.reopen()), [(89_700, 2); 3]);
+}

@@ -14,7 +14,7 @@
 //! cell together: memory audit 15.) A cell is kept as it was written once
 //! checked: a write the cube refuses is refused inside too. A cell that no longer fits the cube once
 //! a model change is published (its element is gone or a total now, a rule
-//! now calculates it) is dropped from the sandbox for good: it does not come
+//! now calculates it whatever the data) is dropped from the sandbox for good: it does not come
 //! back when the rule or the total goes. (A lock does not drop it: a read
 //! leaves a locked cell out while the lock lasts.)
 //!
@@ -290,6 +290,13 @@ impl Sandbox {
         Writer { state: self.state.lock(), seen: &self.seen }
     }
 
+    /// Where the cells the sandbox holds of a cube are (tests: whether a
+    /// write copied them).
+    #[cfg(test)]
+    pub(crate) fn cells_at(&self, cube: &str) -> Option<*const Overlay> {
+        self.state.lock().cubes.get(&NameKey::new(cube)).map(|c| Arc::as_ptr(&c.cells))
+    }
+
     /// Whether the sandbox holds changes to a cube.
     pub(crate) fn has_cube(&self, cube: &str) -> bool {
         self.state.lock().cubes.contains_key(&NameKey::new(cube))
@@ -299,16 +306,25 @@ impl Sandbox {
     /// cell named twice counts once). `at_most`: once the count passes it,
     /// any count past it will do.
     pub(crate) fn new_cells(&self, cube: &str, cells: &[(Box<[ElementId]>, CellValue)], at_most: usize) -> usize {
+        self.new_at(cube, || cells.iter().map(|(k, _)| &**k), at_most)
+    }
+
+    /// [`Self::new_cells`] of cells by their places.
+    fn new_at<'a, I: Iterator<Item = &'a [ElementId]>>(
+        &self,
+        cube: &str,
+        keys: impl Fn() -> I,
+        at_most: usize,
+    ) -> usize {
         let state = self.state.lock();
         let held = state.cubes.get(&NameKey::new(cube)).map(|c| &c.cells);
         let fresh = |k: &[ElementId]| held.is_none_or(|h| !h.contains_key(k));
-        let upper = cells.iter().filter(|(k, _)| fresh(k)).count();
+        let upper = keys().filter(|k| fresh(k)).count();
         if upper <= at_most {
             return upper;
         }
         // (Each cell once: only where it decides.)
-        let distinct: rustc_hash::FxHashSet<&[ElementId]> =
-            cells.iter().map(|(k, _)| &**k).filter(|k| fresh(k)).collect();
+        let distinct: rustc_hash::FxHashSet<&[ElementId]> = keys().filter(|k| fresh(k)).collect();
         distinct.len()
     }
 
@@ -412,10 +428,31 @@ impl Sandbox {
 /// Drops the cells of every sandbox of `model` that no longer fit it (see
 /// [`Sandbox::recheck`]): when a model is published, and after each
 /// record of model changes a recovery replays.
+///
+/// The sandboxes are checked side by side where they hold many cells: the
+/// gate is held alone meanwhile (five sandboxes of a million cells each
+/// held every writer off for 870 ms at a rule set one after another, 272
+/// ms side by side).
 pub(crate) fn recheck_all(model: &Model) {
-    for s in model.sandboxes.values() {
-        s.recheck(model);
+    let all: Vec<&Arc<Sandbox>> = model.sandboxes.values().collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(all.len());
+    let many = || all.iter().map(|s| s.changed_cells()).sum::<usize>() >= 1 << 17;
+    if threads <= 1 || !many() {
+        for s in all {
+            s.recheck(model);
+        }
+        return;
     }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(s) = all.get(i) else { break };
+                s.recheck(model);
+            });
+        }
+    });
 }
 
 /// The changed cells the sandboxes `owner` owns hold together.
@@ -447,6 +484,55 @@ pub(crate) fn check_share(model: &Model, owner: &str, held: usize, adding: usize
     )))
 }
 
+/// Refuses `ops` where the writes and copies into sandboxes among them
+/// would take an owner's sandboxes past the changed cells they may hold
+/// together (see [`check_share`]), counted against `model`'s sandboxes.
+/// On a cluster this is asked where the change is proposed, not where it
+/// is applied: each node has its own setting, and a check as each applied
+/// the entry refused it on some of them only. (Writes proposed at once are
+/// each counted without the others: they may pass the limit by what they
+/// add together.)
+pub(crate) fn check_shares(model: &Model, ops: &[crate::ops::Op]) -> crate::Result<()> {
+    use crate::ops::Op;
+    if model.sandbox_cells_per_user == 0 {
+        return Ok(());
+    }
+    let mut adding: Vec<(NameKey, String, usize)> = Vec::new();
+    let mut add = |owner: &str, n: usize| {
+        let key = NameKey::new(owner);
+        match adding.iter_mut().find(|(k, ..)| *k == key) {
+            Some(a) => a.2 = a.2.saturating_add(n),
+            None => adding.push((key, owner.to_string(), n)),
+        }
+    };
+    for op in ops {
+        let op = match op {
+            Op::Addressed { op, .. } => &**op,
+            op => op,
+        };
+        match op {
+            Op::SandboxWrite { owner, name, cube, cells } => {
+                let keys = || cells.iter().map(|c| c.coords.as_slice());
+                let n = match model.sandboxes.get(&(NameKey::new(owner), NameKey::new(name))) {
+                    Some(s) => s.new_at(cube, keys, usize::MAX),
+                    None => keys().collect::<rustc_hash::FxHashSet<_>>().len(),
+                };
+                add(owner, n);
+            }
+            Op::CopySandbox { owner, name, to_owner, .. } => {
+                if let Some(s) = model.sandboxes.get(&(NameKey::new(owner), NameKey::new(name))) {
+                    add(to_owner, s.changed_cells());
+                }
+            }
+            _ => {}
+        }
+    }
+    for (_, owner, n) in adding {
+        check_share(model, &owner, held_cells(model, &owner), n)?;
+    }
+    Ok(())
+}
+
 /// The cells of an overlay as cell writes.
 fn cell_writes(cells: &Overlay) -> impl Iterator<Item = CellWrite> + '_ {
     let numbers = cells.numbers().map(|(k, n)| CellWrite { coords: k.to_vec(), value: CellValue::Number(n) });
@@ -458,12 +544,18 @@ fn cell_writes(cells: &Overlay) -> impl Iterator<Item = CellWrite> + '_ {
 /// longer fits (an element gone or a total, a rule calculates it); the
 /// value it is written as otherwise (as a write of it would be: an element
 /// that changed between number and text takes the value as such a write
-/// takes it).
+/// takes it). `always`: a rule calculates it only where it does whatever
+/// the data (the cells a sandbox drops for good: what a rule's condition
+/// says depends on the data as it is at the moment asked, which a node that
+/// replays the change, or another replica, can see otherwise; such a cell
+/// is kept, and a read through the sandbox gives the rule's value while the
+/// condition holds).
 fn fit(
     model: &Model,
     cube: &Cube,
     dims: &[Arc<Dimension>],
     rules: Option<&crate::rules::Compiled>,
+    always: bool,
     coords: &[ElementId],
     value: &CellValue,
 ) -> Option<Option<CellValue>> {
@@ -480,7 +572,11 @@ fn fit(
         (CellKind::String, CellValue::Number(n)) => Some(CellValue::String(crate::dimension::format_number(*n))),
     };
     if let Some(rules) = rules {
-        if crate::rules::applies(model, cube, rules, dims, coords).unwrap_or(true) {
+        let takes = match always {
+            true => crate::rules::always_applies(cube, rules, dims, coords),
+            false => crate::rules::applies(model, cube, rules, dims, coords).unwrap_or(true),
+        };
+        if takes {
             return None;
         }
     }
@@ -488,8 +584,9 @@ fn fit(
 }
 
 /// The cells of `cells` that fit `cube` as `model` has it (see [`fit`];
-/// `locks`: and that no lock holds): `None` where every one does as it
-/// is.
+/// `locks`: and that no lock holds, the rules asked of the data as it is,
+/// for a read; the cells kept otherwise): `None` where every one does as
+/// it is.
 fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Overlay> {
     let Ok(dims) = model.cube_dims(cube) else { return Some(Overlay::default()) };
     let compiled = model.compiled_rules(cube);
@@ -514,7 +611,7 @@ fn fitted(model: &Model, cube: &Cube, cells: &Overlay, locks: bool) -> Option<Ov
         if locked.iter().any(|&(i, e)| k.get(i) == Some(&e)) {
             return None;
         }
-        fit(model, cube, &dims, rules, k, v)
+        fit(model, cube, &dims, rules, !locks, k, v)
     };
     let as_is = cells.numbers().all(|(k, n)| matches!(check(k, &CellValue::Number(n)), Some(None)))
         && cells.texts().all(|(k, s)| matches!(check(k, &CellValue::String(s.to_string())), Some(None)));
@@ -699,6 +796,11 @@ mod tests {
         copy.write_kept("c", vec![w(&[1, 2], 2.0)]);
         assert!(!Arc::ptr_eq(&cells(&s), &cells(&copy)));
         assert_eq!((s.changed_cells(), copy.changed_cells()), (1, 2));
+        // The other way round: the original written after a copy was made.
+        let other = s.copy_for("cy", "plan");
+        s.write_kept("c", vec![w(&[1, 1], 9.0), w(&[1, 3], 3.0)]);
+        assert_eq!(other.changes(), vec![("c".to_string(), vec![w(&[1, 1], 1.0)])]);
+        assert_eq!(s.changes(), vec![("c".to_string(), vec![w(&[1, 1], 9.0), w(&[1, 3], 3.0)])]);
     }
 
     #[test]

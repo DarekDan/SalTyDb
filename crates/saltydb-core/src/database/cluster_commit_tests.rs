@@ -1424,3 +1424,238 @@ fn a_cube_owned_over_decided_prepared_writes_finishes_them_and_goes_on() {
         assert_eq!(units(&db, "North"), if commit { 4.0 } else { 1.0 }, "{commit}");
     }
 }
+
+/// Two nodes of a cluster, as their databases see it: an entry proposed
+/// through either is prepared by it (as the leader prepares it) and
+/// applied on both, in one order, as every replica applies it.
+struct Pair {
+    me: usize,
+    all: Arc<parking_lot::Mutex<Vec<Weak<Database>>>>,
+}
+
+impl Pair {
+    fn dbs(&self) -> Vec<Arc<Database>> {
+        self.all.lock().iter().map(|d| d.upgrade().unwrap()).collect()
+    }
+}
+
+impl Remote for Pair {
+    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+        self.execute_as(database, shard, ops, &Holder::default())
+    }
+    fn execute_as(&self, _: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        static APPLYING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let dbs = self.dbs();
+        let leader = &dbs[self.me];
+        let ts = now_ms() * 1000;
+        if let Some(shard) = shard {
+            let (write, accepted) = leader.prepare_shard(shard, &ops, holder)?;
+            let _applying = APPLYING.lock();
+            let lsn = leader.applied_lsn(Some(shard)) + 1;
+            let outcomes: Vec<Result<u64>> =
+                dbs.iter().map(|db| db.apply_shard_entry(shard, lsn, ts, &write, &ops).unwrap()).collect();
+            drop(accepted);
+            let lsn = outcomes.into_iter().nth(self.me).unwrap()?;
+            return Ok(RemoteExecuted { lsn, catalog_lsn: write.catalog_lsn });
+        }
+        let ops = leader.prepare_catalog(ops)?;
+        let _applying = APPLYING.lock();
+        let lsn = leader.last_lsn() + 1;
+        let outcomes: Vec<Result<u64>> = dbs.iter().map(|db| db.apply_catalog_entry(lsn, ts, &ops).unwrap()).collect();
+        let lsn = outcomes.into_iter().nth(self.me).unwrap()?;
+        Ok(RemoteExecuted { lsn, catalog_lsn: lsn })
+    }
+    fn lock_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration, _: Duration) -> Result<u64> {
+        Ok(0)
+    }
+    fn unlock_cube(&self, _: &str, _: u32, _: &str, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn renew_cube(&self, _: &str, _: u32, _: &str, _: u64, _: Duration) -> Result<bool> {
+        Ok(true)
+    }
+    fn cube_cells(&self, _: &str, _: u32, _: &str, _: usize, _: usize) -> Result<Vec<CellWrite>> {
+        Ok(Vec::new())
+    }
+    fn cube_cell_count(&self, _: &str, _: u32, _: &str) -> Result<u64> {
+        Ok(0)
+    }
+    fn shard_applied_everywhere(&self, _: &str, _: u32, _: u64) -> Result<bool> {
+        Ok(true)
+    }
+    fn read_cells(&self, _: &str, _: u32, _: &str, _: Places) -> Result<Vec<CellValue>> {
+        Ok(Vec::new())
+    }
+    fn serves_reads(&self, _: &str, _: u32) -> bool {
+        true
+    }
+    fn leader_committed(&self, _: &str, _: u32) -> Option<u64> {
+        None
+    }
+    fn leaf_cells(&self, _: &str, _: u32, _: &str, _: Vec<ElementId>) -> Result<LeafCells> {
+        Ok(LeafCells::default())
+    }
+}
+
+/// Two nodes whose limits on the changed cells one user's sandboxes hold
+/// (`max_sandbox_cells_per_user`, a setting of each node) differ end with
+/// the same sandboxes: a write past the limit of the node that proposes it
+/// is refused before it is proposed, and an entry is applied on every node
+/// whatever its own limit says. (Each node checked the limit as it applied
+/// the entry: a write proposed through the node without a limit was
+/// applied there and refused on the other, and the replicas went apart.)
+#[test]
+fn nodes_with_other_sandbox_limits_hold_the_same_sandboxes() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let all = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let dbs: Vec<Arc<Database>> = [0usize, 2]
+        .into_iter()
+        .zip(&dirs)
+        .enumerate()
+        .map(|(me, (most, dir))| {
+            let mut c = DatabaseConfig::in_dir("D", dir.path());
+            c.storage.sync_mode = SyncMode::Never;
+            c.sharding.shards = 1;
+            c.sharding.role = Some(crate::config::ClusterRole {
+                node: 1,
+                local_shards: vec![0],
+                catalog: true,
+                follower_reads: false,
+            });
+            c.max_sandbox_cells_per_user = most;
+            let db = Database::open(c).unwrap();
+            all.lock().push(Arc::downgrade(&db));
+            db.set_remote(Arc::new(Pair { me, all: all.clone() }));
+            db
+        })
+        .collect();
+    let (free, limited) = (&dbs[0], &dbs[1]);
+    free.execute(vec![
+        Op::CreateDimension { name: "Region".into() },
+        add("Region", "North"),
+        add("Region", "South"),
+        add("Region", "East"),
+    ])
+    .unwrap();
+    free.execute(vec![Op::CreateDimension { name: "Measure".into() }, add("Measure", "Units")]).unwrap();
+    free.execute(vec![Op::CreateCube { name: "Sales".into(), dimensions: vec!["Region".into(), "Measure".into()] }])
+        .unwrap();
+    free.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "S".into() }]).unwrap();
+    let write = |db: &Database, region: &str| {
+        let model = db.model();
+        let c = model.cube("Sales").unwrap();
+        let coords = model.resolve(c, &[region.into(), "Units".into()]).unwrap();
+        db.execute(vec![Op::SandboxWrite {
+            owner: "ann".into(),
+            name: "S".into(),
+            cube: "Sales".into(),
+            cells: vec![CellWrite { coords, value: CellValue::Number(1.0) }],
+        }])
+    };
+    write(limited, "North").unwrap();
+    write(limited, "South").unwrap();
+    // Past the limit of the node it is sent to: refused there, nowhere applied.
+    let refused = write(limited, "East").unwrap_err();
+    assert!(matches!(refused, Error::SandboxFull(_)), "{refused}");
+    // Through the node without one: applied on both.
+    write(free, "East").unwrap();
+    free.execute(vec![Op::CopySandbox {
+        owner: "ann".into(),
+        name: "S".into(),
+        to_owner: "ann".into(),
+        to_name: "T".into(),
+    }])
+    .unwrap();
+    let seen = |db: &Database| {
+        let model = db.model();
+        let s = |name: &str| model.sandbox("ann", name).map(|s| (s.changed_cells(), s.revision(), s.changes()));
+        (db.last_lsn(), s("S"), s("T"))
+    };
+    assert_eq!(seen(free), seen(limited), "the replicas went apart");
+    assert_eq!(seen(free).1.unwrap().0, 3);
+    assert_eq!(seen(free).2.unwrap().0, 3);
+}
+
+/// Writes into a sandbox staged by a transaction one after another (a
+/// process writing cell by cell) are written into the cells its model
+/// holds of the sandbox, not into a copy of them each: the cells are
+/// copied once, at the first write, and not again, also after a read.
+/// (Each write staged the model anew and copied every cell the sandbox
+/// held of the cube: a sandbox of a million cells, 12 ms a write.)
+#[test]
+fn writes_into_a_sandbox_staged_one_by_one_copy_its_cells_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), false);
+    let write = |t: &Transaction<'_>, region: &str, v: f64| Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords: at(t, "Sales", &[region, "Units"]), value: CellValue::Number(v) }],
+    };
+    let mut t = db.begin();
+    let w = write(&t, "North", 1.0);
+    db.execute(vec![w]).unwrap();
+    let held = |t: &Transaction<'_>| t.model().sandbox("ann", "S").unwrap().cells_at("Sales").unwrap();
+    let w = write(&t, "North", 2.0);
+    t.execute(vec![w]).unwrap();
+    let first = held(&t);
+    for v in [3.0, 4.0] {
+        let w = write(&t, "South", v);
+        t.execute(vec![w]).unwrap();
+        let _ = t.read_cell(&t.model().cube("Sales").unwrap().clone(), &at(&t, "Sales", &["North", "Units"]));
+        assert_eq!(held(&t), first, "the cells were copied");
+    }
+    // A write refused stages nothing of its batch.
+    let ok = write(&t, "North", 7.0);
+    let bad = Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords: vec![0], value: CellValue::Number(1.0) }],
+    };
+    assert!(t.execute(vec![ok, bad]).is_err());
+    let s = t.model().sandbox("ann", "S").unwrap().changes();
+    assert_eq!(
+        s[0].1.iter().map(|c| c.value.clone()).collect::<Vec<_>>(),
+        vec![CellValue::Number(2.0), CellValue::Number(4.0)]
+    );
+    t.commit().unwrap();
+    assert_eq!(inside(&db).unwrap().len(), 2);
+}
+
+/// On a cluster, an entry of writes into sandboxes is written into the
+/// sandboxes' cells in place on every node, as on one node, not into a copy
+/// of them each (a sandbox of a million cells: 12 ms a write of one cell,
+/// with the gate held alone); an entry one of whose writes is refused
+/// writes none, on a cluster as on one node.
+#[test]
+fn writes_into_a_sandbox_on_a_cluster_are_written_in_place() {
+    let seen = on_both(
+        |db| {
+            let model = db.model();
+            let c = model.cube("Sales").unwrap().clone();
+            let at = |r: &str| model.resolve(&c, &[r.into(), "Units".into()]).unwrap();
+            let write = |r: &str, v: f64| Op::SandboxWrite {
+                owner: "ann".into(),
+                name: "S".into(),
+                cube: "Sales".into(),
+                cells: vec![CellWrite { coords: at(r), value: CellValue::Number(v) }],
+            };
+            db.execute(vec![write("North", 1.0)]).unwrap();
+            let held = || db.model().sandbox("ann", "S").unwrap().cells_at("Sales").unwrap();
+            let first = held();
+            db.execute(vec![write("South", 2.0), write("North", 3.0)]).unwrap();
+            assert_eq!(held(), first, "the cells were copied");
+            let bad = Op::SandboxWrite {
+                owner: "ann".into(),
+                name: "S".into(),
+                cube: "Sales".into(),
+                cells: vec![CellWrite { coords: vec![0], value: CellValue::Number(1.0) }],
+            };
+            assert!(db.execute(vec![write("North", 9.0), bad]).is_err());
+        },
+        |db| (inside(db), db.model().sandbox("ann", "S").unwrap().revision()),
+    );
+    let units = |r: &str, v: f64| (vec![r.to_string(), "Units".to_string()], CellValue::Number(v));
+    assert_eq!(seen, (Some(vec![units("North", 3.0), units("South", 2.0)]), 3));
+}

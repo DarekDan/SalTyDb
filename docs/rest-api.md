@@ -697,9 +697,11 @@ the base data.
 A user's own sandbox takes precedence over a shared one of the same name. A sandbox keeps each
 changed cell once, packed (about 36 bytes a cell of a cube of three dimensions), and the reads
 through it share them. A changed cell that no longer fits its cube once a model change is
-made (its element was deleted or became a consolidation, a rule now calculates it) is dropped
-from the sandbox for good: it is not shown or published, and it does not come back when the
-rule or the consolidation is taken away again. A cell whose element is locked stays in the
+made (its element was deleted or became a consolidation, a rule now calculates it whatever
+the data) is dropped from the sandbox for good: it is not shown or published, and it does not
+come back when the rule or the consolidation is taken away again. A cell that a rule
+calculates only while a condition holds (a statement with `STET` or `CONTINUE`) stays: while
+the rule calculates it a read shows the rule's value, and publishing fails as a whole. A cell whose element is locked stays in the
 sandbox and is not shown while the lock lasts. Deleting a cube drops its changes from every
 sandbox; deleting a user drops their sandboxes.
 

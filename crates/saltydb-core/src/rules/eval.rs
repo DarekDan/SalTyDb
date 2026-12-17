@@ -518,6 +518,15 @@ pub fn applies(
     Ok(false)
 }
 
+/// Whether a rule gives the cell its value whatever the data: the first
+/// statement for it holds every cell of its area (no `STET` or `CONTINUE`
+/// in it). Where that statement may leave the cell to what is stored, the
+/// answer depends on the data (see [`applies`]): `false`.
+pub fn always_applies(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
+    let kind = kind_of(cube, dims, coords);
+    compiled.matching(coords).find(|s| qualifier_applies(&s.qualifier, kind)).is_some_and(|s| !s.passes)
+}
+
 /// What a statement leaves a cell to: `Continue`, `Stet`, or a value (any
 /// other variant, not worked out). Only the `IF` conditions on the way to
 /// the branch taken are evaluated: a branch that cannot pass the cell on
