@@ -59,7 +59,7 @@ pub enum Val {
 }
 
 impl Val {
-    fn from_json(v: &Value) -> Val {
+    pub(crate) fn from_json(v: &Value) -> Val {
         match v {
             Value::Bool(b) => Val::Bool(*b),
             Value::Number(n) => Val::Num(n.as_f64().unwrap_or(0.0)),
@@ -408,6 +408,11 @@ pub trait Target: Sized {
     /// Value of a property path (`["Attributes","Caption"]`); `None` if the
     /// property does not exist on this type.
     fn property(&self, path: &[String]) -> Option<Value>;
+    /// Direct filter value of a property path, avoiding an intermediate JSON
+    /// [`Value`] when implemented.
+    fn property_val(&self, path: &[String]) -> Option<Val> {
+        self.property(path).map(|v| Val::from_json(&v))
+    }
     /// Items of a collection navigation property; `None` if unknown.
     fn navigate(&self, name: &str) -> Option<Vec<Self>>;
 }
@@ -478,7 +483,7 @@ fn eval_node<T: Target>(e: &Expr, env: &Env<'_, T>) -> Result<Val, InvalidReques
                     return Ok(Val::Num(target.navigate(nav).ok_or(InvalidRequest)?.len() as f64));
                 }
             }
-            Val::from_json(&target.property(rest).ok_or(InvalidRequest)?)
+            target.property_val(rest).ok_or(InvalidRequest)?
         }
         Expr::Not(x) => Val::Bool(!eval(x, env)?.truthy()),
         Expr::And(a, b) => Val::Bool(eval(a, env)?.truthy() && eval(b, env)?.truthy()),

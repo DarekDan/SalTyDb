@@ -16,11 +16,13 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
     - `PATCH Cellsets('id')/Cells` (1,000 numeric updates on 50,000-cell grid): **1,957.18 ms → 1.10 ms** (**1,779× faster**)
     - `PATCH Cellsets('id')/Cells` (20 directional spreads `R>10` on 50,000-cell grid): **40.26 ms → 2.05 ms** (**19.6× faster**)
 
-- [ ] **2. Fast-path OData `$filter` and `$orderby` on `Node::Cell` without 14-property `serde_json::Map` materialization**
-  - **Files:** `crates/saltydb-server/src/filter.rs`, `crates/saltydb-server/src/rest/graph.rs`
+- [x] **2. Fast-path OData `$filter` and `$orderby` on `Node::Cell` without 14-property `serde_json::Map` materialization**
+  - **Files:** `crates/saltydb-server/src/filter.rs`, `crates/saltydb-server/src/rest/graph.rs`, `crates/saltydb-server/src/rest/render.rs`
   - **Problem:** `FilterNode::property` lacks a `Node::Cell` fast path and falls back to `Node::props()` on every cell, locking `cs.cells.read()`, allocating a 14-entry `serde_json::Map<String, Value>`, and formatting `FormattedValue` strings just to evaluate `$filter` / `$orderby` on `Value`, `Ordinal`, `Status`, `RuleDerived`, etc.
-  - **Fix:** Add direct columnar property access on `Node::Cell` (and pre-lock or batch cell access where applicable) in `FilterNode::property` so `$filter` and `$orderby` read requested cell fields without building JSON object maps or formatting unused strings.
-  - **Metrics:** _Pending_
+  - **Fix:** Added `Target::property_val` returning `filter::Val` directly without intermediate `serde_json::Value`, implemented direct columnar `Node::Cell` property lookup (`cell_filter_val`), and hoisted `cs.cells.read()` outside the per-cell loop in `pick_items`.
+  - **Metrics:**
+    - `GET Cellsets('id')/Cells?$filter=Value gt 500&$top=100` (50,000 cells): **43.84 ms → 3.41 ms** (**12.9× faster**)
+    - `GET Cellsets('id')/Cells?$filter=Value ne null&$orderby=Value desc&$top=50` (50,000 cells): **80.99 ms → 4.48 ms** (**18.1× faster**)
 
 - [ ] **3. Hoist Data Reservation resolution & precompute covered `ElementId` sets per bulk cell write**
   - **Files:** `crates/saltydb-server/src/rest/mod.rs`, `crates/saltydb-core/src/reservation.rs`

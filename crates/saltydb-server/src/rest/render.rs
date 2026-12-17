@@ -965,17 +965,22 @@ pub(super) fn pick_items(
     let invalid = |_| bad_request("The request is not valid.");
     let mut items = items.into_iter().peekable();
     // (Cells filtered or ordered by a property the query left out.)
-    if let Some(Node::Cell(cs, _)) = items.peek() {
-        if opts.filter.is_some() || !opts.orderby.is_empty() {
+    let cellset = match items.peek() {
+        Some(Node::Cell(cs, _)) if opts.filter.is_some() || !opts.orderby.is_empty() => {
+            let cs = cs.clone();
             cs.complete_flags(model);
+            Some(cs)
         }
-    }
+        _ => None,
+    };
+    let held_cells = cellset.as_ref().map(|cs| cs.cells.read());
+    let cells_ref = held_cells.as_deref();
     let keep = limit.unwrap_or(usize::MAX);
     let matches = |node: Node| -> R<Option<Node>> {
         match &opts.filter {
             None => Ok(Some(node)),
             Some(f) => {
-                let target = FilterNode::new(model, node);
+                let target = FilterNode::with_cells(model, node, cells_ref);
                 Ok(filter::evaluate(f, &target).map_err(invalid)?.then_some(target.node))
             }
         }
@@ -1022,7 +1027,7 @@ pub(super) fn pick_items(
     for (at, node) in items.enumerate() {
         let Some(node) = matches(node)? else { continue };
         matched += 1;
-        let target = FilterNode::new(model, node);
+        let target = FilterNode::with_cells(model, node, cells_ref);
         let keys = opts
             .orderby
             .iter()

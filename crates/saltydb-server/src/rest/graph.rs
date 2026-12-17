@@ -1272,6 +1272,8 @@ pub(super) fn element_attributes(d: &Dimension, id: ElementId) -> Value {
 pub(super) struct FilterNode<'a> {
     model: &'a Model,
     pub(super) node: Node,
+    /// Pre-locked columnar cells when filtering or ordering a cellset's cells.
+    cells: Option<&'a crate::cellset::Cells>,
     /// The node's properties, built when the first of them is read: a
     /// filter or an order over several properties builds them once.
     props: std::cell::OnceCell<Map<String, Value>>,
@@ -1279,11 +1281,87 @@ pub(super) struct FilterNode<'a> {
 
 impl<'a> FilterNode<'a> {
     pub(super) fn new(model: &'a Model, node: Node) -> Self {
-        FilterNode { model, node, props: std::cell::OnceCell::new() }
+        FilterNode { model, node, cells: None, props: std::cell::OnceCell::new() }
+    }
+
+    pub(super) fn with_cells(model: &'a Model, node: Node, cells: Option<&'a crate::cellset::Cells>) -> Self {
+        FilterNode { model, node, cells, props: std::cell::OnceCell::new() }
     }
 }
 
+fn cell_filter_val(
+    model: &Model,
+    cs: &Cellset,
+    cells: &crate::cellset::Cells,
+    i: usize,
+    name: &str,
+) -> Option<filter::Val> {
+    let c = cells.view(i)?;
+    let is = |p: &str| name.eq_ignore_ascii_case(p);
+    Some(if is("Value") {
+        if c.is_null {
+            filter::Val::Null
+        } else {
+            match c.value {
+                crate::cellset::ValueView::Number(n) if n.is_finite() => filter::Val::Num(n),
+                crate::cellset::ValueView::Number(_) => filter::Val::Null,
+                crate::cellset::ValueView::String(s) => filter::Val::Str(s.to_string()),
+            }
+        }
+    } else if is("Ordinal") {
+        filter::Val::Num(i as f64)
+    } else if is("Status") {
+        filter::Val::Str((if c.is_null { "Null" } else { "Data" }).into())
+    } else if is("FormatString") {
+        filter::Val::Str(c.format_string.into())
+    } else if is("FormattedValue") {
+        filter::Val::Str(c.formatted())
+    } else if is("Updateable") {
+        let u = if c.restricted {
+            268_435_713.0
+        } else if c.calculated {
+            268_435_460.0
+        } else if c.rule_derived {
+            268_435_716.0
+        } else {
+            258.0
+        };
+        filter::Val::Num(u)
+    } else if is("RuleDerived") {
+        filter::Val::Bool(c.calculated || c.rule_derived)
+    } else if is("Annotated") {
+        filter::Val::Bool(c.annotated)
+    } else if is("Consolidated") {
+        filter::Val::Bool(c.consolidated)
+    } else if is("NullIntersected") {
+        filter::Val::Bool(false)
+    } else if is("Language") {
+        filter::Val::Num(1033.0)
+    } else if is("HasPicklist") {
+        filter::Val::Bool(c.picklist.is_some())
+    } else if is("PicklistValues") {
+        filter::Val::Null
+    } else if is("HasDrillthrough") {
+        filter::Val::Bool(super::has_drillthrough(model, cs, cells.coords(i), c.hidden))
+    } else {
+        return None;
+    })
+}
+
 impl Target for FilterNode<'_> {
+    fn property_val(&self, path: &[String]) -> Option<filter::Val> {
+        if let (Node::Cell(cs, i), [name]) = (&self.node, path) {
+            return match self.cells {
+                Some(cells) => cell_filter_val(self.model, cs, cells, *i, name),
+                None => {
+                    let cells = cs.cells.read();
+                    cell_filter_val(self.model, cs, &cells, *i, name)
+                }
+            };
+        }
+        self.property(path).map(|v| filter::Val::from_json(&v))
+    }
+
     fn property(&self, path: &[String]) -> Option<Value> {
         // Enum properties compare by their numeric value in the reference server's filters
         // (`Type eq 3` matches consolidated elements, `Type eq 'Consolidated'`
