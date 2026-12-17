@@ -727,3 +727,31 @@ fn many_sandboxes_of_many_cells_drop_what_a_rule_takes() {
     assert_eq!(held(&db), [(89_700, 2); 3]);
     assert_eq!(held(&db.reopen()), [(89_700, 2); 3]);
 }
+
+/// A cell whose first statement passes it on only to the next (`CONTINUE`,
+/// no `STET`) and whose next statement calculates it whatever the data is
+/// calculated whatever the data: it is dropped for good at the model
+/// change, as one the first statement takes is. (Only the first statement
+/// was asked: the cell stayed, hidden for good, and publishing the sandbox
+/// failed for good.) Where a statement on the way may leave the cell to
+/// what is stored, it stays; the model change goes through either way.
+#[test]
+fn a_cell_a_rule_takes_past_a_continue_is_dropped_for_good() {
+    for (rule, kept) in [
+        ("['w'] = N: IF(['v'] = 1, CONTINUE, 5); ['w'] = N: ['v'] + 100;", 0),
+        ("['w'] = N: IF(['v'] = 1, CONTINUE, 5); ['w'] = N: IF(['v'] = 1, STET, 7);", 1),
+    ] {
+        let db = boxed();
+        inside(&db, &["a", "w"], 10.0);
+        rules(&db, "C", rule);
+        db.execute(vec![add("A", "", "d", ElementType::Numeric)]).unwrap();
+        assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), kept, "{rule}");
+        db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
+        let check = |db: &Db| {
+            assert_eq!(shown(db, &["a", "w"]), if kept == 1 { 10.0 } else { 0.0 }, "{rule}");
+            assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), kept, "{rule}");
+        };
+        check(&db);
+        check(&db.reopen());
+    }
+}

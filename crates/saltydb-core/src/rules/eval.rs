@@ -518,13 +518,37 @@ pub fn applies(
     Ok(false)
 }
 
-/// Whether a rule gives the cell its value whatever the data: the first
-/// statement for it holds every cell of its area (no `STET` or `CONTINUE`
-/// in it). Where that statement may leave the cell to what is stored, the
-/// answer depends on the data (see [`applies`]): `false`.
+/// Whether a rule gives the cell its value whatever the data: a statement
+/// for it that holds every cell of its area (no `STET` or `CONTINUE` in
+/// it) is reached whatever the data, the statements before it passing the
+/// cell on only to the next (`CONTINUE`, no `STET`). Where one may leave
+/// the cell to what is stored, the answer depends on the data (see
+/// [`applies`]): `false`. Asked of the rules and the dimensions alone.
 pub fn always_applies(cube: &Cube, compiled: &Compiled, dims: &[Arc<Dimension>], coords: &[ElementId]) -> bool {
     let kind = kind_of(cube, dims, coords);
-    compiled.matching(coords).find(|s| qualifier_applies(&s.qualifier, kind)).is_some_and(|s| !s.passes)
+    for s in compiled.matching(coords).filter(|s| qualifier_applies(&s.qualifier, kind)) {
+        if !s.passes {
+            return true;
+        }
+        if may_stet(&s.expr) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether an expression may leave a cell to what is stored: a `STET`
+/// anywhere in it, or a sum of children (a cell none of whose named
+/// dimensions has children there is left to them).
+fn may_stet(e: &CExpr) -> bool {
+    match e {
+        CExpr::Stet | CExpr::ConsolidateChildren(_) => true,
+        CExpr::Continue | CExpr::Num(_) | CExpr::Str(_) | CExpr::Cell(..) | CExpr::DimElem(_) => false,
+        CExpr::Neg(a) | CExpr::Not(a) | CExpr::PerElement(_, _, a) => may_stet(a),
+        CExpr::Bin(_, a, b) => may_stet(a) || may_stet(b),
+        CExpr::Db(cube, args) => may_stet(cube) || args.iter().any(may_stet),
+        CExpr::Call(_, args) | CExpr::Consolidated(_, args) => args.iter().any(may_stet),
+    }
 }
 
 /// What a statement leaves a cell to: `Continue`, `Stet`, or a value (any
