@@ -720,12 +720,12 @@ if the rule calculated it before the publish, and the cell keeps the base's valu
 the sandbox, its condition cleared there, showed the value written.) The reply
 is `204` either way; how many cells of each cube were left out, with the first of them, goes
 to the server's log (`INFO`). A merge leaves out the same cells, decided as it writes into
-the other sandbox. On a cluster the cells are decided on the node that takes the request, on its copy of
-the data as it sends the publish on, not with other writers held off: a cell that a rule comes
-to calculate before that node checks the writes is left out (the publish is worked out again);
-one that a rule comes to calculate a moment later is written under the rule (the base shows
-the rule's value, and the value published once the rule lets go of the cell); and a cell whose
-rule lets go of it in that moment stays left out.
+the other sandbox. On a cluster the cells are worked out on the node that takes the request, on its copy
+of the data as it sends the publish on, and the decision is exact at the prepare: the leader of
+each shard checks the writes as it takes them, as it checks any write, and a cell that a rule
+has come to calculate by then refuses them; nothing is written, and the publish is worked out
+again and leaves the cell out (up to 16 times). A cell whose rule lets go of it in that moment
+stays left out.
 
 The changed cells one user's sandboxes in a database hold together are limited by
 `Server.MaxSandboxCellsPerUser` (20,000,000 by default, about 0.7 GB; see

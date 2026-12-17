@@ -1851,3 +1851,87 @@ fn a_cell_a_rule_calculates_is_refused_beside_a_model_change_on_a_cluster_too() 
     );
     assert_eq!(seen, (0.0, false));
 }
+
+/// `meanwhile` run once by this thread's next two-phase commit, after the
+/// node that sends it has checked its writes and before the shards prepare
+/// them.
+fn before_prepare(meanwhile: impl FnOnce(&Database) + 'static) {
+    twophase::BEFORE_PREPARE.with(|h| *h.borrow_mut() = Some(Box::new(meanwhile)));
+}
+
+/// A lock on cube Sales for bob (`None`: taken off).
+fn lock_sales(owner: Option<&str>) -> Op {
+    Op::SetLock { target: LockTarget::Cube("Sales".into()), owner: owner.map(String::from) }
+}
+
+/// North's Units at 7 beside a model change: a commit in two phases.
+fn seven_beside_a_change(db: &Database) -> Result<u64> {
+    let t = db.begin();
+    let coords = at(&t, "Sales", &["North", "Units"]);
+    drop(t);
+    let write =
+        Op::WriteCells { cube: "Sales".into(), cells: vec![CellWrite { coords, value: CellValue::Number(7.0) }] };
+    db.execute(vec![write, Op::CreateDimension { name: "Year".into() }])
+}
+
+/// A rule that comes to calculate a cell between the check of the node
+/// that sends a two-phase commit and the prepare of the cell's shard: the
+/// shard refuses the prepare, and nothing of the transaction is committed.
+/// (Only the sending node asked: the value was written under the rule,
+/// and showed once the rule let go of the cell.)
+#[test]
+fn a_cell_a_rule_comes_to_calculate_before_its_shard_prepares_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    flagged(&db);
+    before_prepare(|db| flag(db, "North", 1.0));
+    let refused = seven_beside_a_change(&db);
+    assert!(matches!(refused, Err(Error::RuleApplies(_))), "{refused:?}");
+    assert_eq!(db.prepared_transactions(), 0);
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+    assert_eq!((units(&db, "North"), db.model().dimension("Year").is_ok()), (0.0, false));
+}
+
+/// A publish whose cell a rule comes to calculate between the sending
+/// node's check and the shard's prepare: refused at the prepare, worked
+/// out again, and the cell is left out. (It was written under the rule.)
+#[test]
+fn a_publish_leaves_out_a_cell_a_rule_comes_to_calculate_before_its_shard_prepares() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    flagged(&db);
+    into_s(&db, "North", 5.0);
+    into_s(&db, "South", 6.0);
+    before_prepare(|db| flag(db, "North", 1.0));
+    db.execute(vec![publish_s()]).unwrap();
+    assert_eq!(inside(&db), Some(Vec::new()));
+    assert_eq!((units(&db, "North"), units(&db, "South")), (100.0, 6.0));
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+    assert_eq!(units(&db, "North"), 0.0);
+}
+
+/// A lock set on a cube between the sending node's check and the shard's
+/// prepare refuses a two-phase write of it, and a publish whole (the
+/// sandbox keeps its cells), as a lock refuses a write on one node.
+#[test]
+fn a_lock_set_before_the_shard_prepares_refuses_the_write_and_the_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    before_prepare(|db| {
+        db.execute(vec![lock_sales(Some("bob"))]).unwrap();
+    });
+    let refused = seven_beside_a_change(&db);
+    assert!(matches!(refused, Err(Error::AccessDenied { .. })), "{refused:?}");
+    db.execute(vec![lock_sales(None)]).unwrap();
+    assert_eq!((units(&db, "North"), db.model().dimension("Year").is_ok()), (0.0, false));
+    into_s(&db, "North", 5.0);
+    before_prepare(|db| {
+        db.execute(vec![lock_sales(Some("bob"))]).unwrap();
+    });
+    let refused = db.execute(vec![publish_s()]);
+    assert!(matches!(refused, Err(Error::AccessDenied { .. })), "{refused:?}");
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
+    db.execute(vec![lock_sales(None)]).unwrap();
+    db.execute(vec![publish_s()]).unwrap();
+    assert_eq!((units(&db, "North"), db.prepared_transactions()), (5.0, 0));
+}

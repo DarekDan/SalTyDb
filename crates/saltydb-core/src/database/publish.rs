@@ -4,14 +4,18 @@
 use super::*;
 
 impl Database {
-    /// `ops`, which hold a publish, on a cluster (it comes to its discard
-    /// too: not cells alone), worked out on this node's model as it is
-    /// sent. A cell a rule came to calculate before the writes were checked
+    /// `ops` on a cluster (see `execute_clustered`). A publish among them
+    /// (it comes to its discard too: not cells alone) is worked out on this
+    /// node's model as it is sent. A cell a rule came to calculate before
+    /// the writes were checked, here or as a shard's leader prepared them,
     /// refuses them (see `commit_two_phase`): worked out again, on the
     /// model as it is then.
-    pub(super) fn execute_publish_clustered(&self, ops: Vec<Op>, cells_only: bool, catalog: bool) -> Result<u64> {
+    pub(super) fn execute_on_cluster(&self, ops: Vec<Op>, cells_only: bool, catalog: bool) -> Result<u64> {
+        if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
+            return self.execute_clustered(ops, cells_only, catalog);
+        }
         for attempt in 0.. {
-            let (resolved, left) = publish_resolved(&self.model(), ops.clone())?;
+            let (resolved, left) = self.routed(|| publish_resolved(&self.model(), ops.clone()))?;
             #[cfg(test)]
             if let Some(meanwhile) = transaction::PUBLISH_RESOLVED.with(|h| h.borrow_mut().take()) {
                 meanwhile(self);
@@ -35,12 +39,11 @@ impl Database {
 /// [`Op::PublishSandbox`]), and the lines that say what it left out. On
 /// a cluster the cells a rule calculates are decided on this node's model
 /// as the publish is sent, not under a hold of the groups. A cell a rule
-/// came to calculate before the writes are checked on this node refuses
-/// them (`execute` then works the publish out again; a transaction's
-/// publish fails whole, as a write of the cell does); one a rule comes to
-/// calculate after that is written under the rule (its value shows once
-/// the rule lets go of it), and one whose rule stopped meanwhile stays
-/// left out.
+/// has come to calculate by the time this node checks the writes, or by
+/// the time its shard's leader prepares them (`Database::validate_prepared`),
+/// refuses them (`execute` then works the publish out again; a
+/// transaction's publish fails whole, as a write of the cell does). A cell
+/// whose rule stopped meanwhile stays left out.
 pub(super) fn publish_resolved(model: &Model, ops: Vec<Op>) -> Result<(Vec<Op>, Vec<String>)> {
     if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
         return Ok((ops, Vec::new()));

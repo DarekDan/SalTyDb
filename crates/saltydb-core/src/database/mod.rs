@@ -1018,10 +1018,7 @@ impl Database {
             _ => false,
         });
         if let Some(role) = self.config.sharding.role.clone() {
-            if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
-                return self.execute_clustered(ops, cells_only, role.catalog);
-            }
-            return self.execute_publish_clustered(ops, cells_only, role.catalog);
+            return self.execute_on_cluster(ops, cells_only, role.catalog);
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops);
@@ -1153,6 +1150,8 @@ impl Database {
                             self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
                     }
+                    // (Once no other owner holds them: see `validate_prepared`.)
+                    self.validate_prepared(&model, shard, writes)?;
                 }
                 op if twophase::is_tx_op(op) => {
                     self.prepare_tx_op(op)?;

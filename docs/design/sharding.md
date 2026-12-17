@@ -387,10 +387,12 @@ a sandbox on a node without the cube's cells is sent to the leader the same way.
 changed cells and empties the sandbox in one transaction across the catalog and the shards. The
 node that takes the publish works it out first, on its model, into the cell writes and the
 discard it comes to (the cells a rule calculates left out: `Op::PublishSandbox`); those are
-what the groups take and every node applies, so no node decides the rules' cells again. It
-decides on its own copy of the data, not under a hold of the groups: the writes are checked on
-that copy as the two-phase commit sends them (a rule's cell refuses them, and the publish is
-worked out again), and a rule that comes to calculate a cell after that finds it written.
+what the groups take and every node applies, so no node decides the rules' cells again. The
+decision is exact at the prepare: the leader of each shard checks the writes as it takes the
+prepare, as it checks a write of the shard (a cell a rule has come to calculate since the
+publish was worked out refuses them, the transaction is aborted everywhere, and the publish is
+worked out again, up to 16 times), and the replicas and the commit apply what the leader took
+without asking again.
 
 On a single node a write into a sandbox does not change the model: it holds the database's gate
 shared and the sandbox's own lock, is logged to the catalog log and goes into the sandbox in

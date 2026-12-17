@@ -337,7 +337,7 @@ impl Transaction<'_> {
         // `Database::publish_resolved`).
         let ops = match self.db.config.sharding.role.is_some() {
             true => {
-                let (ops, left_out) = super::publish_resolved(&self.model, ops)?;
+                let (ops, left_out) = self.db.routed(|| super::publish_resolved(&self.model, ops))?;
                 super::report_left_out(left_out);
                 ops
             }

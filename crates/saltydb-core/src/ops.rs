@@ -929,9 +929,11 @@ pub enum Op {
     ///
     /// Worked out into those writes and that discard as it commits, under
     /// the commit's hold on the database (on a cluster: on the model of the
-    /// node that sends it, as it is sent): what is logged, replayed and
-    /// applied by every node is the cells that were written. Never stored
-    /// as itself (it cannot be serialized).
+    /// node that sends it, as it is sent; each shard's leader refuses the
+    /// writes of a cell a rule has come to calculate since, as it prepares
+    /// them, and the publish is worked out again): what is logged, replayed
+    /// and applied by every node is the cells that were written. Never
+    /// stored as itself (it cannot be serialized).
     #[serde(skip)]
     PublishSandbox {
         owner: String,
