@@ -8,11 +8,13 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
 
 ## Tier 1: High-Impact Algorithmic & Quadratic Hotspots
 
-- [ ] **1. Eliminate quadratic `O(updates * page_size)` grid reconstruction in multi-cell `Cellsets` updates**
-  - **Files:** `crates/saltydb-server/src/mdx.rs`, `crates/saltydb-server/src/rest/writes.rs`
+- [x] **1. Eliminate quadratic `O(updates * page_size)` grid reconstruction in multi-cell `Cellsets` updates**
+  - **Files:** `crates/saltydb-server/src/mdx.rs`, `crates/saltydb-core/src/spread.rs`
   - **Problem:** `update_cellset_as` calls `grid_page(cs, &cells, ordinal)` per updated cell inside the batch loop, materializing `cells.get(i)` across the entire 2D page (`cols * rows`) for every cell in `PATCH Cellsets('id')/Cells` or `Update`, even for plain numeric/string writes that do not perform directional spreading.
-  - **Fix:** Fast-path plain numeric/string writes directly via `cells.coords(ordinal)` without constructing a `Grid`, and lazily build/cache `grid_page` per 2D page index only when a directional spread command is actually encountered.
-  - **Metrics:** _Pending_
+  - **Fix:** Fast-path non-directional writes directly via `cells.view(ordinal)` + `cells.coords(ordinal)` without constructing a `Grid`, hoist `SpreadSource` and `ElementFilter` construction outside the batch loop, and lazily build/cache `build_grid_page` per 2D page index using deduplicated `Tuples::members()` when a directional spread command is actually encountered.
+  - **Metrics:**
+    - `PATCH Cellsets('id')/Cells` (1,000 numeric updates on 50,000-cell grid): **1,957.18 ms → 1.10 ms** (**1,779× faster**)
+    - `PATCH Cellsets('id')/Cells` (20 directional spreads `R>10` on 50,000-cell grid): **40.26 ms → 2.05 ms** (**19.6× faster**)
 
 - [ ] **2. Fast-path OData `$filter` and `$orderby` on `Node::Cell` without 14-property `serde_json::Map` materialization**
   - **Files:** `crates/saltydb-server/src/filter.rs`, `crates/saltydb-server/src/rest/graph.rs`

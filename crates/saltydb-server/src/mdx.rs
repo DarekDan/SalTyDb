@@ -384,11 +384,26 @@ fn update_cellset_as(
         }
         let cells = cs.cells.read();
         let db = &*db;
+        let spread_src: Option<Box<dyn saltydb_core::spread::SpreadSource + '_>> = set.map(|(other, target_model, _)| {
+            let src: Box<dyn saltydb_core::spread::SpreadSource + '_> = match other {
+                None => crate::rest::spread_source(db, target_model),
+                Some(o) => Box::new(saltydb_core::DatabaseSource { db: o, model: target_model }),
+            };
+            src
+        });
+        let principal = crate::rest::principal();
+        let picklist_filter = picklists.then(|| {
+            let (_, target_model, _) = set.expect("picklists implies target");
+            saltydb_core::security::ElementFilter::new(target_model, &principal)
+        });
+        let mut axis_consolidated: Option<(Vec<bool>, Vec<bool>)> = None;
+        let mut cached_page: Option<(usize, saltydb_core::spread::Grid)> = None;
         let mut each = |event: crate::rest::ListEvent| -> R<()> {
-            let (other, target_model, target_cube) = match &target {
+            let (_, target_model, target_cube) = match &target {
                 Ok(set) => set,
                 Err(e) => return Err(e.clone()),
             };
+            let src = spread_src.as_deref().expect("target is Ok");
             // (A list begins: a key given twice counts the last time.)
             let Some(u) = event else {
                 writes.clear();
@@ -398,12 +413,12 @@ fn update_cellset_as(
             let Some(ordinal) = u.get("Ordinal").and_then(Value::as_u64).map(|o| o as usize) else {
                 return Err(bad_request("CellsetCell \"Ordinal\" property must be specified. Failed to update cell."));
             };
-            let Some(cell) = cells.get(ordinal) else {
+            let Some(view) = cells.view(ordinal) else {
                 return Err(code("90", "The value is not valid for this cell."));
             };
-            if cell.coords.is_none() {
+            let Some(cell_coords) = cells.coords(ordinal) else {
                 return Err(bad_request("A rule calculates this cell: it cannot be written."));
-            }
+            };
             if u.get("Value").is_none() {
                 return Err(bad_request(
                     "Missing properties within Updates parameter. The CellsetUpdate complex type requires at least Ordinal and Value properties.",
@@ -411,7 +426,7 @@ fn update_cellset_as(
             }
             let value = json_to_cell_value(u.get("Value"))?;
             // Consolidated cells only accept spreading commands.
-            if cell.consolidated
+            if view.consolidated
                 && !matches!(&value, saltydb_core::CellValue::String(s) if !s.trim().is_empty() && s.trim().parse::<f64>().is_err())
             {
                 return Err(code(
@@ -419,31 +434,48 @@ fn update_cellset_as(
                     "The cell is a consolidation: write to its leaves, or spread a value over them.",
                 ));
             }
-            let (grid, origin) = grid_page(cs, &cells, ordinal);
-            let src: Box<dyn saltydb_core::spread::SpreadSource> = match other {
-                None => crate::rest::spread_source(db, target_model),
-                Some(o) => Box::new(saltydb_core::DatabaseSource { db: o, model: target_model }),
+            let is_string_cell = matches!(view.value, crate::cellset::ValueView::String(_)) && !view.consolidated;
+            let e = if saltydb_core::spread::needs_grid(is_string_cell, &value) {
+                let (cols_c, rows_c) = axis_consolidated.get_or_insert_with(|| page_consolidated(cs));
+                let cols = cols_c.len().max(1);
+                let page_len = cols * rows_c.len().max(1);
+                let page_start = ordinal / page_len * page_len;
+                if cached_page.as_ref().is_none_or(|(s, _)| *s != page_start) {
+                    let grid = build_grid_page(&cells, cols_c, rows_c, page_start, page_len);
+                    cached_page = Some((page_start, grid));
+                }
+                let (_, grid) = cached_page.as_ref().expect("cached above");
+                saltydb_core::spread::expand_grid(
+                    target_model,
+                    src,
+                    target_cube,
+                    grid,
+                    ordinal - page_start,
+                    value,
+                    holds.as_deref(),
+                )
+                .map_err(spread_error)?
+            } else if view.calculated {
+                return Err(spread_error(Error::TypeMismatch("The values could not be spread over the cells.".into())));
+            } else {
+                saltydb_core::spread::expand(
+                    target_model,
+                    src,
+                    target_cube,
+                    cell_coords.to_vec(),
+                    value,
+                    holds.as_deref(),
+                )
+                .map_err(spread_error)?
             };
-            let e = saltydb_core::spread::expand_grid(
-                target_model,
-                &*src,
-                target_cube,
-                &grid,
-                origin,
-                value,
-                holds.as_deref(),
-            )
-            .map_err(spread_error)?;
             if let [w] = e.writes.as_slice() {
-                let own = cell.coords.as_ref().is_some_and(|c| **c == *w.coords);
-                let principal = crate::rest::principal();
-                let filter = saltydb_core::security::ElementFilter::new(target_model, &principal);
-                if picklists
-                    && own
-                    && saltydb_core::picklist::refuses(target_model, target_cube, &w.coords, &w.value, &filter)
-                {
-                    // (The reference server's text, as it is: no sentence.)
-                    return Err(Reply::error(400, "278", "ValueNotInPickList"));
+                if let Some(filter) = &picklist_filter {
+                    if *cell_coords == *w.coords
+                        && saltydb_core::picklist::refuses(target_model, target_cube, &w.coords, &w.value, filter)
+                    {
+                        // (The reference server's text, as it is: no sentence.)
+                        return Err(Reply::error(400, "278", "ValueNotInPickList"));
+                    }
                 }
             }
             writes.extend(e.writes);
@@ -543,37 +575,58 @@ pub(crate) fn apply_cell_security(model: &saltydb_core::Model, result: &mut salt
     }
 }
 
-/// The page (axes 0 and 1) of a cellset holding `ordinal`, as a spreading grid.
-fn grid_page(cs: &Cellset, cells: &crate::cellset::Cells, ordinal: usize) -> (saltydb_core::spread::Grid, usize) {
+/// Per-tuple consolidation flags for axes 0 and 1 of a cellset.
+fn page_consolidated(cs: &Cellset) -> (Vec<bool>, Vec<bool>) {
     let consolidated = |axis: Option<&std::sync::Arc<saltydb_core::mdx::AxisResult>>| -> Vec<bool> {
         match axis {
             None => vec![false],
-            Some(a) => a
-                .tuples
-                .iter()
-                .map(|t| t.iter().any(|m| m.element.is_some_and(|e| !m.dimension.element_type(e).is_leaf())))
-                .collect(),
+            Some(a) => {
+                let member_cons: Vec<bool> = a
+                    .tuples
+                    .members()
+                    .iter()
+                    .map(|m| m.element.is_some_and(|e| !m.dimension.element_type(e).is_leaf()))
+                    .collect();
+                let (width, len, mut places) = a.tuples.places();
+                (0..len)
+                    .map(|_| {
+                        let mut any = false;
+                        for _ in 0..width {
+                            if let Some((m, _, _)) = places.next() {
+                                any |= member_cons[m as usize];
+                            }
+                        }
+                        any
+                    })
+                    .collect()
+            }
         }
     };
-    let cols_c = consolidated(cs.axes.first());
-    let rows_c = consolidated(cs.axes.get(1));
+    (consolidated(cs.axes.first()), consolidated(cs.axes.get(1)))
+}
+
+/// The page (axes 0 and 1) starting at `start` of a cellset, as a spreading grid.
+fn build_grid_page(
+    cells: &crate::cellset::Cells,
+    cols_c: &[bool],
+    rows_c: &[bool],
+    start: usize,
+    page_len: usize,
+) -> saltydb_core::spread::Grid {
     let cols = cols_c.len().max(1);
-    let rows = rows_c.len().max(1);
-    let page = cols * rows;
-    let start = ordinal / page * page;
-    let end = (start + page).min(cells.len());
+    let end = (start + page_len).min(cells.len());
     let grid_cells = (start..end)
         .map(|i| {
-            let c = cells.get(i).expect("a cell of the page");
+            let v = cells.view(i).expect("a cell of the page");
             let local = i - start;
             saltydb_core::spread::GridCell {
-                coords: if c.calculated { None } else { c.coords.as_ref().map(|c| c.to_vec()) },
-                consolidated: c.consolidated,
-                string: matches!(c.value, saltydb_core::CellValue::String(_)) && !c.consolidated,
+                coords: if v.calculated { None } else { cells.coords(i).map(|c| c.to_vec()) },
+                consolidated: v.consolidated,
+                string: matches!(v.value, crate::cellset::ValueView::String(_)) && !v.consolidated,
                 col_consolidated: cols_c.get(local % cols).copied().unwrap_or(false),
                 row_consolidated: rows_c.get(local / cols).copied().unwrap_or(false),
             }
         })
         .collect();
-    (saltydb_core::spread::Grid { cols, cells: grid_cells }, ordinal - start)
+    saltydb_core::spread::Grid { cols, cells: grid_cells }
 }

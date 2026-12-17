@@ -633,6 +633,17 @@ pub fn expand_with(
     Ok(Expansion::writes(ctx.consolidated(&coords, spread)?))
 }
 
+/// Whether `value` written to a non-string cell parses as a directional
+/// spreading command (so the cellset's 2D page grid is required).
+pub fn needs_grid(cell_is_string: bool, value: &CellValue) -> bool {
+    match value {
+        CellValue::String(t) if !cell_is_string && !t.trim().is_empty() && !t.contains(',') => {
+            matches!(parse(t), Some(Ok(c)) if c.dirs.any())
+        }
+        _ => false,
+    }
+}
+
 /// Expands a value written to a cellset cell (`origin` indexes `grid.cells`).
 /// Commands with directions spread over the range; anything else behaves like
 /// [`expand`].
