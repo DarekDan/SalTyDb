@@ -1583,7 +1583,7 @@ enum PieceOut<'a> {
         revision: u64,
     },
     /// Cells of the sandbox before, in a cube.
-    SandboxCells(&'a str, &'a [&'a crate::ops::CellWrite]),
+    SandboxCells(&'a str, &'a [crate::ops::CellWrite]),
     PrivateViews(&'a (String, String, Vec<crate::view::View>)),
     PrivateSubsets(&'a (String, String, String, Vec<crate::dimension::Subset>)),
     Holds(&'a (String, String, crate::spread::Holds)),
@@ -1720,7 +1720,7 @@ impl Assembling {
                 let (sandbox, _) =
                     self.sandbox.as_mut().ok_or_else(|| Error::Stored("image: cells before their sandbox".into()))?;
                 // (An image holds each cell of a sandbox's cube once.)
-                sandbox.write_distinct(&cube, cells);
+                sandbox.write_kept(&cube, cells);
             }
             Piece::PrivateViews(views) => self.data.private_views.push(views),
             Piece::PrivateSubsets(subsets) => self.data.private_subsets.push(subsets),

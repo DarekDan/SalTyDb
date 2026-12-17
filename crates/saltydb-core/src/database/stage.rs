@@ -734,25 +734,25 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
     Ok(())
 }
 
-/// Checks a write into a sandbox against a model; the cube's name as the
-/// model has it.
+/// Checks a write into a sandbox against a model: the cube, and the cells
+/// as they are kept.
 pub(super) fn check_sandbox_write(
     model: &Model,
     owner: &str,
     name: &str,
     cube: &str,
     cells: &[CellWrite],
-) -> Result<String> {
+) -> Result<(Arc<Cube>, Writes)> {
     let c = model.cube(cube)?;
     if c.attribute_dimension().is_some() || c.name().starts_with('}') {
         return Err(Error::invalid("a sandbox holds changes to data cubes only"));
     }
     // What the base data would refuse, the sandbox refuses.
-    validate_writes(model, cube, cells, false)?;
+    let checked = validate_writes(model, cube, cells, false)?;
     if !model.sandboxes.contains_key(&(NameKey::new(owner), NameKey::new(name))) {
         return Err(Error::not_found("Sandbox", name.to_string()));
     }
-    Ok(c.name().to_string())
+    Ok(checked)
 }
 
 /// Whether staging an operation copies what was written into a sandbox
@@ -813,9 +813,16 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 .ok_or_else(|| Error::not_found("Sandbox", name.clone()))?;
         }
         Op::SandboxWrite { owner, name, cube, cells } => {
-            let cube = check_sandbox_write(model, owner, name, cube, cells)?;
-            let s = model.sandboxes.get_mut(&(NameKey::new(owner), NameKey::new(name))).expect("checked above");
-            Arc::make_mut(s).write(&cube, cells.clone());
+            let (cube, writes) = check_sandbox_write(model, owner, name, cube, cells)?;
+            let key = (NameKey::new(owner), NameKey::new(name));
+            let target = &model.sandboxes[&key];
+            let held = crate::sandbox::held_cells(model, owner);
+            let adding = target.new_cells(cube.name(), &writes, crate::sandbox::room(model, held));
+            crate::sandbox::check_share(model, owner, held, adding)?;
+            // (Taken out while it is written: the model is read meanwhile.)
+            let mut s = std::mem::take(model.sandboxes.get_mut(&key).expect("checked above"));
+            Arc::make_mut(&mut s).write(model, &cube, &writes);
+            model.sandboxes[&key] = s;
         }
         Op::DiscardSandbox { owner, name, at_revision } => {
             let s = model
@@ -850,6 +857,8 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
             if model.sandboxes.contains_key(&key) {
                 return Err(Error::exists("Sandbox", to_name.clone()));
             }
+            let held = crate::sandbox::held_cells(model, to_owner);
+            crate::sandbox::check_share(model, to_owner, held, source.changed_cells())?;
             model.sandboxes.insert(key, Arc::new(source.copy_for(to_owner, to_name)));
         }
         Op::CreatePrivateView { user, cube, view } => {
@@ -1779,23 +1788,6 @@ pub(super) struct LastWrite {
 /// transaction or a sandbox).
 pub(crate) fn scratch_generation() -> u64 {
     SCRATCH_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Applies the cells of a sandbox that still fit the cube to an overlay
-/// over it. A cell that no longer fits (its element is gone, a rule now
-/// calculates it) is left out.
-pub(crate) fn apply_valid_writes(model: &Model, base: &Cube, overlay: &Cube, cells: &[CellWrite]) {
-    let now = now_ms();
-    match validate_writes(model, base.name(), cells, false) {
-        Ok((_, writes)) => overlay.apply_writes(&writes, now),
-        Err(_) => {
-            for cell in cells {
-                if let Ok((_, writes)) = validate_writes(model, base.name(), std::slice::from_ref(cell), false) {
-                    overlay.apply_writes(&writes, now);
-                }
-            }
-        }
-    }
 }
 
 /// Validates cell writes (`add`: increments, which numeric leaf cells take).

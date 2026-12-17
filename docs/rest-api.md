@@ -694,11 +694,24 @@ the base data.
 | `POST Sandboxes('s')/saltydb.Share` | `{"Users": ["u1", ...]}`: the users who read and write the sandbox with its owner (an empty list ends the sharing). They see it in `Sandboxes` and name it as the owner does |
 | `POST Sandboxes('s')/saltydb.CopyTo` | `{"User": "u", "Name": "n"?}`: a copy of the sandbox for another user (or for oneself under another name); the copy goes its own way |
 
-A user's own sandbox takes precedence over a shared one of the same name. A changed cell
-whose element was deleted since is dropped: the sandbox does not show it and does not publish
-it. A changed cell that a rule calculates since is not shown either, and publishing fails as
-a whole (nothing is written) while the sandbox holds one. Deleting a cube drops its changes
-from every sandbox; deleting a user drops their sandboxes.
+A user's own sandbox takes precedence over a shared one of the same name. A sandbox keeps each
+changed cell once, packed (about 36 bytes a cell of a cube of three dimensions), and the reads
+through it share them. A changed cell that no longer fits its cube once a model change is
+made (its element was deleted or became a consolidation, a rule now calculates it whatever
+the data) is dropped from the sandbox for good: it is not shown or published, and it does not
+come back when the rule or the consolidation is taken away again. A cell that a rule
+calculates only while a condition holds (a statement with `STET`, or with `CONTINUE` where no statement after it calculates the cell whatever the data) stays: while
+the rule calculates it a read shows the rule's value, and publishing fails as a whole. A cell whose element is locked stays in the
+sandbox and is not shown while the lock lasts. Deleting a cube drops its changes from every
+sandbox; deleting a user drops their sandboxes.
+
+The changed cells one user's sandboxes in a database hold together are limited by
+`Server.MaxSandboxCellsPerUser` (20,000,000 by default, about 0.7 GB; see
+[configuration](configuration.md#server)): a write into a sandbox, a merge into it or a copy for
+the user that would pass it is refused (`500`, code 88) and changes nothing. The cells of a
+sandbox count for its owner, whoever writes them into it; a cell written twice counts once.
+Publishing, discarding or deleting a sandbox gives its cells back at once, as does a model
+change that drops cells. Databases without security (`Mode` `None`) have no such limit.
 
 On a cluster a sandbox is known to every node (it is part of the catalog). A query through a
 sandbox may be sent to any node: it runs where the cube's cells are, with the sandbox as the

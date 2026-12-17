@@ -31,6 +31,13 @@ pub struct DatabaseConfig {
     /// from a file).
     #[serde(skip)]
     pub host: HostSettings,
+    /// The most changed cells the sandboxes of one user hold together; a
+    /// write into a sandbox that would pass it is refused. Set by the
+    /// program hosting the database (the server's
+    /// `Server.MaxSandboxCellsPerUser`, for databases with security), never
+    /// read from a file. 0: no limit.
+    #[serde(skip)]
+    pub max_sandbox_cells_per_user: usize,
 }
 
 impl Default for DatabaseConfig {
@@ -43,6 +50,7 @@ impl Default for DatabaseConfig {
             security: PasswordRules::default(),
             processes: ProcessConfig::default(),
             host: HostSettings::default(),
+            max_sandbox_cells_per_user: 0,
         }
     }
 }

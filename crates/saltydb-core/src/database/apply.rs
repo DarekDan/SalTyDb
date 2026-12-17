@@ -29,9 +29,24 @@ impl Database {
         if lsn <= self.wal.last_lsn() {
             return Ok(Ok(lsn)); // already applied (restart replay)
         }
+        // Writes into sandboxes alone: checked, then written into the
+        // sandboxes in place, as on one node (see `execute_sandbox_writes`).
+        // Staged on a copy of the model, each copied every cell its sandbox
+        // held of the cube (a sandbox of a million cells: 12 ms a write of
+        // one cell, on every node, with the gate held alone).
+        if !ops.is_empty() && ops.iter().all(|o| matches!(o, Op::SandboxWrite { .. })) {
+            let outcome = self.apply_sandbox_writes(lsn, timestamp_us, ops);
+            drop(gate);
+            self.notify_catalog();
+            return outcome;
+        }
         let cache_limit = self.config.engine.consolidation_cache_entries.max(1);
         let ts = timestamp_us / 1000;
         let mut model = (*self.model()).clone();
+        // (The changed cells a user's sandboxes may hold were counted where
+        // the entry was proposed: every node applies it, whatever its own
+        // setting says. See `sandbox::check_shares`.)
+        model.sandbox_cells_per_user = 0;
         let mut effects = Vec::new();
         // Logged as staged: a transaction's operation sent with what its
         // ids meant, with its addresses followed (see `Op::Addressed`).
@@ -85,6 +100,53 @@ impl Database {
         drop(gate);
         self.notify_catalog();
         Ok(outcome)
+    }
+
+    /// [`Self::apply_catalog_entry`] of an entry of writes into sandboxes
+    /// alone (the gate held alone): each checked against the model as it
+    /// is, then all written into their sandboxes in place, or none (an
+    /// empty record) where one is refused.
+    fn apply_sandbox_writes(&self, lsn: u64, timestamp_us: u64, ops: &[Op]) -> Result<Result<u64>> {
+        let model = self.model();
+        let mut checked = Vec::with_capacity(ops.len());
+        let mut refused = None;
+        for op in ops {
+            let Op::SandboxWrite { owner, name, cube, cells } = op else { unreachable!("writes into sandboxes only") };
+            match stage::check_sandbox_write(&model, owner, name, cube, cells) {
+                Ok(c) => checked.push(((NameKey::new(owner), NameKey::new(name)), c)),
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            }
+        }
+        self.wal.append_record(&LogRecord {
+            lsn,
+            timestamp_us,
+            ops: if refused.is_some() { Vec::new() } else { ops.to_vec() },
+            catalog_lsn: 0,
+            user: None,
+            users: Vec::new(),
+            depends: None,
+        })?;
+        if let Some(e) = refused {
+            return Ok(Err(e));
+        }
+        // Every sandbox written is held until all are written, as on one
+        // node: a reader sees the entry whole or not at all. (In name order,
+        // as `execute_sandbox_writes` takes them.)
+        let mut keys: Vec<&(NameKey, NameKey)> = checked.iter().map(|(k, _)| k).collect();
+        keys.sort();
+        keys.dedup();
+        let mut writers: Vec<_> =
+            keys.iter().map(|k| model.sandboxes.get(*k).expect("checked above").writer()).collect();
+        for (key, (cube, writes)) in &checked {
+            let at = keys.iter().position(|k| *k == key).expect("held above");
+            writers[at].write(&model, cube, writes);
+        }
+        drop(writers);
+        self.sandbox_writes.fetch_add(1, Ordering::AcqRel);
+        Ok(Ok(lsn))
     }
 
     /// Applies committed shard-group entry `lsn` (shard LSN = log index).

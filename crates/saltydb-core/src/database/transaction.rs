@@ -462,12 +462,32 @@ impl Transaction<'_> {
                 self.effects = so_far;
                 self.keep_effects = true;
             }
-            let mut scratch = self.model.clone();
-            for op in &ops {
-                stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
+            if ops.iter().all(|o| matches!(o, Op::SandboxWrite { .. })) {
+                // Writes into sandboxes only: checked whole first, then
+                // staged on the model in place (none is staged if one
+                // fails). On a copy of the model every write copied the
+                // cells the sandbox held of the cube (a sandbox of a
+                // million cells: 12 ms a write of one cell); in place they
+                // are copied once, at the transaction's first write. (What
+                // reads were given of the model is let go of first: the
+                // sandbox is then the model's alone.)
+                *self.read_model.lock() = None;
+                for op in &ops {
+                    let Op::SandboxWrite { owner, name, cube, cells } = op else { unreachable!("checked above") };
+                    stage::check_sandbox_write(&self.model, owner, name, cube, cells)?;
+                }
+                crate::sandbox::check_shares(&self.model, &ops)?;
+                for op in &ops {
+                    stage(&mut self.model, op, &mut effects, cache_limit, self.now)?;
+                }
+            } else {
+                let mut scratch = self.model.clone();
+                for op in &ops {
+                    stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
+                }
+                self.model = scratch;
+                *self.read_model.lock() = None;
             }
-            self.model = scratch;
-            *self.read_model.lock() = None;
         }
         Effect::gather_purges(&mut effects);
         self.apply_private(&effects);

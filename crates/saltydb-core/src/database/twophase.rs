@@ -552,6 +552,8 @@ impl Database {
         let ts = timestamp_us / 1000;
         let current = self.model();
         let mut model = (*current).clone();
+        // (Counted where it was proposed: see `apply_catalog_entry`.)
+        model.sandbox_cells_per_user = 0;
         let mut effects = Vec::new();
         let log = self.shards.log(shard)?;
         let catalog_lsn = self.wal.last_lsn();

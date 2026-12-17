@@ -181,3 +181,51 @@ fn a_sandbox_survives_a_restart() {
     let s = serve_config(dir, &Config { databases: vec![c], ..Config::default() });
     assert_eq!((seen(&s, "a", "v"), cell(&s, "a", "v")), (json!(10), json!(1)));
 }
+
+/// One user's sandboxes hold at most `Server.MaxSandboxCellsPerUser`
+/// changed cells together in a database with security: a write past it is
+/// refused (`500`, code 88) and changes nothing, a cell held already is
+/// written again. A database without security has no such limit (every
+/// request there is the administrator's, as for the bodies of requests).
+#[test]
+fn a_users_sandbox_cells_are_limited_where_users_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dbs = vec![database(dir.path(), "Signed"), database(dir.path(), "Open")];
+    for d in &mut dbs {
+        d.security.admin_password = ADMIN_PASSWORD.into();
+    }
+    dbs[0].security.mode = saltydb_server::config::SecurityMode::Basic;
+    let mut config = Config { databases: dbs, ..Config::default() };
+    config.server.max_sandbox_cells_per_user = 2;
+    let s = serve_config(dir, &config);
+    let auth = basic("Admin", ADMIN_PASSWORD);
+    for (db, limited) in [("Signed", true), ("Open", false)] {
+        let root = format!("{}/{db}/api/v1", s.base.trim_end_matches("/api/v1"));
+        let plain = [("Authorization", auth.as_str())];
+        for (path, body) in [
+            ("Dimensions", dimension("A", "Tot:C a b c", "Tot>a Tot>b Tot>c*-1")),
+            ("Dimensions", dimension("M", "v w s:S", "")),
+            ("Cubes", cube("C", &["A", "M"])),
+            ("Sandboxes", json!({ "Name": "S" })),
+        ] {
+            let r = s.send("POST", &format!("{root}/{path}"), &plain, &body);
+            assert_eq!(r.status, 201, "{}", r.text);
+        }
+        let inside = [("Authorization", auth.as_str()), IN];
+        let put =
+            |a: &str, v: i32| s.send("POST", &format!("{root}/Cubes('C')/tm1.Update"), &inside, &update(a, "v", v));
+        assert_eq!(put("a", 1).status, 204);
+        assert_eq!(put("b", 2).status, 204);
+        let third = put("c", 3);
+        if limited {
+            assert_eq!(third.status, 500, "{}", third.text);
+            assert_eq!(third.body["error"]["code"], "88", "{}", third.text);
+            assert!(third.text.contains("MaxSandboxCellsPerUser"), "{}", third.text);
+            assert_eq!(put("a", 5).status, 204);
+        } else {
+            assert_eq!(third.status, 204, "{}", third.text);
+        }
+        let shown = s.send("GET", &format!("{root}/Sandboxes('S')?$select=ChangedCells"), &plain, &Value::Null);
+        assert_eq!(shown.body["ChangedCells"], if limited { 2 } else { 3 }, "{}", shown.text);
+    }
+}

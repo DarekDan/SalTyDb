@@ -199,15 +199,258 @@ fn weights_changed_later_count_inside() {
 }
 
 /// A rule set after a cell was written inside decides there too, and the
-/// cell is there again without it.
+/// cell is dropped from the sandbox for good: without the rule again it is
+/// the base's, live, from the log and from a checkpoint, whether or not the
+/// sandbox was read while the rule was there (memory audit 15: a sandbox
+/// keeps its cells once, not the writes beside them). The other cells stay.
 #[test]
-fn a_rule_set_later_decides_inside() {
+fn a_cell_a_rule_takes_is_dropped_for_good() {
+    for read_between in [true, false] {
+        let db = boxed();
+        inside(&db, &["a", "w"], 10.0);
+        inside(&db, &["b", "v"], 7.0);
+        let revision = db.model().sandbox("ann", "S").unwrap().revision();
+        rules(&db, "C", "['w'] = N: ['v'] + 100;");
+        if read_between {
+            assert_eq!(shown(&db, &["a", "w"]), 101.0);
+        }
+        let s = db.model().sandbox("ann", "S").unwrap().clone();
+        assert_eq!((s.changed_cells(), s.revision()), (1, revision + 1));
+        db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
+        let check = |db: &Db| {
+            assert_eq!(shown(db, &["a", "w"]), 0.0);
+            assert_eq!(shown(db, &["b", "v"]), 7.0);
+            assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
+        };
+        check(&db);
+        let db = db.reopen();
+        check(&db);
+        db.checkpoint().unwrap();
+        check(&db.reopen());
+    }
+}
+
+/// An element that becomes a total drops the sandbox's cells of it for
+/// good, as one deleted does: a leaf again, it is empty inside.
+#[test]
+fn a_cell_of_an_element_made_a_total_is_dropped_for_good() {
     let db = boxed();
-    inside(&db, &["a", "w"], 10.0);
-    rules(&db, "C", "['w'] = N: ['v'] + 100;");
-    assert_eq!(shown(&db, &["a", "w"]), 101.0);
+    inside(&db, &["a", "v"], 10.0);
+    db.execute(vec![add("A", "", "a1", ElementType::Numeric), edge("A", "", "a", "a1", 1.0)]).unwrap();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
+    let db = db.reopen();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
+}
+
+/// The cells written inside, numbers, texts and cells cleared, read the
+/// same through the sandbox, a copy of it, and both after a restart from
+/// the log and from a checkpoint; published, the base holds them.
+#[test]
+fn valid_cells_read_and_publish_as_written() {
+    let db = boxed();
+    inside(&db, &["a", "v"], 0.0);
+    inside(&db, &["b", "w"], 8.0);
+    inside(&db, &["b", "w"], 9.0);
+    write(&db, &["a", "s"], CellValue::String("t".into())).unwrap();
+    write(&db, &["b", "v"], CellValue::String("12".into())).unwrap();
+    db.execute(vec![Op::CopySandbox {
+        owner: "ann".into(),
+        name: "S".into(),
+        to_owner: "bob".into(),
+        to_name: "S".into(),
+    }])
+    .unwrap();
+    // The copy goes its own way.
+    db.execute(vec![Op::SandboxWrite {
+        owner: "bob".into(),
+        name: "S".into(),
+        cube: "C".into(),
+        cells: vec![CellWrite { coords: ids(&db, "C", &["c", "v"]), value: CellValue::Number(5.0) }],
+    }])
+    .unwrap();
+    let through = |db: &Db, owner: &str, at: &[&str]| {
+        let model = db.model();
+        let view = model.sandbox(owner, "S").unwrap().view(&model);
+        let c = view.cube("C").unwrap();
+        view.read_cell(c, &view.resolve(c, &specs(at)).unwrap()).unwrap()
+    };
+    let check = |db: &Db| {
+        for owner in ["ann", "bob"] {
+            assert_eq!(through(db, owner, &["a", "v"]), CellValue::Number(0.0));
+            assert_eq!(through(db, owner, &["b", "vw"]), CellValue::Number(21.0));
+            assert_eq!(through(db, owner, &["a", "s"]), CellValue::String("t".into()));
+        }
+        assert_eq!(through(db, "ann", &["Tot", "v"]), CellValue::Number(8.0));
+        assert_eq!(through(db, "bob", &["Tot", "v"]), CellValue::Number(7.0));
+        assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 4);
+        assert_eq!(db.model().sandbox("bob", "S").unwrap().changed_cells(), 5);
+    };
+    check(&db);
+    let db = db.reopen();
+    check(&db);
+    db.checkpoint().unwrap();
+    let db = db.reopen();
+    check(&db);
+    let ops: Vec<Op> = db
+        .model()
+        .sandbox("ann", "S")
+        .unwrap()
+        .changes()
+        .into_iter()
+        .map(|(cube, cells)| Op::WriteCells { cube, cells })
+        .collect();
+    db.execute(ops).unwrap();
+    assert_eq!(
+        (num(&db, "C", &["a", "v"]), num(&db, "C", &["b", "vw"]), num(&db, "C", &["Tot", "v"])),
+        (0.0, 21.0, 8.0)
+    );
+    let model = db.model();
+    let c = model.cube("C").unwrap();
+    assert_eq!(model.read_cell(c, &ids(&db, "C", &["a", "s"])).unwrap(), CellValue::String("t".into()));
+}
+
+/// A database whose users' sandboxes hold at most `most` changed cells
+/// together: the small cube, sandboxes S and T of ann and S of bob.
+fn limited(most: usize) -> Db {
+    let db = open_with(|c| c.max_sandbox_cells_per_user = most);
+    dim(&db, "A", "Tot:C a b c", "Tot>a Tot>b Tot>c*-1");
+    dim(&db, "M", "v w s:S vw:C", "vw>v vw>w");
+    cube(&db, "C", &["A", "M"]);
+    make(&db, "ann", "S");
+    make(&db, "ann", "T");
+    make(&db, "bob", "S");
+    db
+}
+
+fn into(db: &Database, owner: &str, name: &str, cells: &[[&str; 2]]) -> saltydb_core::Result<u64> {
+    db.execute(vec![Op::SandboxWrite {
+        owner: owner.into(),
+        name: name.into(),
+        cube: "C".into(),
+        cells: cells
+            .iter()
+            .map(|at| CellWrite { coords: ids(db, "C", &at[..]), value: CellValue::Number(1.0) })
+            .collect(),
+    }])
+}
+
+fn full(e: saltydb_core::Error) {
+    assert!(matches!(e, saltydb_core::Error::SandboxFull(_)), "{e}");
+}
+
+/// One user's sandboxes hold at most so many changed cells together: a
+/// write that would pass it is refused whole at the boundary and changes
+/// nothing; a cell written again counts once; another user, and the same
+/// user in another database, have their own; a transaction's write and a
+/// copy are held to it too.
+#[test]
+fn a_users_sandboxes_hold_at_most_so_many_cells() {
+    let db = limited(4);
+    into(&db, "ann", "S", &[["a", "v"], ["b", "v"], ["a", "v"]]).unwrap();
+    into(&db, "ann", "T", &[["c", "v"]]).unwrap();
+    // Three held: one more fits, cells held already count nothing.
+    full(refused(into(&db, "ann", "T", &[["a", "w"], ["b", "w"]])));
+    let ann = |db: &Db| {
+        (
+            db.model().sandbox("ann", "S").unwrap().changed_cells(),
+            db.model().sandbox("ann", "T").unwrap().changed_cells(),
+        )
+    };
+    assert_eq!(ann(&db), (2, 1));
+    let revision = db.model().sandbox("ann", "T").unwrap().revision();
+    into(&db, "ann", "T", &[["c", "v"], ["a", "w"]]).unwrap();
+    assert_eq!(ann(&db), (2, 2));
+    full(refused(into(&db, "ann", "S", &[["c", "w"]])));
+    assert_eq!(db.model().sandbox("ann", "T").unwrap().revision(), revision + 1);
+    // Inside a transaction, as one with another change stages it.
+    let mut tx = db.begin();
+    let staged = tx.execute(vec![
+        Op::SandboxWrite {
+            owner: "ann".into(),
+            name: "S".into(),
+            cube: "C".into(),
+            cells: vec![CellWrite { coords: ids(&db, "C", &["c", "w"]), value: CellValue::Number(1.0) }],
+        },
+        Op::ShareSandbox { owner: "ann".into(), name: "S".into(), users: Vec::new() },
+    ]);
+    full(refused(staged));
+    drop(tx);
+    // Bob's are his own; a copy of ann's for him fits his, not hers.
+    into(&db, "bob", "S", &[["a", "v"], ["b", "v"], ["c", "v"]]).unwrap();
+    let copy = |to_owner: &str, to_name: &str| {
+        db.execute(vec![Op::CopySandbox {
+            owner: "ann".into(),
+            name: "T".into(),
+            to_owner: to_owner.into(),
+            to_name: to_name.into(),
+        }])
+    };
+    full(refused(copy("ann", "U")));
+    full(refused(copy("bob", "U")));
+    into(&db, "bob", "S", &[["a", "v"]]).unwrap();
+    // Another database: ann's sandboxes there are apart.
+    let other = limited(4);
+    into(&other, "ann", "S", &[["a", "v"], ["b", "v"], ["c", "v"], ["a", "w"]]).unwrap();
+    full(refused(into(&other, "ann", "T", &[["b", "w"]])));
+    // No limit: as many as are written.
+    let free = limited(0);
+    into(&free, "ann", "S", &[["a", "v"], ["b", "v"], ["c", "v"], ["a", "w"], ["b", "w"], ["c", "w"]]).unwrap();
+}
+
+/// A transaction's write into a sandbox that names a cell twice counts it
+/// once against the limit, as a write outside a transaction does (it was
+/// counted twice and refused, so was such a write on a cluster).
+#[test]
+fn a_cell_named_twice_in_a_transactions_write_counts_once() {
+    let db = limited(2);
+    let mut tx = db.begin();
+    let at = |e: &str| CellWrite { coords: ids(&db, "C", &[e, "v"]), value: CellValue::Number(1.0) };
+    tx.execute(vec![Op::SandboxWrite {
+        owner: "ann".into(),
+        name: "S".into(),
+        cube: "C".into(),
+        cells: vec![at("a"), at("a"), at("b")],
+    }])
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 2);
+}
+
+/// What a user's sandboxes hold is counted where it lies: publishing,
+/// discarding and deleting a sandbox give its cells back, as does a model
+/// change that drops some (a rule now calculates them), and a restart
+/// counts what the sandboxes hold again.
+#[test]
+fn a_users_share_is_given_back_and_counted_again() {
+    let db = limited(4);
+    let fill = |db: &Db| into(db, "ann", "T", &[["a", "w"], ["b", "w"], ["c", "w"]]);
+    into(&db, "ann", "S", &[["a", "v"]]).unwrap();
+    fill(&db).unwrap();
+    full(refused(into(&db, "ann", "S", &[["b", "v"]])));
+    // Restarted, from the log and from a checkpoint: still full.
+    let db = db.reopen_with(|c| c.max_sandbox_cells_per_user = 4);
+    full(refused(into(&db, "ann", "S", &[["b", "v"]])));
+    db.checkpoint().unwrap();
+    let db = db.reopen_with(|c| c.max_sandbox_cells_per_user = 4);
+    full(refused(into(&db, "ann", "S", &[["b", "v"]])));
+    // A rule takes the cells of w: three given back.
+    rules(&db, "C", "['w'] = N: 1;");
+    into(&db, "ann", "S", &[["b", "v"], ["c", "v"]]).unwrap();
     db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
-    assert_eq!(shown(&db, &["a", "w"]), 10.0);
+    // Discarded.
+    db.execute(vec![Op::DiscardSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }]).unwrap();
+    fill(&db).unwrap();
+    full(refused(into(&db, "ann", "S", &[["a", "v"], ["b", "v"]])));
+    // Deleted.
+    db.execute(vec![Op::DeleteSandbox { owner: "ann".into(), name: "T".into() }]).unwrap();
+    into(&db, "ann", "S", &[["a", "v"], ["b", "v"], ["c", "v"], ["a", "w"]]).unwrap();
+    full(refused(into(&db, "ann", "S", &[["b", "w"]])));
+    // Published (written to the base and discarded, as a client does).
+    let s = db.model().sandbox("ann", "S").unwrap().clone();
+    let mut ops: Vec<Op> = s.changes().into_iter().map(|(cube, cells)| Op::WriteCells { cube, cells }).collect();
+    ops.push(Op::DiscardSandbox { owner: "ann".into(), name: "S".into(), at_revision: Some(s.revision()) });
+    db.execute(ops).unwrap();
+    into(&db, "ann", "S", &[["a", "v"], ["b", "v"], ["c", "v"], ["a", "w"]]).unwrap();
 }
 
 /// A sandbox write that is refused changes nothing in it.
@@ -424,4 +667,110 @@ fn cell_writes_between_writes_inside_come_back() {
     both(&db, 11);
     check(&db, 20);
     check(&db.reopen(), 20);
+}
+
+/// A cell a rule takes only while the data says so (its statement can
+/// leave the cell to what is stored: `STET`) is not dropped when a model
+/// change is published while the rule takes it: the rule hides it while it
+/// takes it, and it is there again once the data says otherwise, live, from
+/// the log and from a checkpoint. (It was dropped for good, or not, by
+/// what the data said as the model change came: a node that replays the
+/// change, or another replica, can see other data then.)
+#[test]
+fn a_cell_a_rule_takes_only_while_the_data_says_so_stays() {
+    let db = boxed();
+    rules(&db, "C", "['w'] = N: IF(['v'] = 1, STET, 5);");
+    inside(&db, &["a", "w"], 10.0);
+    assert_eq!(shown(&db, &["a", "w"]), 10.0);
+    put(&db, "C", &["a", "v"], 0.0);
+    assert_eq!(shown(&db, &["a", "w"]), 5.0);
+    db.execute(vec![add("A", "", "d", ElementType::Numeric)]).unwrap();
+    assert_eq!(shown(&db, &["a", "w"]), 5.0);
+    // Published meanwhile: refused whole.
+    let publish = |db: &Db| {
+        let s = db.model().sandbox("ann", "S").unwrap().clone();
+        db.execute(s.changes().into_iter().map(|(cube, cells)| Op::WriteCells { cube, cells }).collect())
+    };
+    refused(publish(&db));
+    put(&db, "C", &["a", "v"], 1.0);
+    let check = |db: &Db| {
+        assert_eq!(shown(db, &["a", "w"]), 10.0);
+        assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
+    };
+    check(&db);
+    let db = db.reopen();
+    check(&db);
+    db.checkpoint().unwrap();
+    let db = db.reopen();
+    check(&db);
+    publish(&db).unwrap();
+    assert_eq!(num(&db, "C", &["a", "w"]), 10.0);
+}
+
+/// Many sandboxes holding many cells are checked side by side when a model
+/// change is published (the database's writers wait meanwhile): each drops
+/// the cells a rule now takes, as one checked alone does, live and from
+/// the log.
+#[test]
+fn many_sandboxes_of_many_cells_drop_what_a_rule_takes() {
+    let db = open();
+    let mut ops = Vec::new();
+    for d in ["X", "Y"] {
+        ops.push(Op::CreateDimension { name: d.into() });
+        for i in 0..300 {
+            ops.push(add(d, "", &format!("{d}{i}"), ElementType::Numeric));
+        }
+    }
+    ops.push(Op::CreateCube { name: "Big".into(), dimensions: vec!["X".into(), "Y".into()] });
+    for owner in ["ann", "bob", "cy"] {
+        ops.push(Op::CreateSandbox { owner: owner.into(), name: "S".into() });
+    }
+    db.execute(ops).unwrap();
+    let x0 = ids(&db, "Big", &["X0", "Y0"]);
+    for owner in ["ann", "bob", "cy"] {
+        let cells = (0..300u32)
+            .flat_map(|x| (0..300u32).map(move |y| (x, y)))
+            .map(|(x, y)| CellWrite { coords: vec![x0[0] + x, x0[1] + y], value: CellValue::Number(1.0) })
+            .collect();
+        db.execute(vec![Op::SandboxWrite { owner: owner.into(), name: "S".into(), cube: "Big".into(), cells }])
+            .unwrap();
+    }
+    let held = |db: &Db| {
+        ["ann", "bob", "cy"].map(|o| {
+            let s = db.model().sandbox(o, "S").unwrap().clone();
+            (s.changed_cells(), s.revision())
+        })
+    };
+    assert_eq!(held(&db), [(90_000, 1); 3]);
+    rules(&db, "Big", "['X7'] = N: 1;");
+    assert_eq!(held(&db), [(89_700, 2); 3]);
+    assert_eq!(held(&db.reopen()), [(89_700, 2); 3]);
+}
+
+/// A cell whose first statement passes it on only to the next (`CONTINUE`,
+/// no `STET`) and whose next statement calculates it whatever the data is
+/// calculated whatever the data: it is dropped for good at the model
+/// change, as one the first statement takes is. (Only the first statement
+/// was asked: the cell stayed, hidden for good, and publishing the sandbox
+/// failed for good.) Where a statement on the way may leave the cell to
+/// what is stored, it stays; the model change goes through either way.
+#[test]
+fn a_cell_a_rule_takes_past_a_continue_is_dropped_for_good() {
+    for (rule, kept) in [
+        ("['w'] = N: IF(['v'] = 1, CONTINUE, 5); ['w'] = N: ['v'] + 100;", 0),
+        ("['w'] = N: IF(['v'] = 1, CONTINUE, 5); ['w'] = N: IF(['v'] = 1, STET, 7);", 1),
+    ] {
+        let db = boxed();
+        inside(&db, &["a", "w"], 10.0);
+        rules(&db, "C", rule);
+        db.execute(vec![add("A", "", "d", ElementType::Numeric)]).unwrap();
+        assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), kept, "{rule}");
+        db.execute(vec![Op::SetRules { cube: "C".into(), rules: None }]).unwrap();
+        let check = |db: &Db| {
+            assert_eq!(shown(db, &["a", "w"]), if kept == 1 { 10.0 } else { 0.0 }, "{rule}");
+            assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), kept, "{rule}");
+        };
+        check(&db);
+        check(&db.reopen());
+    }
 }
