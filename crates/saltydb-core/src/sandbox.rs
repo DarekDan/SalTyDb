@@ -297,6 +297,13 @@ impl Sandbox {
         self.state.lock().cubes.get(&NameKey::new(cube)).map(|c| Arc::as_ptr(&c.cells))
     }
 
+    /// The changed cells, where no writer holds the sandbox (tests: what a
+    /// reader may see while an entry is applied).
+    #[cfg(test)]
+    pub(crate) fn try_changed_cells(&self) -> Option<usize> {
+        self.state.try_lock().map(|s| s.cubes.values().map(|c| c.cells.len()).sum())
+    }
+
     /// Whether the sandbox holds changes to a cube.
     pub(crate) fn has_cube(&self, cube: &str) -> bool {
         self.state.lock().cubes.contains_key(&NameKey::new(cube))

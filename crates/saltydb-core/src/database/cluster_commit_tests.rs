@@ -1659,3 +1659,35 @@ fn writes_into_a_sandbox_on_a_cluster_are_written_in_place() {
     let units = |r: &str, v: f64| (vec![r.to_string(), "Units".to_string()], CellValue::Number(v));
     assert_eq!(seen, (Some(vec![units("North", 3.0), units("South", 2.0)]), 3));
 }
+
+/// On a cluster an entry of writes into two sandboxes is seen whole or not
+/// at all: each sandbox it writes is held until all are written, as on one
+/// node. (Each was written and let go of in turn: with the second held, a
+/// reader saw the first written and the second not.)
+#[test]
+fn an_entry_of_writes_into_two_sandboxes_is_seen_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), true);
+    db.execute(vec![Op::CreateSandbox { owner: "ann".into(), name: "T".into() }]).unwrap();
+    let model = db.model();
+    let c = model.cube("Sales").unwrap().clone();
+    let coords = model.resolve(&c, &["North".into(), "Units".into()]).unwrap();
+    let write = |name: &str| Op::SandboxWrite {
+        owner: "ann".into(),
+        name: name.into(),
+        cube: "Sales".into(),
+        cells: vec![CellWrite { coords: coords.clone(), value: CellValue::Number(1.0) }],
+    };
+    let ops = vec![write("S"), write("T")];
+    let (s, t) = (model.sandbox("ann", "S").unwrap().clone(), model.sandbox("ann", "T").unwrap().clone());
+    let lsn = db.last_lsn() + 1;
+    let held = t.writer();
+    std::thread::scope(|scope| {
+        let applied = scope.spawn(|| db.apply_catalog_entry(lsn, now_ms() * 1000, &ops).unwrap().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_ne!(s.try_changed_cells(), Some(1), "half of the entry was seen");
+        drop(held);
+        assert_eq!(applied.join().unwrap(), lsn);
+    });
+    assert_eq!((s.changed_cells(), t.changed_cells()), (1, 1));
+}

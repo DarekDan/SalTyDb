@@ -132,9 +132,19 @@ impl Database {
         if let Some(e) = refused {
             return Ok(Err(e));
         }
-        for (key, (cube, writes)) in checked {
-            model.sandboxes.get(&key).expect("checked above").write(&model, &cube, &writes);
+        // Every sandbox written is held until all are written, as on one
+        // node: a reader sees the entry whole or not at all. (In name order,
+        // as `execute_sandbox_writes` takes them.)
+        let mut keys: Vec<&(NameKey, NameKey)> = checked.iter().map(|(k, _)| k).collect();
+        keys.sort();
+        keys.dedup();
+        let mut writers: Vec<_> =
+            keys.iter().map(|k| model.sandboxes.get(*k).expect("checked above").writer()).collect();
+        for (key, (cube, writes)) in &checked {
+            let at = keys.iter().position(|k| *k == key).expect("held above");
+            writers[at].write(&model, cube, writes);
         }
+        drop(writers);
         self.sandbox_writes.fetch_add(1, Ordering::AcqRel);
         Ok(Ok(lsn))
     }
