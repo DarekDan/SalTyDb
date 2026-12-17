@@ -1,0 +1,95 @@
+# Performance Optimization TODO
+
+Actionable performance optimization backlog identified during the codebase performance review (excluding items already tested and rejected in [performance-audit.md](design/performance-audit.md)).
+
+Each resolved item records its **before** and **after** benchmark metrics (`--release` profile) and commit reference.
+
+---
+
+## Tier 1: High-Impact Algorithmic & Quadratic Hotspots
+
+- [ ] **1. Eliminate quadratic `O(updates * page_size)` grid reconstruction in multi-cell `Cellsets` updates**
+  - **Files:** `crates/saltydb-server/src/mdx.rs`, `crates/saltydb-server/src/rest/writes.rs`
+  - **Problem:** `update_cellset_as` calls `grid_page(cs, &cells, ordinal)` per updated cell inside the batch loop, materializing `cells.get(i)` across the entire 2D page (`cols * rows`) for every cell in `PATCH Cellsets('id')/Cells` or `Update`, even for plain numeric/string writes that do not perform directional spreading.
+  - **Fix:** Fast-path plain numeric/string writes directly via `cells.coords(ordinal)` without constructing a `Grid`, and lazily build/cache `grid_page` per 2D page index only when a directional spread command is actually encountered.
+  - **Metrics:** _Pending_
+
+- [ ] **2. Fast-path OData `$filter` and `$orderby` on `Node::Cell` without 14-property `serde_json::Map` materialization**
+  - **Files:** `crates/saltydb-server/src/filter.rs`, `crates/saltydb-server/src/rest/graph.rs`
+  - **Problem:** `FilterNode::property` lacks a `Node::Cell` fast path and falls back to `Node::props()` on every cell, locking `cs.cells.read()`, allocating a 14-entry `serde_json::Map<String, Value>`, and formatting `FormattedValue` strings just to evaluate `$filter` / `$orderby` on `Value`, `Ordinal`, `Status`, `RuleDerived`, etc.
+  - **Fix:** Add direct columnar property access on `Node::Cell` (and pre-lock or batch cell access where applicable) in `FilterNode::property` so `$filter` and `$orderby` read requested cell fields without building JSON object maps or formatting unused strings.
+  - **Metrics:** _Pending_
+
+- [ ] **3. Hoist Data Reservation resolution & precompute covered `ElementId` sets per bulk cell write**
+  - **Files:** `crates/saltydb-server/src/rest/mod.rs`, `crates/saltydb-core/src/reservation.rs`
+  - **Problem:** `check_ops` calls `model.reservation_conflict` per cell in `Op::WriteCells` / `Op::SandboxWrite`, repeating `}CubeProperties` lookups (`reservation_mode`), `cube_dimensions` `Vec<Arc<Dimension>>` allocations, `ElementId -> &str` slice allocations, and `&str -> ElementId` hash lookups + ancestor walks per cell.
+  - **Fix:** Build a per-cube `ReservationChecker` once per write batch (returning `None` in `O(1)` when reservations are off or empty for that cube) with pre-resolved `ElementId` coverage bitsets/sets per dimension so per-cell checking is zero-allocation `ElementId` indexing.
+  - **Metrics:** _Pending_
+
+- [ ] **4. Eliminate per-cell `Model` cloning & cube-cache bypass in TI Process `CellGet*` / `CellPut*`**
+  - **Files:** `crates/saltydb-ti/src/run/effects.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`
+  - **Problem:** In sandboxes (`self.working().is_some()`), `Run::cell` disables the `cell_cube` cache and `Run::read_value` calls `s.view(&model)` (cloning `Model` and applying overlays) on every cell read. Even outside sandboxes, `CellPutN`/`CellPutS`/`CellIncrementN` re-allocates `model.cube_dims(&cube)` on every write instead of borrowing cached `dims`.
+  - **Fix:** Cache the resolved cube + dimensions in `cell_cube` for sandbox runs (invalidating when sandbox overlays or metadata change), cache the sandbox `data_model` view across consecutive reads between writes, and reuse cached `dims` in `CellPut*`.
+  - **Metrics:** _Pending_
+
+---
+
+## Tier 2: Hot-Loop Allocations & Redundant Work
+
+- [ ] **5. Avoid double evaluation under `NON EMPTY` and parallelize / columnar-build `calc_grid` in MDX**
+  - **Files:** `crates/saltydb-core/src/mdx/eval/grid.rs`
+  - **Problem:** Queries with calculated members use `calc_grid`, which evaluates `make(&idx, &read)` twice for every kept calculated cell under `NON EMPTY` and builds `Cells` single-threaded via `CellResult` pushes.
+  - **Fix:** Retain or reuse computed cell results from the `NON EMPTY` pass (or cache calculated cell evaluations across the pass) and stream directly into columnar `Cells` storage without redundant `Coords` cloning and format re-interning.
+  - **Metrics:** _Pending_
+
+- [ ] **6. Precompute format decimals, eliminate `Updateable` heap allocation, and walk columns directly in REST `Cells` streaming**
+  - **Files:** `crates/saltydb-server/src/rest/cells.rs`, `crates/saltydb-core/src/mdx/cells.rs`
+  - **Problem:** `write_cells_picked` re-parses `plain_decimals(c.format_string)` on every numeric cell, allocates `u.to_string()` on every `Pick::Updateable` cell, and constructs a 10-field `CellView` even when only `Ordinal, Value, FormattedValue` are selected.
+  - **Fix:** Precompute `plain_decimals` once per interned format entry in `Cells`, write `Updateable` via `itoa::Buffer`, and add a direct columnar fast path for common `$select` masks (`Ordinal`, `Value`, `FormattedValue`).
+  - **Metrics:** _Pending_
+
+- [ ] **7. Reduce per-row/per-column heap allocations in TI ASCII/CSV reader, `AsciiOutput`, and global variables**
+  - **Files:** `crates/saltydb-ti/src/source.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`, `crates/saltydb-ti/src/compile.rs`
+  - **Problem:** `AsciiRecords` allocates a `String` for every column (even `Ignore` columns) and clones `decimal`/`thousand` `String`s on every row; `AsciiOutput` allocates `Vec<String>` + `format!` + `join` per row; global variable reads/writes allocate `sym.name.to_lowercase()` on every access.
+  - **Fix:** Skip `String` allocation for ignored columns and borrow/Arc separators across rows; stream `AsciiOutput` fields directly into the writer buffer; pre-fold lowercase variable keys on `Symbol` at compile time.
+  - **Metrics:** _Pending_
+
+- [ ] **8. Cache rendered member `Attributes` per unique `AxisMember` and avoid full-attribute map allocation under `DIMENSION PROPERTIES`**
+  - **Files:** `crates/saltydb-server/src/rest/render.rs`
+  - **Problem:** `member_attributes` with `attributes_only: Some(only)` builds a `serde_json::Map` of *all* element attributes before copying `only` into a second map, and `write_tuple_members` re-builds and re-serializes `Attributes` for every tuple occurrence in a crossjoin rather than once per unique `AxisMember` (`t.members`).
+  - **Fix:** Populate only requested attributes when `attributes_only` is set, and pre-render/cache attribute JSON bytes per unique `AxisMember` index on each axis when streaming tuples.
+  - **Metrics:** _Pending_
+
+- [ ] **9. Eliminate double JWT HMAC-SHA256 verification and linear credential scan per HTTP request**
+  - **Files:** `crates/saltydb-server/src/auth.rs`
+  - **Problem:** `Sessions::current` decodes and verifies the JWT twice per cookie-authenticated request (`self.get(token)` + `self.decode(token)`), locks `self.open` up to three times, and linearly scans `open.by_credential.values()` to check if a session ID belongs to a credential login.
+  - **Fix:** Decode the JWT once, combine the lookup + touch + generation check under a single `self.open.lock()` critical section, and store a `from_credential: bool` flag directly on `SessionEntry` for `O(1)` lookup.
+  - **Metrics:** _Pending_
+
+- [ ] **10. Wrap remaining inline `Model` catalog collections in `Arc` CoW for `O(1)` untouched clones**
+  - **Files:** `crates/saltydb-core/src/model.rs`, `crates/saltydb-core/src/database/stage.rs`
+  - **Problem:** `Model` holds `views`, `processes`, `chores`, `users`, `private_views`, `private_subsets`, `sandboxes`, `holds`, `locks`, and `reservations` inline rather than behind `Arc`, causing every dimension/subset/cube/model staging clone to deep-clone all untouched catalog maps.
+  - **Fix:** Wrap those catalog collections in `Arc<...>` and mutate via `Arc::make_mut` during staging so `Model::clone()` is `O(1)` reference-count increments for untouched collections.
+  - **Metrics:** _Pending_
+
+---
+
+## Tier 3: Architectural Engine Opportunities (Tracked from `performance-audit.md`)
+
+- [ ] **11. Region-level `Op::ClearRegion` for TI `ViewZeroOut`**
+  - **Files:** `crates/saltydb-core/src/database/`, `crates/saltydb-core/src/cube.rs`, `crates/saltydb-ti/src/run/effects.rs`
+  - **Problem:** `ViewZeroOut` stages an individual `CellWrite` (~222 bytes/cell peak memory) for every non-zero cell in the view region instead of executing a single region-clear operation like `Op::ClearCube`.
+  - **Fix:** Introduce `Op::ClearRegion` (or compact region zero-out batching) that scans and clears matching stored cells directly in the store and records undo/log state compactly.
+  - **Metrics:** _Pending_
+
+- [ ] **12. Linear topological pass for period roll-forward rules**
+  - **Files:** `crates/saltydb-core/src/rules/`
+  - **Problem:** Period roll-forward rules (`['Closing'] = ['Opening'] + ['Change']`, `['Opening'] = DB(..., prev(Period), 'Closing')`) require `O(periods)` fixpoint kernel/sparsity rounds instead of a single forward sweep in period order.
+  - **Fix:** Detect acyclic single-dimension step chains (`prev`/`next` element maps) and evaluate kernels/sparsity in topological period order in a single pass.
+  - **Metrics:** _Pending_
+
+- [ ] **13. Value-carrying columnar scans in rule kernels**
+  - **Files:** `crates/saltydb-core/src/rules/kernel.rs`
+  - **Problem:** Rule kernels collect non-zero candidate keys from `Support` scans and then re-probe `StoreCursor` (~52 ns/lookup) per cell to read stored leaf values that the scan already visited.
+  - **Fix:** Carry `(packed_key, f64)` pairs directly from single-source / direct stored region scans into kernel evaluation when applicable, bypassing redundant cursor probes.
+  - **Metrics:** _Pending_
