@@ -1993,3 +1993,98 @@ fn a_publish_whose_rules_read_the_clock_is_worked_out_under_the_gate() {
     db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
     assert_eq!(units(&db, "North"), 5.0);
 }
+
+/// A cluster of one node, as [`OneNode`], whose shard `away` is led by
+/// another node: this node holds a copy of it and serves no read of it,
+/// and a read of its cells is answered as the other node has them
+/// (`there`, every cell).
+struct Apart {
+    one: OneNode,
+    away: u32,
+    there: parking_lot::Mutex<f64>,
+}
+
+impl Remote for Apart {
+    fn execute(&self, database: &str, shard: Option<u32>, ops: Vec<Op>) -> Result<RemoteExecuted> {
+        self.one.execute(database, shard, ops)
+    }
+    fn execute_as(&self, database: &str, shard: Option<u32>, ops: Vec<Op>, holder: &Holder) -> Result<RemoteExecuted> {
+        self.one.execute_as(database, shard, ops, holder)
+    }
+    fn lock_cube(&self, d: &str, s: u32, c: &str, h: u64, w: Duration, l: Duration) -> Result<u64> {
+        self.one.lock_cube(d, s, c, h, w, l)
+    }
+    fn unlock_cube(&self, d: &str, s: u32, c: &str, h: u64) -> Result<()> {
+        self.one.unlock_cube(d, s, c, h)
+    }
+    fn renew_cube(&self, d: &str, s: u32, c: &str, h: u64, l: Duration) -> Result<bool> {
+        self.one.renew_cube(d, s, c, h, l)
+    }
+    fn cube_cells(&self, d: &str, s: u32, c: &str, a: usize, b: usize) -> Result<Vec<CellWrite>> {
+        self.one.cube_cells(d, s, c, a, b)
+    }
+    fn cube_cell_count(&self, d: &str, s: u32, c: &str) -> Result<u64> {
+        self.one.cube_cell_count(d, s, c)
+    }
+    fn shard_applied_everywhere(&self, d: &str, s: u32, i: u64) -> Result<bool> {
+        self.one.shard_applied_everywhere(d, s, i)
+    }
+    fn read_cells(&self, _: &str, shard: u32, _: &str, places: Places) -> Result<Vec<CellValue>> {
+        assert_eq!(shard, self.away, "a cell of a shard this node leads was read remotely");
+        Ok(vec![CellValue::Number(*self.there.lock()); places.len()])
+    }
+    fn serves_reads(&self, _: &str, shard: u32) -> bool {
+        shard != self.away
+    }
+    fn leader_committed(&self, d: &str, s: u32) -> Option<u64> {
+        self.one.leader_committed(d, s)
+    }
+    fn leaf_cells(&self, d: &str, s: u32, c: &str, u: Vec<ElementId>) -> Result<LeafCells> {
+        self.one.leaf_cells(d, s, c, u)
+    }
+}
+
+/// A plain write of a cell whose rule's condition reads a cube led by
+/// another node is judged, at the leader of the written cube's shard, on
+/// that cube as the other node has it, not on this node's copy of it:
+/// the flag set there and not here refuses the write of the cell the rule
+/// calculates, and the flag set here and cleared there lets it through.
+/// (The copy was read: the first was written under the rule, the second
+/// refused.)
+#[test]
+fn a_plain_write_is_judged_on_the_cube_its_rule_reads_where_that_cube_is_led() {
+    for (here, there) in [(0.0, 1.0), (1.0, 0.0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = region_with(dir.path(), true, |c| {
+            c.sharding.shards = 2;
+            c.sharding.role = Some(crate::config::ClusterRole {
+                node: 1,
+                local_shards: vec![0, 1],
+                catalog: true,
+                follower_reads: false,
+            });
+        });
+        let sales = db.model().cube("Sales").unwrap().shard();
+        let away = 1 - sales;
+        let one = OneNode { db: parking_lot::Mutex::new(Arc::downgrade(&db)) };
+        db.set_remote(Arc::new(Apart { one, away, there: parking_lot::Mutex::new(there) }));
+        db.execute(vec![
+            Op::CreateCube { name: "Flags".into(), dimensions: vec!["Region".into(), "Measure".into()] },
+            Op::AssignShard { cube: "Flags".into(), shard: away },
+        ])
+        .unwrap();
+        let rules = "['Units'] = N: IF(DB('Flags', !Region, 'Units') > 0, 100, STET);";
+        db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: Some(rules.into()) }]).unwrap();
+        if here > 0.0 {
+            flag(&db, "North", here);
+        }
+        let written = db.write_cell("Sales", &["North".into(), "Units".into()], 7.0);
+        match there > 0.0 {
+            true => assert!(matches!(written, Err(Error::RuleApplies(_))), "{written:?}"),
+            false => {
+                written.unwrap();
+                assert_eq!(db.routed(|| units(&db, "North")), 7.0);
+            }
+        }
+    }
+}

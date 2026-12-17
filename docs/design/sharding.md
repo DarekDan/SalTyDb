@@ -318,6 +318,11 @@ Nodes of different versions do not talk to each other: a cluster is upgraded all
   replicas converge; the shard record is tagged with the catalog position at apply time,
   which is where recovery replays it.
 * Leaders prepare transactions (placement of new cubes, validation) before proposing them.
+  A shard's leader checks a write of its cubes against their rules on the data the rules
+  read: where those rules read a cube that another node leads (through `DB`, directly or
+  through other cubes' rules, or attributes rules give), those reads are sent to that node, as
+  a query's are; this node's copy of such a cube may be empty or behind. Rules that read only
+  cubes this node serves, and cubes without rules, are checked here alone.
   Callers follow `NotLeader` hints and wait out elections; writes without a quorum fail after
   15 seconds.
 * Snapshots: catalog image (dimensions and cube definitions) or a shard's cells, built once the group's

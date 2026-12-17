@@ -1130,7 +1130,7 @@ impl Database {
         for op in ops {
             match op {
                 Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => {
-                    let (c, _) = validate_writes(&model, cube, cells, op.adds())?;
+                    let c = self.validate_shard_write(&model, cube, cells, op.adds())?;
                     let c = match c.attribute_dimension() {
                         None => self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?,
                         Some(_) => c,

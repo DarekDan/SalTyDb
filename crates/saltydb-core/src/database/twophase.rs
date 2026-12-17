@@ -574,6 +574,26 @@ impl Database {
         Ok(())
     }
 
+    /// The check of a shard's writes to a cube at the shard's leader
+    /// (`prepare_shard`): with the reads of its rules sent where the cubes
+    /// they read are served, when they read a cube another node leads, and
+    /// here alone otherwise, as a database on its own checks a write. (Asked
+    /// here alone, a condition on another node's cube was read from this
+    /// node's copy of it, empty or behind: a write of a cell the rule
+    /// calculates there was taken, and one of a cell it leaves free
+    /// refused.)
+    pub(super) fn validate_shard_write(
+        &self,
+        model: &Model,
+        cube: &str,
+        cells: &[CellWrite],
+        add: bool,
+    ) -> Result<Arc<Cube>> {
+        let elsewhere = model.cube(cube).is_ok_and(|c| crate::rules::rules_read_elsewhere(self, model, c));
+        let check = || validate_writes(model, cube, cells, add);
+        Ok(if elsewhere { self.routed(check) } else { check() }?.0)
+    }
+
     /// Leader-side check of a transaction op: `CommitTx` / `AbortTx` wait
     /// until the matching decision has reached this node's catalog.
     pub(super) fn prepare_tx_op(&self, op: &Op) -> Result<()> {

@@ -184,6 +184,16 @@ pub(super) fn reaches_remote(r: &dyn CellRouter, model: &Model, cube: &Cube, com
     }
 }
 
+/// Whether the rules that judge a write of `cube` (its own, or those of
+/// the attribute cube it is) read a cube that `r` does not serve here:
+/// the write is then checked with those reads sent where the cube is
+/// served (see `Database::validate_shard_write`). No for a cube without
+/// rules, or whose rules do not compile.
+pub(crate) fn rules_read_elsewhere(r: &dyn CellRouter, model: &Model, cube: &Cube) -> bool {
+    let compiled = model.compiled_rules(cube).or_else(|| model.compiled_attribute_rules(cube));
+    compiled.as_deref().and_then(|c| c.as_ref().ok()).is_some_and(|c| reaches_remote(r, model, cube, c))
+}
+
 /// Whether everything the rules of a cube read is on this node: a database
 /// on its own, or one of a cluster that serves the reads of the cube and
 /// of every cube its rules lead to. The cube's cells and theirs are then
