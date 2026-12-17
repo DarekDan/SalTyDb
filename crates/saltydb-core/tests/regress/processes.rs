@@ -1,6 +1,8 @@
 //! Processes inside the engine: rights, files, called processes, chores,
 //! limits, what a failing run undoes, and building a whole model.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::Op;
 use saltydb_ti::{
     execute_chore, execute_definition, Chore, ChoreTask, DataSource, ParamValue, Parameter, SourceValue, Status,
@@ -304,7 +306,7 @@ fn a_view_of_rules_copied_into_another_cube() {
     put(&db, "C", &["c", "v"], 2.0);
     let mut p = prolog("ViewCreate('C', 'zV', 1);");
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("C".into())),
             ("view".into(), SourceValue::Text("zV".into())),
@@ -327,7 +329,7 @@ fn a_view_is_read_as_it_was_when_the_source_opened() {
     put(&db, "C", &["b", "v"], 2.0);
     let mut p = prolog("ViewCreate('C', 'zV', 1);");
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("C".into())),
             ("view".into(), SourceValue::Text("zV".into())),

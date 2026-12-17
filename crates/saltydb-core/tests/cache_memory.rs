@@ -5,6 +5,10 @@
 //! Each case fills one cube's caches the way queries do, then lets them go:
 //! the bytes freed are what they held.
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -128,7 +132,7 @@ fn query_grid(db: &Database, d: usize) {
     let model = db.model();
     let wher: Vec<String> = (2..d).map(|i| format!("[D{i}].[D{i}].[T]")).collect();
     let q = format!(
-        "SELECT {{[D0].[D0].[T].Children}} ON 0, {{TM1FILTERBYLEVEL({{DESCENDANTS([D1].[D1].[T])}}, 0)}} ON 1 FROM [C]{}",
+        "SELECT {{[D0].[D0].[T].Children}} ON 0, {{{NAME_PREFIX}FILTERBYLEVEL({{DESCENDANTS([D1].[D1].[T])}}, 0)}} ON 1 FROM [C]{}",
         if wher.is_empty() { String::new() } else { format!(" WHERE ({})", wher.join(", ")) }
     );
     let q = mdx::parse_query(&q).unwrap();
@@ -205,7 +209,11 @@ fn reads_are_charged_to_the_cube_they_work_out() {
     let model = db.model();
     let (c, r) = (model.cube("C").unwrap().clone(), model.cube("R").unwrap().clone());
     assert_eq!((c.kept_cost(), r.kept_cost()), (std::time::Duration::ZERO, std::time::Duration::ZERO));
-    let q = "SELECT {[D0].[D0].[T].Children} ON 0, {TM1FILTERBYLEVEL({DESCENDANTS([D1].[D1].[T])}, 0)} ON 1 FROM [R] WHERE ([D2].[D2].[T])";
+    let q = concat!(
+        "SELECT {[D0].[D0].[T].Children} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({DESCENDANTS([D1].[D1].[T])}, 0)} ON 1 FROM [R] WHERE ([D2].[D2].[T])"
+    );
     let began = std::time::Instant::now();
     mdx::execute(&model, &mdx::parse_query(q).unwrap(), MdxOptions::default(), &AllowAll).unwrap();
     let took = began.elapsed();

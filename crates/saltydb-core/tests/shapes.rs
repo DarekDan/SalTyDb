@@ -4,6 +4,10 @@
 //! `NON EMPTY` over all of it. What a query must show is worked out here
 //! from single cell reads, independently of the query engine.
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
@@ -236,16 +240,20 @@ fn close(a: &[Vec<f64>], b: &[Vec<f64>]) -> bool {
 #[test]
 fn ordered_rows_of_an_alternate_hierarchy() {
     let (_d, db) = db();
-    let q = "WITH
+    let q = concat!(
+        "WITH
         SET [w] AS {([Scenario].[Scenario].[Plan], [Figure].[Figure].[Amount])}
         SET [rows] AS Order(
             {[Depot].[By Size].[Large].Children, [Depot].[By Size].[Small].Children},
             [Depot].[By Size].CurrentMember.Properties(\"Rank\", TYPED), BASC)
-        SET [lines] AS {{[Line].[Line].[Fees]}, Tm1FilterByLevel(Descendants([Line].[Line].[Costs]), 0)}
+        SET [lines] AS {{[Line].[Line].[Fees]}, ",
+        name_prefix!(),
+        "FilterByLevel(Descendants([Line].[Line].[Costs]), 0)}
         SET [cols] AS {[Month].[Month].[H1], [Month].[Month].[H1].Children}
         SELECT NON EMPTY({{[cols]}}) DIMENSION PROPERTIES MEMBER_NAME ON 0,
                NON EMPTY({{[rows] * [lines]}}) DIMENSION PROPERTIES [Depot].[By Size].[Kind], MEMBER_NAME ON 1
-        FROM [Orders] WHERE [w].Item(0)";
+        FROM [Orders] WHERE [w].Item(0)"
+    );
     let r = run(&db, q, true);
     // By rank: D2 (1), D4 (2), D1 (3), D5 (4), D3 (5).
     let months = ["H1", "M01", "M02", "M03", "M04", "M05", "M06"];
@@ -275,20 +283,20 @@ fn ordered_rows_of_an_alternate_hierarchy() {
 #[test]
 fn layered_calculated_members_and_top_rows() {
     let (_d, db) = db();
-    let q = "WITH
+    let q = concat!("WITH
         SET [vs] AS {[Scenario].[Scenario].[Gap]}
         SET [fig] AS {[Figure].[Figure].[Amount], [Figure].[Figure].[Units]}
         SET [slice] AS {(
             {Intersect({[Figure].[Figure].[Amount]}, [fig]), [fig]}.Item(0).Item(0),
             {Intersect({[Scenario].[Scenario].[Gap]}, [vs]), [vs]}.Item(0).Item(0))}
-        SET [top] AS {TopCount(Filter({{TM1SubsetAll([Line].[Line])}}, IsLeaf([Line].[Line].CurrentMember)), 2, ([Depot].[Depot].[Pair]))}
+        SET [top] AS {TopCount(Filter({{", name_prefix!(), "SubsetAll([Line].[Line])}}, IsLeaf([Line].[Line].CurrentMember)), 2, ([Depot].[Depot].[Pair]))}
         SET [pair] AS {[Depot].[Depot].[Pair]}
-        SET [months] AS {Tm1FilterByLevel(Tm1SubsetAll([Month].[Month]), 0)}
+        SET [months] AS {", name_prefix!(), "FilterByLevel(", name_prefix!(), "SubsetAll([Month].[Month]), 0)}
         MEMBER [Scenario].[Scenario].[Gap] AS [Scenario].[Scenario].[Plan] - [Scenario].[Scenario].[Booked], SOLVE_ORDER=2
         MEMBER [Depot].[Depot].[Pair] AS Aggregate({[Depot].[Depot].[North], [Depot].[Depot].[D4], [Depot].[Depot].[All Depots^South^D5]}), SOLVE_ORDER=3
         SELECT NON EMPTY({{[pair] * [months]}}) DIMENSION PROPERTIES MEMBER_NAME ON 0,
                NON EMPTY({{[top]}}) DIMENSION PROPERTIES MEMBER_NAME ON 1
-        FROM [Orders] WHERE [slice].Item(0) DIMENSION PROPERTIES MEMBER_NAME";
+        FROM [Orders] WHERE [slice].Item(0) DIMENSION PROPERTIES MEMBER_NAME");
     let r = run(&db, q, true);
     // Pair of Gap = all depots, Plan less Booked.
     let gap = |month: &str, line: &str| {
@@ -312,17 +320,25 @@ fn layered_calculated_members_and_top_rows() {
 #[test]
 fn subsets_and_loose_names() {
     let (_d, db) = db();
-    let q = "WITH
+    let q = concat!(
+        "WITH
         SET [slice] AS {([Scenario].[Scenario].[Booked], [Month].[Month].[M02], [Figure].[Figure].[Amount])}
-        SET [lines] AS Tm1SubsetToSet([Line].[Line], \"Shown\", \"PUBLIC\")
+        SET [lines] AS ",
+        name_prefix!(),
+        "SubsetToSet([Line].[Line], \"Shown\", \"PUBLIC\")
         SET [depots] AS {
             {[Depot].[Depot].[All Depots]}, {[Depot].[Rest]}, {[Depot].[Watched Total]},
-            Except({Distinct(Tm1SubsetToSet([Depot], \"Watched\", \"PUBLIC\"))}, {{[Depot].[Depot].[All Depots]}})}
+            Except({Distinct(",
+        name_prefix!(),
+        "SubsetToSet([Depot], \"Watched\", \"PUBLIC\"))}, {{[Depot].[Depot].[All Depots]}})}
         MEMBER [Depot].[Rest] AS [Depot].[Watched Total] - [Depot].[All Depots], SOLVE_ORDER=7
-        MEMBER [Depot].[Watched Total] AS Sum(Except(Distinct(Tm1SubsetToSet([Depot], \"Watched\", \"PUBLIC\")), {[Depot].[All Depots]})), SOLVE_ORDER=7
+        MEMBER [Depot].[Watched Total] AS Sum(Except(Distinct(",
+        name_prefix!(),
+        "SubsetToSet([Depot], \"Watched\", \"PUBLIC\")), {[Depot].[All Depots]})), SOLVE_ORDER=7
         SELECT {{[depots]}} DIMENSION PROPERTIES [Depot].[Depot].[Kind], MEMBER_NAME ON 0,
                {{[lines]}} DIMENSION PROPERTIES MEMBER_NAME ON 1
-        FROM [Orders] WHERE [slice].Item(0) DIMENSION PROPERTIES MEMBER_NAME";
+        FROM [Orders] WHERE [slice].Item(0) DIMENSION PROPERTIES MEMBER_NAME"
+    );
     let r = run(&db, q, false);
     assert_eq!(names(&r, 0), ["All Depots", "Rest", "Watched Total", "D1", "D4"]);
     assert_eq!(names(&r, 1), ["Result", "Fees", "Rent"]);
@@ -352,12 +368,12 @@ fn subsets_and_loose_names() {
 #[test]
 fn spacer_columns_and_period_differences() {
     let (_d, db) = db();
-    let first = "Tm1SubsetToSet([Month].[Month], \"Open Months\", \"public\").Item(0).Item(0)";
+    let first = concat!(name_prefix!(), "SubsetToSet([Month].[Month], \"Open Months\", \"public\").Item(0).Item(0)");
     let q = format!(
         "WITH
         SET [prev] AS {{{{{first}.Lag(1)}}}}
         SET [booked] AS {{[Scenario].[Scenario].[Reported^Booked]}}
-        SET [open] AS {{Tm1SubsetToSet([Month].[Month], \"Open Months\", \"public\")}}
+        SET [open] AS {{{NAME_PREFIX}SubsetToSet([Month].[Month], \"Open Months\", \"public\")}}
         SET [plan] AS {{[Scenario].[Scenario].[Plan]}}
         SET [blank] AS {{[Month].[Month].[Spacer]}}
         SET [move] AS {{[Scenario].[Scenario].[Move]}}

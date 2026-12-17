@@ -2,6 +2,8 @@
 //! run with `--ignored --nocapture`). In a file of its own: it counts every
 //! allocation of the test binary.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::config::{DatabaseConfig, SyncMode};
 use saltydb_core::ops::Op;
 use saltydb_core::Database;
@@ -170,7 +172,7 @@ fn memory_of_data_sources() {
     let mut p = ti::Process::new("Export");
     p.prolog = "ViewCreate('Grid', 'all'); ViewExtractSkipZeroesSet('Grid', 'all', 1); n = 0; t = 0;".into();
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("Grid".into())),
             ("view".into(), SourceValue::Text("all".into())),
@@ -371,7 +373,7 @@ fn memory_of_zero_out_and_rule_extract() {
     let mut p = ti::Process::new("Export");
     p.prolog = "ViewCreate('Ruled', 'all'); n = 0; t = 0;".into();
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("Ruled".into())),
             ("view".into(), SourceValue::Text("all".into())),
@@ -793,10 +795,14 @@ fn memory_of_totals_over_every_rule_leaf() {
         ),
     }])
     .unwrap();
-    let q = saltydb_core::mdx::parse_query(
-        "SELECT {TM1SUBSETALL([Draft].[Draft])} ON 0, {TM1SUBSETALL([Season].[Season])} ON 1 FROM [Ledger] \
-         WHERE ([Unit].[Unit].[All Units], [Line].[Line].[Net], [Coin].[Coin].[Common])",
-    )
+    let q = saltydb_core::mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "SUBSETALL([Draft].[Draft])} ON 0, {",
+        name_prefix!(),
+        "SUBSETALL([Season].[Season])} ON 1 FROM [Ledger] \
+         WHERE ([Unit].[Unit].[All Units], [Line].[Line].[Net], [Coin].[Coin].[Common])"
+    ))
     .unwrap();
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);

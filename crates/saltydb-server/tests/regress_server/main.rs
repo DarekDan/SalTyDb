@@ -2,6 +2,10 @@
 //! every test starts a server of its own on a port of its own. Expected
 //! values are worked out by hand or were read from the reference server.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::Arc;
@@ -195,7 +199,7 @@ pub fn small(s: &Server) {
 
 #[track_caller]
 pub fn put(s: &Server, a: &str, m: &str, v: impl Into<Value>) {
-    let r = s.post("Cubes('C')/tm1.Update", update(a, m, v));
+    let r = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update(a, m, v));
     assert_eq!(r.status, 204, "{}", r.text);
 }
 
@@ -265,7 +269,7 @@ pub fn right(s: &Server, cube: &str, object: &str, group: &str, level: &str) {
     admin(
         s,
         "POST",
-        &format!("Cubes('{cube}')/tm1.Update"),
+        &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
         json!({ "Cells": [{ "Tuple": [object, group] }], "Value": level }),
     );
 }

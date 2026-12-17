@@ -2,6 +2,8 @@
 //! blocks were asked for (in a file of its own: it counts every allocation
 //! of the test binary).
 
+use saltydb_core::compat::NAME_PREFIX;
+
 use saltydb_core::config::{DatabaseConfig, SyncMode};
 use saltydb_core::mdx::{self, AllowAll, MdxOptions};
 use saltydb_core::ops::Op;
@@ -133,7 +135,7 @@ fn lifts(docks: usize, cranes: usize, cells: usize) -> (tempfile::TempDir, std::
 fn memory_of_large_sets() {
     let _one = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, db) = lifts(1000, 1000, 800_000);
-    let leaves = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 0)}}");
+    let leaves = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 0)}}");
     let (docks, cranes, shifts) = (leaves("Dock"), leaves("Crane"), leaves("Shift"));
     let pairs = format!("WITH SET [Pairs] AS NONEMPTY({{{docks} * {cranes}}}, {{[Shift].[Shift].[s0]}}) ");
     let queries = [
@@ -198,7 +200,7 @@ const DOCKS: usize = 4000;
 const CRANES: usize = 25;
 
 fn leaves(d: &str) -> String {
-    format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 0)}}")
+    format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 0)}}")
 }
 
 /// `Order`, `TopCount` and `BottomCount` of a set of the query's order it

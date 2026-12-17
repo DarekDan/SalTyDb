@@ -9,6 +9,8 @@
 //! write the new figures: `SALTYDB_ACCEPT_COUNTERS=1 cargo test -p
 //! saltydb-core --test work_counters`.
 
+use saltydb_core::name_prefix;
+
 use std::collections::BTreeMap;
 
 use saltydb_core::config::SyncMode;
@@ -242,10 +244,14 @@ fn a_balance_carried_forward() {
     // Carried at the last month: every month's net result (the first month
     // carries none in, and adds its own).
     let carried: Vec<f64> = (0..UNITS).map(|u| net[u].iter().sum()).collect();
-    let one_month = mdx::parse_query(
-        "SELECT {[Month].[Month].[m12]} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Unit].[Unit])}, 0)} ON 1 \
-         FROM [Book] WHERE ([Desk].[Desk].[All Desks], [Line].[Line].[Carried])",
-    )
+    let one_month = mdx::parse_query(concat!(
+        "SELECT {[Month].[Month].[m12]} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Unit].[Unit])}, 0)} ON 1 \
+         FROM [Book] WHERE ([Desk].[Desk].[All Desks], [Line].[Line].[Carried])"
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &one_month, MdxOptions::default(), &AllowAll).unwrap();
@@ -256,11 +262,19 @@ fn a_balance_carried_forward() {
     // Cold again: every line of every unit at the last month.
     db.execute(vec![Op::SetRules { cube: "Book".into(), rules: None }]).unwrap();
     db.execute(vec![Op::SetRules { cube: "Book".into(), rules: Some(rules.into()) }]).unwrap();
-    let every_line = mdx::parse_query(
-        "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Line].[Line])}, 0)} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
-         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])",
-    )
+    let every_line = mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Line].[Line])}, 0)} ON 0, \
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
+         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])"
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &every_line, MdxOptions::default(), &AllowAll).unwrap();
@@ -356,11 +370,15 @@ fn revenue_from_a_price_list() {
         rules: Some("['Revenue'] = N: ['Qty'] * DB('Price', !Product, !Month);\n".into()),
     }])
     .unwrap();
-    let groups = mdx::parse_query(
+    let groups = mdx::parse_query(concat!(
         "SELECT {[Month].[Month].[Q0], [Month].[Month].[Q1], [Month].[Month].[Q2], [Month].[Month].[Q3]} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 1)} ON 1 FROM [Sales] \
-         WHERE ([Store].[Store].[All Stores], [Measure].[Measure].[Revenue])",
-    )
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Product].[Product])}, 1)} ON 1 FROM [Sales] \
+         WHERE ([Store].[Store].[All Stores], [Measure].[Measure].[Revenue])"
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &groups, MdxOptions::default(), &AllowAll).unwrap();

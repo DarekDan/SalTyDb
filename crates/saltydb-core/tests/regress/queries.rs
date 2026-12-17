@@ -1,6 +1,10 @@
 //! Queries: clauses, properties, limits, several hierarchies, sandwiches of
 //! set functions with rules, text cells, errors that must not panic.
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 use saltydb_core::{AttrValue, AttributeKind, Op};
 
 use crate::*;
@@ -64,9 +68,9 @@ fn a_filter_by_another_measure() {
 #[test]
 fn text_cells_on_an_axis() {
     let db = filled();
-    let q = "SELECT {TM1SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[s])";
+    let q = concat!("SELECT {", name_prefix!(), "SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[s])");
     assert_eq!(values(&db, q), "'all' 'note' '' ''");
-    let q = "SELECT NON EMPTY {TM1SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[s])";
+    let q = concat!("SELECT NON EMPTY {", name_prefix!(), "SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[s])");
     assert_eq!(axis(&db, q, 0), "Tot a");
 }
 
@@ -205,7 +209,10 @@ fn queries_beside_writes_see_one_state() {
         for _ in 0..4 {
             s.spawn(|| {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let v = values(&db, "SELECT {TM1SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[v])");
+                    let v = values(
+                        &db,
+                        concat!("SELECT {", name_prefix!(), "SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[v])"),
+                    );
                     let parts: Vec<&str> = v.split(' ').collect();
                     // The total of three equal values weighted 1, 1 and -1 is that value.
                     assert!(parts.iter().all(|p| p == &parts[0]), "{v}");
@@ -314,15 +321,15 @@ fn text_and_powers_in_queries() {
     assert_eq!(of(&format!("Intersect({twice}, {{[A].[A].[a]}})")), of("{[A].[A].[a]}"));
 }
 
-/// A set of missing members with `TM1IGNORE_BADTUPLES` has no hierarchy:
+/// A set of missing members with `compat::IGNORE_BAD_TUPLES` has no hierarchy:
 /// the dimension is on the slicer (an empty set made by a function keeps
 /// its hierarchy).
 #[test]
 fn a_set_of_missing_members_left_out() {
     let db = small();
-    let axes = |set: &str| query(&db, &format!("SELECT TM1IGNORE_BADTUPLES {set} ON 0 FROM [C]")).axes.len();
+    let axes = |set: &str| query(&db, &format!("SELECT {NAME_PREFIX}IGNORE_BADTUPLES {set} ON 0 FROM [C]")).axes.len();
     let slicer = |set: &str| {
-        let r = query(&db, &format!("SELECT TM1IGNORE_BADTUPLES {set} ON 0 FROM [C]"));
+        let r = query(&db, &format!("SELECT {NAME_PREFIX}IGNORE_BADTUPLES {set} ON 0 FROM [C]"));
         r.axes[1].tuples.first().map(|t| t.len())
     };
     assert_eq!((axes("{[A].[A].[nope]}"), slicer("{[A].[A].[nope]}")), (2, Some(2)));
@@ -361,7 +368,7 @@ fn non_empty_of_a_product_walked_in_blocks() {
         at.dedup();
         at.iter().take(first).map(|(a, b)| format!("a{a}|b{b}")).collect::<Vec<_>>().join(" ")
     };
-    let product = "CrossJoin(TM1SUBSETALL([nA]), TM1SUBSETALL([nB]))";
+    let product = concat!("CrossJoin(", name_prefix!(), "SUBSETALL([nA]), ", name_prefix!(), "SUBSETALL([nB]))");
     let d = MdxOptions::default();
     for opts in [d, MdxOptions { dense_non_empty: true, ..d }, MdxOptions { cell_by_cell: true, ..d }] {
         let rows = |set: &str| {
@@ -378,7 +385,13 @@ fn non_empty_of_a_product_walked_in_blocks() {
         assert_eq!(rows(&format!("NonEmpty({product}, {{[nM].[nM].[w]}})")), expected(&["w"], usize::MAX));
         assert_eq!(rows(&format!("Head(NonEmpty({product}, {{[nM].[nM].[v]}}), 7)")), expected(&["v"], 7));
         // (All three sets kept, on the one axis.)
-        let q = "SELECT {NonEmptyCrossJoin(TM1SUBSETALL([nA]), TM1SUBSETALL([nB]), {[nM].[nM].[w]})} ON 0 FROM [nC]";
+        let q = concat!(
+            "SELECT {NonEmptyCrossJoin(",
+            name_prefix!(),
+            "SUBSETALL([nA]), ",
+            name_prefix!(),
+            "SUBSETALL([nB]), {[nM].[nM].[w]})} ON 0 FROM [nC]"
+        );
         let r = mdx::execute(&db.model(), &mdx::parse_query(q).unwrap(), opts, &AllowAll).unwrap();
         let kept: Vec<String> = r.axes[0]
             .tuples
@@ -429,7 +442,13 @@ fn non_empty_over_rule_cells_starts_from_the_cells_that_can_hold_something() {
         put(&db, "C", &[&format!("a{i}"), &format!("b{}", (i * 7) % 200), "v"], i as f64 + 1.0);
     }
     rules(&db, "C", "['w'] = N: ['v'] * 2;");
-    let q = "SELECT {[M].[M].[w]} ON 0, NON EMPTY {CROSSJOIN({TM1SUBSETALL([A].[A])}, {TM1SUBSETALL([B].[B])})} ON 1 FROM [C]";
+    let q = concat!(
+        "SELECT {[M].[M].[w]} ON 0, NON EMPTY {CROSSJOIN({",
+        name_prefix!(),
+        "SUBSETALL([A].[A])}, {",
+        name_prefix!(),
+        "SUBSETALL([B].[B])})} ON 1 FROM [C]"
+    );
     let _ = saltydb_core::rules::stats::take();
     let r = query(&db, q);
     let s = saltydb_core::rules::stats::take();

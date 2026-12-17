@@ -1,5 +1,12 @@
 //! REST features checked over HTTP against an in-process server.
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_core::compat::NAME_PREFIX;
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 
@@ -296,7 +303,7 @@ fn property_model(base: &str) {
         let (s, v) = call(
             base,
             "POST",
-            &format!("Cubes('{cube}')/tm1.Update"),
+            &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": tuple }], "Value": value }),
         );
         assert!(s < 300, "{s}: {v}");
@@ -744,7 +751,7 @@ fn session_subsets() {
         assert_eq!(s, 201, "{v}");
         v["Tuples"].as_array().unwrap().iter().map(|t| t["Members"][0]["Name"].as_str().unwrap().to_string()).collect()
     };
-    let pick = "{TM1SUBSETTOSET([Region].[Region], \"Pick\")}";
+    let pick = concat!("{", name_prefix!(), "SUBSETTOSET([Region].[Region], \"Pick\")}");
     // A public subset of the name, then the session's own.
     let (s, _) =
         call(&base, "POST", &format!("{h}/Subsets"), json!({ "Name": "Pick", "Elements@odata.bind": [el("North")] }));
@@ -753,7 +760,7 @@ fn session_subsets() {
     let (s, v) = call(
         &base,
         "POST",
-        &format!("{h}/tm1.CreateSessionSubset?$select=Name,UniqueName&$format=application/json;odata.metadata=none"),
+        &format!("{h}/{SCHEMA_ALIAS}.CreateSessionSubset?$select=Name,UniqueName&$format=application/json;odata.metadata=none"),
         json!({ "Subset": { "Name": "Pick", "Elements@odata.bind": [el("South")] } }),
     );
     assert_eq!(s, 201, "{v}");
@@ -790,23 +797,28 @@ fn session_subsets() {
     let (s, v) = call(
         &base,
         "POST",
-        &format!("{h}/tm1.CreateSessionSubset"),
+        &format!("{h}/{SCHEMA_ALIAS}.CreateSessionSubset"),
         json!({ "Subset": { "Expression": "{[Region].[Region].Members}" } }),
     );
     assert_eq!(s, 201, "{v}");
     let generated = v["Name"].as_str().unwrap().to_string();
     assert!(!generated.is_empty());
-    assert_eq!(names(&format!("{{TM1SUBSETTOSET([Region].[Region], \"{generated}\")}}")), ["North", "South"]);
-    let (s, _) = call(&base, "POST", &format!("{h}/tm1.CreateSessionSubset"), json!({ "Subset": { "Name": "pick" } }));
+    assert_eq!(names(&format!("{{{NAME_PREFIX}SUBSETTOSET([Region].[Region], \"{generated}\")}}")), ["North", "South"]);
+    let (s, _) = call(
+        &base,
+        "POST",
+        &format!("{h}/{SCHEMA_ALIAS}.CreateSessionSubset"),
+        json!({ "Subset": { "Name": "pick" } }),
+    );
     assert_eq!(s, 400);
     let (s, _) = call(
         &base,
         "POST",
-        &format!("{h}/tm1.CreateSessionSubset"),
+        &format!("{h}/{SCHEMA_ALIAS}.CreateSessionSubset"),
         json!({ "Subset": { "Name": "Other", "Elements@odata.bind": [el("Nope")] } }),
     );
     assert!(s >= 400);
-    let (s, _) = call(&base, "POST", &format!("{h}/tm1.CreateSessionSubset"), json!({}));
+    let (s, _) = call(&base, "POST", &format!("{h}/{SCHEMA_ALIAS}.CreateSessionSubset"), json!({}));
     assert_eq!(s, 400);
     // Deleted: the public subset shows again.
     let (s, _) = call(&base, "DELETE", &format!("{h}/SessionSubsets('Pick')"), Value::Null);
@@ -854,7 +866,7 @@ fn mdx_comments_are_skipped_everywhere() {
         &base,
         "POST",
         "ExecuteMDXSetExpression?$expand=Tuples($expand=Members($select=Name))",
-        json!({ "MDX": "{TM1SubsetToSet([Region].[Region], \"Noted\")} // through the subset" }),
+        json!({ "MDX": concat!("{", name_prefix!(), "SubsetToSet([Region].[Region], \"Noted\")} // through the subset") }),
     );
     assert_eq!(s, 201, "{v}");
     assert_eq!(names_of(&v["Tuples"]), both, "a dynamic subset in a set expression");
@@ -870,11 +882,12 @@ fn mdx_comments_are_skipped_everywhere() {
         &base,
         "POST",
         "Cubes('Sales')/Views",
-        json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Noted", "MDX": query }),
+        json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Noted", "MDX": query }),
     );
     assert_eq!(s, 201, "{v}");
     assert_eq!(v["MDX"], json!(query), "the query is kept as written");
-    let (s, v) = call(&base, "POST", &format!("Cubes('Sales')/Views('Noted')/tm1.Execute?{axes}"), Value::Null);
+    let (s, v) =
+        call(&base, "POST", &format!("Cubes('Sales')/Views('Noted')/{SCHEMA_ALIAS}.Execute?{axes}"), Value::Null);
     assert_eq!(s, 201, "{v}");
     assert_eq!(names_of(&v["Axes"][1]["Tuples"]), ["South"], "an MDX view");
 
@@ -885,7 +898,7 @@ fn mdx_comments_are_skipped_everywhere() {
             "POST",
             "Cubes('Sales')/Views",
             json!({
-                "@odata.type": "ibm.tm1.api.v1.NativeView",
+                "@odata.type": concat!(type_namespace!(), ".NativeView"),
                 "Name": name,
                 "Columns": [{ "Subset": {
                     "Hierarchy@odata.bind": "Dimensions('Measure')/Hierarchies('Measure')",
@@ -895,7 +908,8 @@ fn mdx_comments_are_skipped_everywhere() {
             }),
         );
         assert_eq!(s, 201, "{v}");
-        let (s, v) = call(&base, "POST", &format!("Cubes('Sales')/Views('{name}')/tm1.Execute?{axes}"), Value::Null);
+        let (s, v) =
+            call(&base, "POST", &format!("Cubes('Sales')/Views('{name}')/{SCHEMA_ALIAS}.Execute?{axes}"), Value::Null);
         assert_eq!(s, 201, "{name}: {v}");
         let want: &[&str] = if name == "NativeSet" { &both } else { &["South"] };
         assert_eq!(names_of(&v["Axes"][0]["Tuples"]), ["Units"], "{name}");
@@ -926,7 +940,7 @@ fn batch_reads_run_in_parallel() {
     };
     let write = |id: &str, region: &str, v: f64| {
         json!({
-            "id": id, "method": "POST", "url": "Cubes('Sales')/tm1.Update",
+            "id": id, "method": "POST", "url": concat!("Cubes('Sales')/", schema_alias!(), ".Update"),
             "headers": { "Content-Type": "application/json" },
             "body": { "Cells": [cell(region)], "Value": v }
         })
@@ -973,7 +987,7 @@ fn processes_run_inside_a_sandbox() {
     ] }] });
     let mut write = cells.clone();
     write["Value"] = json!(5);
-    let (s, _) = call(&base, "POST", "Cubes('Sales')/tm1.Update", write);
+    let (s, _) = call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), write);
     assert_eq!(s, 204);
     let (s, _) = call(&base, "POST", "Sandboxes", json!({ "Name": "Plan" }));
     assert_eq!(s, 201);
@@ -993,12 +1007,17 @@ fn processes_run_inside_a_sandbox() {
     assert_eq!(s, 201, "{v}");
     // Twice inside the sandbox: 5 -> 10 -> 20 there, the base data as it was.
     for expected in [10, 20] {
-        let (s, v) = call(&base, "POST", "Processes('double')/tm1.ExecuteWithReturn?!sandbox=Plan", json!({}));
+        let (s, v) = call(
+            &base,
+            "POST",
+            concat!("Processes('double')/", schema_alias!(), ".ExecuteWithReturn?!sandbox=Plan"),
+            json!({}),
+        );
         assert_eq!((s, &v["ProcessExecuteStatusCode"]), (201, &json!("CompletedSuccessfully")), "{v}");
         assert_eq!((north("?!sandbox=Plan"), north("")), (json!(expected), json!(5)));
     }
     // Without the sandbox: the base data, and the sandbox keeps its own value.
-    let (s, v) = call(&base, "POST", "Processes('double')/tm1.ExecuteWithReturn", json!({}));
+    let (s, v) = call(&base, "POST", concat!("Processes('double')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert_eq!((s, &v["ProcessExecuteStatusCode"]), (201, &json!("CompletedSuccessfully")), "{v}");
     assert_eq!((north("?!sandbox=Plan"), north("")), (json!(20), json!(10)));
     // A process chooses its sandbox itself, too.
@@ -1010,7 +1029,12 @@ fn processes_run_inside_a_sandbox() {
     );
     assert_eq!((s, &v["ProcessExecuteStatusCode"]), (201, &json!("CompletedSuccessfully")), "{v}");
     assert_eq!((north("?!sandbox=Plan"), north("")), (json!(1), json!(10)));
-    let (s, _) = call(&base, "POST", "Processes('double')/tm1.ExecuteWithReturn?!sandbox=Nope", json!({}));
+    let (s, _) = call(
+        &base,
+        "POST",
+        concat!("Processes('double')/", schema_alias!(), ".ExecuteWithReturn?!sandbox=Nope"),
+        json!({}),
+    );
     assert_eq!(s, 400);
 }
 
@@ -1042,7 +1066,7 @@ fn percent_encoded_element_paths_address_cells() {
         "Dimensions('Sales%20Area')/Hierarchies('Sales%20Area')/Elements('South%20West')",
         "Dimensions('Fig')/Hierarchies('Fig')/Elements('Units')"
     ] }], "Value": 7 });
-    let (s, v) = call(&base, "POST", "Cubes('Wharf')/tm1.Update", encoded);
+    let (s, v) = call(&base, "POST", concat!("Cubes('Wharf')/", schema_alias!(), ".Update"), encoded);
     assert_eq!(s, 204, "{v}");
     let (s, v) = call(
         &base,
@@ -1159,13 +1183,17 @@ fn drill_through() {
     let (s, v) = call(
         &base,
         "POST",
-        &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Detail')/tm1.Execute?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value)"),
+        &format!("Cellsets('{id}')/Cells(0)/DrillthroughScripts('Detail')/{SCHEMA_ALIAS}.Execute?$expand=Axes($expand=Tuples($expand=Members($select=Name))),Cells($select=Value)"),
         json!({}),
     );
     assert_eq!(s, 201, "{v}");
     assert_eq!(v["Axes"][1]["Tuples"][0]["Members"][0]["Name"], json!("North"), "{v}");
-    let (s, v) =
-        call(&base, "POST", &format!("Cellsets('{id}')/Cells(1)/DrillthroughScripts('Rows')/tm1.Execute"), json!({}));
+    let (s, v) = call(
+        &base,
+        "POST",
+        &format!("Cellsets('{id}')/Cells(1)/DrillthroughScripts('Rows')/{SCHEMA_ALIAS}.Execute"),
+        json!({}),
+    );
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["value"], json!([{ "vLabelRow": "x", "vQtyRow": "1" }, { "vLabelRow": "y", "vQtyRow": "2" }]));
     // Cleared: no drill any more.
@@ -1191,8 +1219,8 @@ fn logs_documents_and_startup_chores() {
         "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
     ] }], "Value": v })
     };
-    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", cells(3)).0, 204);
-    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", cells(4)).0, 204);
+    assert_eq!(call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), cells(3)).0, 204);
+    assert_eq!(call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), cells(4)).0, 204);
     let (s, v) = call(
         &base,
         "GET",
@@ -1219,7 +1247,12 @@ fn logs_documents_and_startup_chores() {
         let updates: Vec<Value> = (0..500)
             .map(|i| json!({ "Tuple": ["North", "Units"], "Value": 1000 + (batch * 500 + i) * 7 % 1500 }))
             .collect();
-        let (s, v) = call(&base, "POST", "Cubes('Sales')/tm1.UpdateCells", json!({ "Updates": updates }));
+        let (s, v) = call(
+            &base,
+            "POST",
+            concat!("Cubes('Sales')/", schema_alias!(), ".UpdateCells"),
+            json!({ "Updates": updates }),
+        );
         assert!(s < 300, "{v}");
     }
     let (s, v) = call(
@@ -1244,7 +1277,7 @@ fn logs_documents_and_startup_chores() {
         &base,
         "POST",
         "Contents('Blobs')/Contents",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "tariffs.csv", "Name": "tariffs.csv" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "tariffs.csv", "Name": "tariffs.csv" }),
     );
     assert_eq!(s, 201, "{v}");
     let put =
@@ -1262,7 +1295,7 @@ fn logs_documents_and_startup_chores() {
         &base,
         "POST",
         "Contents('Blobs')/Contents",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "../x" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "../x" }),
     );
     assert_eq!(s, 400);
     // A startup chore runs when asked for at start.
@@ -1402,8 +1435,20 @@ fn capabilities_operations_admin_and_password_policy() {
             "Dimensions('}Groups')/Hierarchies('}Groups')/Elements('Forecasters')"
         ] }], "Value": "DENY" })
     };
-    assert_eq!(as_user(&admin, "POST", "Cubes('}Capabilities')/tm1.Update", deny("UseSandbox")).0, 204);
-    assert_eq!(as_user(&admin, "POST", "Cubes('}Capabilities')/tm1.Update", deny("Allow Spreading")).0, 204);
+    assert_eq!(
+        as_user(&admin, "POST", concat!("Cubes('}Capabilities')/", schema_alias!(), ".Update"), deny("UseSandbox")).0,
+        204
+    );
+    assert_eq!(
+        as_user(
+            &admin,
+            "POST",
+            concat!("Cubes('}Capabilities')/", schema_alias!(), ".Update"),
+            deny("Allow Spreading")
+        )
+        .0,
+        204
+    );
     let ann = auth("ann", "long enough");
     let (s, v) = as_user(&ann, "POST", "Sandboxes", json!({ "Name": "Mine" }));
     assert!(s >= 400 && v["error"]["code"] == json!("63"), "{s} {v}");
@@ -1411,7 +1456,7 @@ fn capabilities_operations_admin_and_password_policy() {
         "Dimensions('Region')/Hierarchies('Region')/Elements('North')",
         "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
     ] }], "Value": "P100" });
-    assert_eq!(as_user(&ann, "POST", "Cubes('Sales')/tm1.Update", spread).0, 403);
+    assert_eq!(as_user(&ann, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), spread).0, 403);
     // The logs: OperationsAdmin, not a planner.
     let ops = auth("ops", "long enough");
     assert_eq!(as_user(&ops, "GET", "MessageLogEntries?$top=1", Value::Null).0, 200);
@@ -1936,7 +1981,7 @@ fn storage_advice_weighs_the_orders_of_a_cubes_dimensions() {
         "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
     ] }] });
     write["Value"] = json!(5);
-    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", write).0, 204);
+    assert_eq!(call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), write).0, 204);
     let (s, advice) = call(&base, "POST", "Cubes('Sales')/saltydb.StorageAdvice", Value::Null);
     assert_eq!(s, 200, "{advice}");
     assert!(advice["BytesPerCell"].as_f64().unwrap() > 0.0, "{advice}");
@@ -2148,7 +2193,7 @@ fn administrators_are_out_of_a_security_administrators_reach() {
         call(
             &keeper,
             "POST",
-            "Cubes('%7DClientGroups')/tm1.Update",
+            concat!("Cubes('%7DClientGroups')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('}Clients')/Hierarchies('}Clients')/Elements('keeper')", "Dimensions('}Groups')/Hierarchies('}Groups')/Elements('ADMIN')"] }], "Value": "ADMIN" }),
         ),
         "membership as a cell",
@@ -2279,7 +2324,7 @@ fn async_results_and_documents_are_not_everyones() {
         "POST",
         "Contents('Blobs')/Contents",
         &[],
-        json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "ledger.csv", "Name": "ledger.csv" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "ledger.csv", "Name": "ledger.csv" }),
     );
     assert!(made.status == 201, "{} {}", made.status, made.text);
     let listed = |who: &str| as_user(who, "GET", "Contents('Blobs')/Contents", &[], Value::Null);
@@ -2391,7 +2436,7 @@ fn cell_properties_left_out_of_a_query_are_there_when_asked_for() {
     let (s, v) = call(
         &base,
         "POST",
-        "Cubes('Sales')/tm1.Update",
+        concat!("Cubes('Sales')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('North')", "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"] }], "Value": 3 }),
     );
     assert!(s < 300, "{s} {v}");
@@ -2439,7 +2484,7 @@ fn cell_properties_left_out_of_a_query_are_there_when_asked_for() {
         call(
             &base,
             "POST",
-            &format!("Cellsets('{id}')/tm1.UpdateCells"),
+            &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
             json!({ "Updates": [{ "Ordinal": ordinal, "Value": value }] }),
         )
     };
@@ -2495,7 +2540,12 @@ fn streamed_responses_keep_the_callers_security() {
         .filter(|&i| i != 7)
         .map(|i| json!({ "Tuple": [format!("p{i:05}"), "surveyors"], "Value": "READ" }))
         .collect();
-    let a = call(&admin, "POST", "Cubes('%7DElementSecurity_Parcel')/tm1.UpdateCells", json!({ "Updates": cells }));
+    let a = call(
+        &admin,
+        "POST",
+        concat!("Cubes('%7DElementSecurity_Parcel')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": cells }),
+    );
     assert!(a.status < 300, "{} {}", a.status, a.text);
     let rowan = auth("rowan", "pw-of-some-length");
     // Held whole: the hidden element is not there.
@@ -2548,7 +2598,7 @@ fn bindings_are_read_decoded() {
     let (status, v) = call(
         &base,
         "POST",
-        "Cubes('Berths')/tm1.Update",
+        concat!("Cubes('Berths')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": [
             "Dimensions('Pier%20Ware')/Hierarchies('Pier%20Ware')/Elements('a%20b')",
             "Dimensions('Quay Toll')/Hierarchies('Quay Toll')/Elements('c')",
@@ -2573,7 +2623,7 @@ fn bindings_are_read_decoded() {
         &base,
         "POST",
         "Cubes('Berths')/Views",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.NativeView", "Name": "Plain",
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".NativeView"), "Name": "Plain",
                 "Columns": [{ "Subset": { "Hierarchy@odata.bind": "Dimensions('Pier%20Ware')/Hierarchies('Pier%20Ware')",
                                           "Elements@odata.bind": ["Dimensions('Pier%20Ware')/Hierarchies('Pier%20Ware')/Elements('a%20b')"] } }],
                 "Rows": [{ "Subset": { "Hierarchy@odata.bind": "Dimensions('Quay Toll')/Hierarchies('Quay Toll')", "Expression": "{[Quay Toll].[Quay Toll].Members}" } }],
@@ -2632,14 +2682,24 @@ fn names_cannot_be_tried_for_hidden_elements() {
         cube("}ElementSecurity_Berth", ["Berth", "}Groups"]);
         let rights: Vec<Value> =
             ["b1", "b3"].iter().map(|e| json!({ "Tuple": [e, "wardens"], "Value": "READ" })).collect();
-        let a = call(&admin, "POST", "Cubes('%7DElementSecurity_Berth')/tm1.UpdateCells", json!({ "Updates": rights }));
+        let a = call(
+            &admin,
+            "POST",
+            concat!("Cubes('%7DElementSecurity_Berth')/", schema_alias!(), ".UpdateCells"),
+            json!({ "Updates": rights }),
+        );
         assert!(a.status < 300, "{} {}", a.status, a.text);
         let values: Vec<Value> = ["b1", "b2", "b3"]
             .iter()
             .enumerate()
             .map(|(i, e)| json!({ "Tuple": [e, "Fee"], "Value": i + 1 }))
             .collect();
-        let a = call(&admin, "POST", "Cubes('Moorings')/tm1.UpdateCells", json!({ "Updates": values }));
+        let a = call(
+            &admin,
+            "POST",
+            concat!("Cubes('Moorings')/", schema_alias!(), ".UpdateCells"),
+            json!({ "Updates": values }),
+        );
         assert!(a.status < 300, "{} {}", a.status, a.text);
         let ask = |who: &str, name: &str| -> Vec<(u16, String)> {
             [
@@ -2841,7 +2901,7 @@ fn element_security_hides_elements_in_every_navigation() {
     for (e, level) in [("A", "READ"), ("Tot", "READ"), ("B", "NONE")] {
         ok(
             "POST",
-            "Cubes('%7DElementSecurity_Plot')/tm1.UpdateCells",
+            concat!("Cubes('%7DElementSecurity_Plot')/", schema_alias!(), ".UpdateCells"),
             json!({ "Updates": [{ "Tuple": [e, "gleaners"], "Value": level }] }),
         );
     }
@@ -2854,7 +2914,7 @@ fn element_security_hides_elements_in_every_navigation() {
     ok(
         "POST",
         "Dimensions('Plot')/Hierarchies('Plot')/Subsets",
-        json!({ "Name": "Dyn", "Expression": "{TM1SUBSETALL([Plot].[Plot])}" }),
+        json!({ "Name": "Dyn", "Expression": concat!("{", name_prefix!(), "SUBSETALL([Plot].[Plot])}") }),
     );
     let piper = auth("piper", "pw-of-some-length");
     let get = |path: &str| {
@@ -3032,7 +3092,7 @@ fn a_list_of_updates_is_written_as_one() {
         assert_eq!(s, 201, "{v}");
         (v["Cells"][0]["Value"].clone(), v["Cells"][1]["Value"].clone())
     };
-    let update = "Cubes('Sales')/tm1.Update";
+    let update = concat!("Cubes('Sales')/", schema_alias!(), ".Update");
     // (The second entry names two cells: its value goes to the first.)
     let (s, v) = call(
         &base,
@@ -3067,7 +3127,7 @@ fn documents_go_to_and_come_from_their_files_as_sent() {
         &base,
         "POST",
         "Contents('Blobs')/Contents",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "ledger.bin" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "ledger.bin" }),
     );
     assert_eq!(s, 201, "{v}");
     // A few megabytes of every byte value, sent and read back whole.
@@ -3180,7 +3240,7 @@ fn numeric_attributes_set_to_zero() {
         let (s, v) = call(
             &base,
             "POST",
-            "Cubes('}ElementAttributes_Gauge')/tm1.Update",
+            concat!("Cubes('}ElementAttributes_Gauge')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Gauge')/Hierarchies('Gauge')/Elements('d')", "Dimensions('}ElementAttributes_Gauge')/Hierarchies('}ElementAttributes_Gauge')/Elements('Reading')"] }], "Value": "0" }),
         );
         assert_eq!(s, 204, "{v}");
@@ -3234,7 +3294,7 @@ fn queries_and_writes_on_dedicated_shard_workers_all_finish() {
         std::thread::spawn(move || {
             for i in 0..80 {
                 let cell = json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Region')/Hierarchies('Region')/Elements('North')", "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"] }], "Value": i.to_string() });
-                let (s, v) = call(&base, "POST", "Cubes('Sales')/tm1.Update", cell);
+                let (s, v) = call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), cell);
                 assert_eq!(s, 204, "write {i}: {v}");
             }
             done_tx.send(()).unwrap();
@@ -3289,7 +3349,7 @@ fn unreadable_dimensions_stay_closed_through_their_cubes() {
     let a = call(
         &admin,
         "POST",
-        "Cubes('%7DDimensionSecurity')/tm1.UpdateCells",
+        concat!("Cubes('%7DDimensionSecurity')/", schema_alias!(), ".UpdateCells"),
         json!({ "Updates": [{ "Tuple": ["Hoistfee", "slipcrew"], "Value": "READ" }] }),
     );
     assert!(a.status < 300, "{} {}", a.status, a.text);
@@ -3377,7 +3437,7 @@ fn security_cubes_and_process_code_are_kept_from_users() {
     let a = call(
         &admin,
         "POST",
-        "Cubes('%7DProcessSecurity')/tm1.UpdateCells",
+        concat!("Cubes('%7DProcessSecurity')/", schema_alias!(), ".UpdateCells"),
         json!({ "Updates": [{ "Tuple": ["Tallyroll", "tallyhands"], "Value": "READ" }] }),
     );
     assert!(a.status < 300, "{} {}", a.status, a.text);
@@ -3393,7 +3453,8 @@ fn security_cubes_and_process_code_are_kept_from_users() {
     let listed = call(&brannock, "GET", "Processes?$select=Name,PrologProcedure", json!({})).json();
     let first = &listed["value"][0];
     assert_eq!((first["Name"].as_str(), first["PrologProcedure"].as_str()), (Some("Tallyroll"), Some("")), "{listed}");
-    let ran = call(&brannock, "POST", "Processes('Tallyroll')/tm1.ExecuteWithReturn", json!({}));
+    let ran =
+        call(&brannock, "POST", concat!("Processes('Tallyroll')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert!(ran.status < 300, "{} {}", ran.status, ran.text);
 
     // Memberships and rights: not the user's to read.
@@ -3614,7 +3675,7 @@ fn logged_changes_name_their_user() {
         let a = call(
             who,
             "POST",
-            "Cubes('Tolls')/tm1.UpdateCells",
+            concat!("Cubes('Tolls')/", schema_alias!(), ".UpdateCells"),
             json!({ "Updates": [{ "Tuple": [at, "Fee"], "Value": v }] }),
         );
         assert!(a.status < 300, "{} {}", a.status, a.text);
@@ -3657,7 +3718,7 @@ fn sign_ins_are_in_the_audit_log() {
     assert_eq!(call(&admin, "GET", "Cubes", Value::Null).status, 200);
     assert_eq!(call(&auth("Admin", "not-it"), "GET", "Cubes", Value::Null).status, 401);
     assert_eq!(call(&auth("nobody", "x"), "GET", "Cubes", Value::Null).status, 401);
-    assert!(call(&admin, "POST", "ActiveSession/tm1.Close", json!({})).status < 300);
+    assert!(call(&admin, "POST", concat!("ActiveSession/", schema_alias!(), ".Close"), json!({})).status < 300);
     let a = call(&admin, "GET", "AuditLogEntries?$filter=ObjectType%20eq%20'User'", Value::Null);
     let lines: Vec<String> = a.json()["value"]
         .as_array()
@@ -3760,10 +3821,10 @@ fn caches_are_kept_within_their_budget() {
         .map(|i| json!({ "Cells": [{ "Tuple@odata.bind": [format!("Dimensions('Berm')/Hierarchies('Berm')/Elements('Berm{i:03}')"), format!("Dimensions('Sluice')/Hierarchies('Sluice')/Elements('Sluice{:03}')", (i * 7) % 150)] }], "Value": i + 1 }))
         .collect();
     for c in cells {
-        let (s, v) = call(&base, "POST", "Cubes('Levee')/tm1.Update", c);
+        let (s, v) = call(&base, "POST", concat!("Cubes('Levee')/", schema_alias!(), ".Update"), c);
         assert!(s < 300, "{v}");
     }
-    let mdx = json!({ "MDX": "SELECT {TM1SUBSETALL([Berm].[Berm])} ON 0, {TM1SUBSETALL([Sluice].[Sluice])} ON 1 FROM [Levee]" });
+    let mdx = json!({ "MDX": concat!("SELECT {", name_prefix!(), "SUBSETALL([Berm].[Berm])} ON 0, {", name_prefix!(), "SUBSETALL([Sluice].[Sluice])} ON 1 FROM [Levee]") });
     let total = |v: &Value| -> f64 { v["Cells"].as_array().unwrap().iter().filter_map(|c| c["Value"].as_f64()).sum() };
     let (s, first) = call(&base, "POST", "ExecuteMDX?$expand=Cells($select=Value)", mdx.clone());
     assert_eq!(s, 201, "{first}");
@@ -3971,8 +4032,8 @@ fn transaction_log_entries_show_old_values_when_asked() {
         "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"
     ] }], "Value": v })
     };
-    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", cells(3)).0, 204);
-    assert_eq!(call(&base, "POST", "Cubes('Sales')/tm1.Update", cells(4)).0, 204);
+    assert_eq!(call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), cells(3)).0, 204);
+    assert_eq!(call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), cells(4)).0, 204);
     let (s, v) = call(&base, "GET", "TransactionLogEntries?$filter=Cube%20eq%20'Sales'&$orderby=LSN", Value::Null);
     assert_eq!(s, 200, "{v}");
     let pairs: Vec<(Value, Value)> =
@@ -4142,7 +4203,7 @@ fn a_page_of_the_latest_changes_is_read_from_the_end_of_the_logs() {
             json!({ "Cells": [cell(if n % 2 == 0 { "North" } else { "South" }, "Units")], "Value": n })
         };
         written += body.as_array().map_or(1, Vec::len);
-        let (s, v) = call(&base, "POST", "Cubes('Sales')/tm1.Update", body);
+        let (s, v) = call(&base, "POST", concat!("Cubes('Sales')/", schema_alias!(), ".Update"), body);
         assert_eq!(s, 204, "{v}");
     }
     // (Over several segments of a log.)
@@ -4208,7 +4269,7 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             ("PATCH", "Users('ana')", json!({ "Groups@odata.bind": ["Groups('DataAdmin')"] })),
             ("POST", "Groups", json!({ "Name": "Auditors" })),
             ("POST", "Users('ana')/saltydb.CreateApiToken", json!({ "Name": "t" })),
-            ("POST", "Cubes('%7DClientGroups')/tm1.Update", membership.clone()),
+            ("POST", concat!("Cubes('%7DClientGroups')/", schema_alias!(), ".Update"), membership.clone()),
             ("PATCH", "Cubes('%7DClientGroups')", json!({ "Rules": "" })),
             ("POST", "saltydb.Backup", json!({})),
             ("PATCH", "ActiveConfiguration", json!({ "Server": { "BatchParallelReads": 2 } })),
@@ -4273,7 +4334,8 @@ fn sensitive_changes_can_need_credentials_given_lately() {
             json!({ "Enabled": false }),
         );
         assert_eq!(a.status, 200, "{}", a.text);
-        let a = with_session("POST", "Cubes('%7DClientGroups')/tm1.Update", membership.clone());
+        let a =
+            with_session("POST", concat!("Cubes('%7DClientGroups')/", schema_alias!(), ".Update"), membership.clone());
         assert!(a.status < 300, "{} {}", a.status, a.text);
         let a = with_session("POST", "saltydb.Backup", json!({}));
         assert_eq!(a.status, 200, "{}", a.text);

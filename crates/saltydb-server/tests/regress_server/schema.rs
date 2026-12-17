@@ -1,5 +1,8 @@
 //! The `$metadata` document against what the server answers.
 
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
 use super::*;
 
 /// A model with one of everything the service lists.
@@ -12,7 +15,7 @@ pub fn everything(s: &Server) {
     s.ok(
         "POST",
         "Cubes('C')/Views",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.MDXView", "Name": "V", "MDX": "SELECT {[A].[A].Members} ON 0, {[M].[M].[v]} ON 1 FROM [C]" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "V", "MDX": "SELECT {[A].[A].Members} ON 0, {[M].[M].[v]} ON 1 FROM [C]" }),
     );
     s.ok("POST", "Processes", json!({ "Name": "P", "PrologProcedure": "x = 1;" }));
     s.ok(
@@ -29,7 +32,7 @@ pub fn everything(s: &Server) {
         json!({ "Text": "n", "ApplicationContext": [{ "Facet@odata.bind": "ApplicationContextFacets('}Cubes')", "Value": "C" }],
             "DimensionalContext@odata.bind": ["Dimensions('A')/Hierarchies('A')/Members('a')", "Dimensions('M')/Hierarchies('M')/Members('v')"] }),
     );
-    s.ok("POST", "Processes('P')/tm1.ExecuteWithReturn", json!({}));
+    s.ok("POST", concat!("Processes('P')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
 }
 
 fn kind(v: &Value) -> &'static str {

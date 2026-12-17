@@ -1,6 +1,8 @@
 //! Views and annotations: how a native view is put together, what it gives
 //! when what it names changes, private ones beside public ones.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::annotation::Annotation;
 use saltydb_core::view::{NativeView, SubsetRef, View, ViewAxis, ViewExtract, ViewKind, ViewTitle};
 use saltydb_core::Op;
@@ -83,7 +85,7 @@ fn a_view_runs_without_elements_deleted_since() {
         (expr("{[A].[A].[b]}"), ""),
         (expr("[A].[A].[b]"), ""),
         (expr("{[A].[A].[b].Children, [A].[A].[a]}"), "a"),
-        (expr("{Except(TM1SubsetAll([A].[A]), {[A].[A].[b], [A].[A].[Tot]})}"), "a c"),
+        (expr(concat!("{Except(", name_prefix!(), "SubsetAll([A].[A]), {[A].[A].[b], [A].[A].[Tot]})}")), "a c"),
         (expr("{}"), ""),
         (expr("{["), ""),
         (SubsetRef::Named("Dy".into()), "a"),
@@ -108,7 +110,7 @@ fn a_title_without_its_selected_element() {
     put(&db, "C", &["c", "v"], 4.0);
     db.execute(vec![delete("A", "A", "b")]).unwrap();
     let expr = |x: &str| SubsetRef::Expression(x.into());
-    let all = || expr("{TM1SubsetAll([A])}");
+    let all = || expr(concat!("{", name_prefix!(), "SubsetAll([A])}"));
     for (subset, selected, value) in [
         (listed(&["a", "c"]), Some("c"), Some("4")),
         (listed(&["b", "c", "a"]), Some("b"), Some("4")),

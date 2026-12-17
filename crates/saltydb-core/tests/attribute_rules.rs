@@ -1,5 +1,7 @@
 //! Attribute cubes: read by rules of other cubes, and with rules of their own.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::config::SyncMode;
 use saltydb_core::dimension::AttributeKind;
 use saltydb_core::mdx::{AllowAll, MdxOptions};
@@ -185,7 +187,18 @@ fn rules_give_attributes_as_text_wherever_they_are_read() {
         set(&db, "Filter([Place].[Place].Members, [Place].[Place].CurrentMember.Properties(\"Code\") = \"xb\")"),
         ["b"]
     );
-    assert_eq!(set(&db, "TM1FilterByPattern(TM1SubsetAll([Place].[Place]), \"x*\", \"Code\")"), ["a", "b", "c"]);
+    assert_eq!(
+        set(
+            &db,
+            concat!(
+                name_prefix!(),
+                "FilterByPattern(",
+                name_prefix!(),
+                "SubsetAll([Place].[Place]), \"x*\", \"Code\")"
+            )
+        ),
+        ["a", "b", "c"]
+    );
     // What is no number is none.
     rules(&db, ATTRIBUTES, "['Size'] = S: 'x';");
     assert_eq!(amounts(&db), (0.0, 0.0, 0.0));

@@ -1,6 +1,8 @@
 //! Secrets sealed with the server's secret key (security audit R4). In a
 //! test program of its own: the key is the process's.
 
+use saltydb_server::schema_alias;
+
 use saltydb_core::secrets;
 use saltydb_server::config::Config;
 use saltydb_server::testkit::http::{self, Answered};
@@ -117,7 +119,7 @@ fn secrets_are_sealed_with_the_servers_key() {
     db.checkpoint().unwrap();
     assert!(!holds(&bytes_under(&data), password), "a checkpoint holds the password");
     // (The process sees it clear: its prolog runs before the source opens.)
-    let (s, v) = call(&base, "POST", "Processes('load')/tm1.ExecuteWithReturn", json!({}));
+    let (s, v) = call(&base, "POST", concat!("Processes('load')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert!(s < 300, "{v}");
     let out = std::fs::read_to_string(data.join("out.txt")).unwrap();
     assert!(out.contains(password), "{out}");
@@ -141,7 +143,7 @@ fn secrets_are_sealed_with_the_servers_key() {
     // its data source, opened, says why it cannot be).
     secrets::uninstall();
     assert!(secrets::open(&stored).is_err());
-    let (s, v) = call(&base, "POST", "Processes('load')/tm1.ExecuteWithReturn", json!({}));
+    let (s, v) = call(&base, "POST", concat!("Processes('load')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert!(s < 300, "{v}");
     let out = std::fs::read_to_string(data.join("out.txt")).unwrap();
     assert!(out.contains(secrets::PREFIX) && !out.contains(password), "{out}");

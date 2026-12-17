@@ -4,6 +4,10 @@
 //! copies checking that no transaction is seen half. Every test bounds its
 //! running time; acknowledged writes must all be there at the end.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -209,7 +213,7 @@ impl Node {
     }
 
     fn write(&self, cube: &str, region: &str, m: &str, v: f64) -> u16 {
-        self.call("POST", &format!("/Cubes('{cube}')/tm1.Update"), Some(update(region, m, v))).0
+        self.call("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), Some(update(region, m, v))).0
     }
 }
 
@@ -489,7 +493,7 @@ fn two_moves_of_one_cube_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let cl = Cluster::new(3, 2);
     let nodes = cl.model(dir.path(), 3, 1);
-    nodes[0].ok("POST", "/Cubes('K0')/tm1.Update", update("R1", "Sales", 11.0));
+    nodes[0].ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R1", "Sales", 11.0));
     let from = nodes[0].db().model().cube("K0").unwrap().shard();
     let nodes = Arc::new(nodes);
     let n2 = nodes.clone();
@@ -550,7 +554,7 @@ fn moves_that_make_no_sense_are_refused() {
         let (s, b) = nodes[1].call("POST", path, Some(body));
         assert!(s != 0 && (s < 500 || b["error"].is_object()), "{path}: {s} {b}");
     }
-    nodes[1].ok("POST", "/Cubes('K0')/tm1.Update", update("R2", "Sales", 2.0));
+    nodes[1].ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R2", "Sales", 2.0));
     let refs: Vec<&Node> = nodes.iter().collect();
     all_read(&refs, &cell_q("K0", "Total", "Sales"), json!(2));
     drop(refs);
@@ -591,7 +595,7 @@ fn readers_on_copies_never_see_half_a_transfer() {
     let updates: Vec<Value> = (0..10)
         .map(|i| json!({ "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('R{i}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"], "Value": 100 }))
         .collect();
-    nodes[0].ok("POST", "/Cubes('K0')/tm1.UpdateCells", json!({ "Updates": updates }));
+    nodes[0].ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let nodes = Arc::new(nodes);
     let n2 = nodes.clone();
     let bad = within(120, "transfers", move || {
@@ -613,7 +617,7 @@ fn readers_on_copies_never_see_half_a_transfer() {
                         { "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('R{i}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"], "Value": vals[i] },
                         { "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('R{j}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Units')"], "Value": vals[j] },
                     ] });
-                    n2[k % 3].ok("POST", "/Cubes('K0')/tm1.UpdateCells", body);
+                    n2[k % 3].ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".UpdateCells"), body);
                 }
             });
             for r in 0..3 {
@@ -664,7 +668,11 @@ fn processes_incrementing_from_every_node_with_a_node_restart() {
                 let ok = &ok;
                 sc.spawn(move || {
                     for _ in 0..40 {
-                        let (s, b) = n.call("POST", "/Processes('Bump')/tm1.ExecuteWithReturn", Some(json!({})));
+                        let (s, b) = n.call(
+                            "POST",
+                            concat!("/Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"),
+                            Some(json!({})),
+                        );
                         assert_ne!(s, 0, "{b}");
                         if b["ProcessExecuteStatusCode"] == "CompletedSuccessfully" {
                             ok.fetch_add(1, Ordering::Relaxed);
@@ -756,7 +764,7 @@ fn a_cube_deleted_on_one_node_while_written_through_another() {
             stop.store(true, Ordering::Relaxed);
         });
     });
-    nodes[0].ok("POST", "/Cubes('K0')/tm1.Update", update("R3", "Sales", 3.0));
+    nodes[0].ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R3", "Sales", 3.0));
     let refs: Vec<&Node> = nodes.iter().collect();
     all_read(&refs, &cell_q("K0", "R3", "Sales"), json!(3));
     drop(refs);
@@ -834,12 +842,20 @@ fn malformed_requests_to_a_node_that_forwards_them() {
         ("POST", "/Dimensions", json!({ "Name": "" })),
         ("POST", "/Dimensions", json!(null)),
         ("POST", "/Cubes", json!({ "Name": "Bad", "Dimensions@odata.bind": ["Dimensions('Nope')"] })),
-        ("POST", "/Cubes('K0')/tm1.Update", json!({ "Cells": [{ "Tuple": ["R1"] }], "Value": 1 })),
-        ("POST", "/Cubes('K0')/tm1.Update", json!({ "Cells": [{ "Tuple": ["R1", "Sales"] }], "Value": { "x": 1 } })),
+        (
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple": ["R1"] }], "Value": 1 }),
+        ),
+        (
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple": ["R1", "Sales"] }], "Value": { "x": 1 } }),
+        ),
         ("POST", "/ExecuteMDX", json!({ "MDX": "SELECT {[Region].[Region].[R1" })),
         ("PATCH", "/Cubes('K0')", json!({ "Rules": "['Sales'] = N: ['Sales'] + 1;" })),
         ("POST", "/Processes", json!({ "Name": "Loop", "PrologProcedure": "ExecuteProcess('Loop');" })),
-        ("POST", "/Processes('Loop')/tm1.ExecuteWithReturn", json!({})),
+        ("POST", concat!("/Processes('Loop')/", schema_alias!(), ".ExecuteWithReturn"), json!({})),
     ] {
         let (s, v) = b.call(m, p, Some(body));
         assert!(s != 0 && (s < 500 || v["error"].is_object()), "{m} {p}: {s} {v}");
@@ -848,7 +864,7 @@ fn malformed_requests_to_a_node_that_forwards_them() {
     let (s, v) = b.call("POST", "/ExecuteMDX?$expand=Cells($select=Value)", Some(json!({ "MDX": q })));
     assert!(s != 0, "{v}");
     b.ok("PATCH", "/Cubes('K0')", json!({ "Rules": "" }));
-    b.ok("POST", "/Cubes('K0')/tm1.Update", update("R5", "Sales", 5.0));
+    b.ok("POST", concat!("/Cubes('K0')/", schema_alias!(), ".Update"), update("R5", "Sales", 5.0));
     all_read(&[&nodes[0], b], &cell_q("K0", "Total", "Sales"), json!(5));
     for n in nodes {
         n.stop();
@@ -862,9 +878,13 @@ fn a_sandbox_written_through_one_node_and_published_through_another() {
     let cl = Cluster::new(3, 3);
     let nodes = cl.model(dir.path(), 3, 1);
     nodes[1].ok("POST", "/Sandboxes", json!({ "Name": "SB", "IncludeInSandboxDimension": false }));
-    let (s, v) = nodes[2].call("POST", "/Cubes('K0')/tm1.Update?!sandbox=SB", Some(update("R4", "Sales", 44.0)));
+    let (s, v) = nodes[2].call(
+        "POST",
+        concat!("/Cubes('K0')/", schema_alias!(), ".Update?!sandbox=SB"),
+        Some(update("R4", "Sales", 44.0)),
+    );
     assert!(s == 204 || (400..500).contains(&s), "{s} {v}");
-    let (p, v) = nodes[0].call("POST", "/Sandboxes('SB')/tm1.Publish", Some(json!({})));
+    let (p, v) = nodes[0].call("POST", concat!("/Sandboxes('SB')/", schema_alias!(), ".Publish"), Some(json!({})));
     assert!(p == 204 || (400..500).contains(&p), "{p} {v}");
     let refs: Vec<&Node> = nodes.iter().collect();
     if s == 204 && p == 204 {
@@ -922,7 +942,11 @@ fn cluster_status_and_threads_answer_during_a_leader_change() {
     // sent": taken once they have.)
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (s, b) = rest[0].call("POST", "/Cubes('K0')/tm1.Update", Some(update("R0", "Sales", 1.0)));
+        let (s, b) = rest[0].call(
+            "POST",
+            concat!("/Cubes('K0')/", schema_alias!(), ".Update"),
+            Some(update("R0", "Sales", 1.0)),
+        );
         if s < 300 && s != 0 {
             break;
         }
@@ -991,7 +1015,11 @@ fn increments_while_their_cube_moves_are_counted_once() {
                 let (ok, unsure, stop) = (&ok, &unsure, &stop);
                 sc.spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let (s, b) = n.call("POST", "/Processes('Bump')/tm1.ExecuteWithReturn", Some(json!({})));
+                        let (s, b) = n.call(
+                            "POST",
+                            concat!("/Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"),
+                            Some(json!({})),
+                        );
                         assert_ne!(s, 0, "{b}");
                         if b["ProcessExecuteStatusCode"] == "CompletedSuccessfully" {
                             ok.fetch_add(1, Ordering::Relaxed);

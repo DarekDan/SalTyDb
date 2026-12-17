@@ -1,5 +1,9 @@
 //! Several databases of one server, configuration, logs, restarts.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 
 /// Two databases `One` and `Two`, the default one `Two` when asked.
@@ -108,7 +112,7 @@ fn a_query_reads_the_other_databases_rules() {
         assert_eq!(s.post(&format!("{other}/{p}"), b).status, 201);
     }
     s.ok("PATCH", &format!("{other}/Cubes('C')"), json!({ "Rules": "['w'] = N: ['v'] + 1;" }));
-    s.ok("POST", &format!("{other}/Cubes('C')/tm1.Update"), update("b", "v", 4));
+    s.ok("POST", &format!("{other}/Cubes('C')/{SCHEMA_ALIAS}.Update"), update("b", "v", 4));
     let v = values_at(
         &s,
         &format!("{one}/"),
@@ -131,7 +135,7 @@ fn a_restart_keeps_what_is_stored() {
     let auth = basic("Admin", ADMIN_PASSWORD);
     small_by(&s, &[("Authorization", &auth)]);
     add_user(&s, "u1", &[]);
-    admin(&s, "POST", "Cubes('C')/tm1.Update", update("a", "v", 5));
+    admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 5));
     let cs = admin(&s, "POST", "ExecuteMDX", json!({ "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C]" }));
     let cookie = cs.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string();
     let id = cs.body["ID"].as_str().unwrap().to_string();

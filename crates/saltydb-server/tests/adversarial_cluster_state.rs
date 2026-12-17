@@ -7,6 +7,12 @@
 //! the peer port; and the logged changes of every node in one order.
 //! Every test bounds its running time.
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -291,12 +297,12 @@ impl Node {
     }
 
     fn write(&self, cube: &str, region: &str, m: &str, v: impl Into<Value>) -> u16 {
-        self.call("POST", &format!("/Cubes('{cube}')/tm1.Update"), Some(update(region, m, v.into()))).0
+        self.call("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), Some(update(region, m, v.into()))).0
     }
 
     #[track_caller]
     fn put(&self, cube: &str, region: &str, m: &str, v: impl Into<Value>) {
-        self.ok("POST", &format!("/Cubes('{cube}')/tm1.Update"), update(region, m, v.into()));
+        self.ok("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), update(region, m, v.into()));
     }
 
     fn status(&self) -> Value {
@@ -969,7 +975,7 @@ fn a_subset_on_every_node_after_it_and_its_dimension_change() {
     let subsets = "/Dimensions('Region')/Hierarchies('Region')/Subsets";
     n[0].ok("POST", subsets, json!({ "Name": "Open", "Expression": "{[Region].[Region].[Total].Children}" }));
     let listed = |n: &Node| names(n, &format!("{subsets}('Open')/Elements?$select=Name"));
-    let used = |n: &Node| n.try_set("{TM1SUBSETTOSET([Region].[Region], 'Open')}");
+    let used = |n: &Node| n.try_set(concat!("{", name_prefix!(), "SUBSETTOSET([Region].[Region], 'Open')}"));
     let all = ["R0", "R1", "R2", "R3", "R4", "R5"];
     fresh_by(&n, 0, "the subset's elements", &strs(&all), listed);
     fresh_by(&n, 0, "the subset in a query", &strs(&all), used);
@@ -1002,7 +1008,7 @@ fn attribute(element: &str, name: &str, value: Value) -> Value {
 }
 
 const ATTRIBUTES: &str = "/Dimensions('Region')/Hierarchies('Region')/ElementAttributes";
-const ATTRIBUTE_CUBE: &str = "/Cubes('%7DElementAttributes_Region')/tm1.Update";
+const ATTRIBUTE_CUBE: &str = concat!("/Cubes('%7DElementAttributes_Region')/", schema_alias!(), ".Update");
 
 /// An attribute's value written through a node, tried until it is taken
 /// (the node may not have the attribute yet).
@@ -1224,10 +1230,10 @@ fn an_element_moved_between_totals_on_every_node() {
 fn a_stored_view_on_every_node_after_writes_and_after_it_changes() {
     let t = three(1);
     let n = t.refs();
-    let view = |q: &str| json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Board", "MDX": q });
+    let view = |q: &str| json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Board", "MDX": q });
     n[0].ok("POST", "/Cubes('K0')/Views", view(&cell_q("K0", "Total", "Sales")));
     let run = |x: &Node| -> Option<f64> {
-        let path = "/Cubes('K0')/Views('Board')/tm1.Execute?$expand=Cells($select=Value)";
+        let path = concat!("/Cubes('K0')/Views('Board')/", schema_alias!(), ".Execute?$expand=Cells($select=Value)");
         let (s, v) = x.call("POST", path, Some(json!({})));
         if s != 201 {
             return None;
@@ -1752,7 +1758,11 @@ fn increments_are_counted_once_over_restarts() {
         for _ in 0..times {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                let (s, v) = x.call("POST", "/Processes('Bump')/tm1.ExecuteWithReturn", Some(json!({})));
+                let (s, v) = x.call(
+                    "POST",
+                    concat!("/Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"),
+                    Some(json!({})),
+                );
                 if s == 201 && v["ProcessExecuteStatusCode"] == "CompletedSuccessfully" {
                     break;
                 }
@@ -1824,7 +1834,8 @@ fn bump(x: &Node, times: usize) {
     for _ in 0..times {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let (s, v) = x.call("POST", "/Processes('Bump')/tm1.ExecuteWithReturn", Some(json!({})));
+            let (s, v) =
+                x.call("POST", concat!("/Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"), Some(json!({})));
             if s == 201 && v["ProcessExecuteStatusCode"] == "CompletedSuccessfully" {
                 break;
             }

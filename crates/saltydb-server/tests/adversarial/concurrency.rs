@@ -3,6 +3,13 @@
 //! interleavings as the time budget allows. Nothing hangs (every test is
 //! bounded), no connection breaks, and what was acknowledged is there.
 
+use saltydb_core::name_prefix;
+use saltydb_server::sandbox_header;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::*;
@@ -45,7 +52,7 @@ fn setter(leaf: &'static str, m: &'static str) -> Work<u64> {
     Box::new(move |s: &Server, stop: &AtomicBool| {
         let mut n = 0;
         while !stop.load(Ordering::Relaxed) {
-            let a = s.post("Cubes('C')/tm1.Update", update(leaf, m, (n + 1) as f64));
+            let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update(leaf, m, (n + 1) as f64));
             assert!(a.status == 204, "{} {}", a.status, a.text);
             n += 1;
         }
@@ -208,7 +215,7 @@ fn the_same_cube_made_and_deleted_by_many_clients() {
                             s.delete("Cubes('Flip')")
                         };
                         assert!(a.status < 500 && a.status != 0, "{} {}", a.status, a.text);
-                        let w = s.post("Cubes('Flip')/tm1.Update", update("a", "v", 1));
+                        let w = s.post(concat!("Cubes('Flip')/", schema_alias!(), ".Update"), update("a", "v", 1));
                         assert!(w.status < 500 && w.status != 0, "{} {}", w.status, w.text);
                     }
                 })
@@ -229,7 +236,7 @@ fn writes_to_a_cube_being_deleted() {
         vec![
             none(|s, stop| {
                 while !stop.load(Ordering::Relaxed) {
-                    let a = s.post("Cubes('C')/tm1.Update", update("a", "v", 1));
+                    let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 1));
                     assert!(a.status == 204 || a.status == 404, "{} {}", a.status, a.text);
                 }
             }),
@@ -251,7 +258,7 @@ fn queries_against_hierarchy_moves_keep_the_grand_total() {
     s.ok("POST", "Dimensions", dimension("M", "v", ""));
     s.ok("POST", "Cubes", cube("C", &["A", "M"]));
     for (e, v) in [("a", 1), ("b", 2), ("c", 4), ("d", 8)] {
-        s.ok("POST", "Cubes('C')/tm1.Update", update(e, "v", v));
+        s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update(e, "v", v));
     }
     let s = Arc::new(s);
     let bad = Arc::new(Mutex::new(Vec::new()));
@@ -308,7 +315,7 @@ fn lock_and_unlock_against_writers() {
                 let mut n = 0;
                 while !stop.load(Ordering::Relaxed) {
                     n += 1;
-                    let a = s.post("Cubes('C')/tm1.Update", update("a", "v", n as f64));
+                    let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", n as f64));
                     assert!(a.status != 0 && a.status < 500 || a.body["error"].is_object(), "{} {}", a.status, a.text);
                     if a.status == 204 {
                         ok = n;
@@ -318,13 +325,13 @@ fn lock_and_unlock_against_writers() {
             }),
             none(|s, stop| {
                 while !stop.load(Ordering::Relaxed) {
-                    s.ok("POST", "Cubes('C')/tm1.Lock", json!({}));
-                    s.ok("POST", "Cubes('C')/tm1.Unlock", json!({}));
+                    s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".Lock"), json!({}));
+                    s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".Unlock"), json!({}));
                 }
             }),
         ],
     );
-    let _ = s.post("Cubes('C')/tm1.Unlock", json!({}));
+    let _ = s.post(concat!("Cubes('C')/", schema_alias!(), ".Unlock"), json!({}));
     assert_eq!(num(&s, "a", "v"), got[0] as f64, "the last acknowledged write is not what is read");
     alive(&s);
 }
@@ -343,10 +350,14 @@ fn sandbox_publishes_against_base_writes() {
                 let mut n = 0;
                 while !stop.load(Ordering::Relaxed) {
                     n += 1;
-                    let a =
-                        s.send("POST", "Cubes('C')/tm1.Update", &[("TM1-Sandbox", "P")], &update("a", "v", n as f64));
+                    let a = s.send(
+                        "POST",
+                        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+                        &[(sandbox_header!(), "P")],
+                        &update("a", "v", n as f64),
+                    );
                     assert_eq!(a.status, 204, "{}", a.text);
-                    let p = s.post("Sandboxes('P')/tm1.Publish", json!({}));
+                    let p = s.post(concat!("Sandboxes('P')/", schema_alias!(), ".Publish"), json!({}));
                     assert_eq!(p.status, 204, "{}", p.text);
                 }
                 n
@@ -373,9 +384,14 @@ fn two_sandboxes_publishing_the_same_cell() {
                 none(move |s, stop| {
                     let v = if b == "S1" { 1.0 } else { 2.0 };
                     while !stop.load(Ordering::Relaxed) {
-                        let a = s.send("POST", "Cubes('C')/tm1.Update", &[("TM1-Sandbox", b)], &update("a", "v", v));
+                        let a = s.send(
+                            "POST",
+                            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+                            &[(sandbox_header!(), b)],
+                            &update("a", "v", v),
+                        );
                         assert_eq!(a.status, 204, "{}", a.text);
-                        let p = s.post(&format!("Sandboxes('{b}')/tm1.Publish"), json!({}));
+                        let p = s.post(&format!("Sandboxes('{b}')/{SCHEMA_ALIAS}.Publish"), json!({}));
                         assert!(
                             p.status == 204 || (400..500).contains(&p.status) || p.body["error"].is_object(),
                             "{} {}",
@@ -401,12 +417,17 @@ fn sandboxes_made_and_deleted_while_written() {
         vec![
             none(|s, stop| {
                 while !stop.load(Ordering::Relaxed) {
-                    let a = s.send("POST", "Cubes('C')/tm1.Update", &[("TM1-Sandbox", "Eph")], &update("a", "v", 5));
+                    let a = s.send(
+                        "POST",
+                        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+                        &[(sandbox_header!(), "Eph")],
+                        &update("a", "v", 5),
+                    );
                     assert!(a.status == 204 || (400..500).contains(&a.status), "{} {}", a.status, a.text);
                     let r = s.send(
                         "POST",
                         "ExecuteMDX?$expand=Cells($select=Value)",
-                        &[("TM1-Sandbox", "Eph")],
+                        &[(sandbox_header!(), "Eph")],
                         &json!({ "MDX": "SELECT {[A].[A].[Tot]} ON 0 FROM [C] WHERE ([M].[M].[v])" }),
                     );
                     assert!(r.status == 201 || (400..500).contains(&r.status), "{} {}", r.status, r.text);
@@ -524,7 +545,7 @@ fn cancelling_whatever_runs_under_load() {
                     let list = s.get("Threads").body;
                     for t in list["value"].as_array().into_iter().flatten() {
                         if t["Function"].as_str().unwrap_or("").contains("Busy") {
-                            let _ = s.post(&format!("Threads({})/tm1.CancelOperation", t["ID"]), json!({}));
+                            let _ = s.post(&format!("Threads({})/{SCHEMA_ALIAS}.CancelOperation", t["ID"]), json!({}));
                         }
                     }
                     std::thread::sleep(Duration::from_millis(7));
@@ -665,7 +686,7 @@ fn attribute_updates_against_queries_by_alias() {
                 while !stop.load(Ordering::Relaxed) {
                     s.ok(
                         "POST",
-                        "Cubes('}ElementAttributes_A')/tm1.Update",
+                        concat!("Cubes('}ElementAttributes_A')/", schema_alias!(), ".Update"),
                         json!({ "Cells": [{ "Tuple": ["a", "Nick"] }], "Value": format!("alias{}", i % 3) }),
                     );
                     i += 1;
@@ -732,7 +753,7 @@ fn batches_of_writes_against_batches_of_reads() {
                     let parts: Vec<Value> = ["a", "b", "c"]
                         .iter()
                         .enumerate()
-                        .map(|(i, e)| json!({ "id": i.to_string(), "method": "POST", "url": "Cubes('C')/tm1.Update", "headers": { "Content-Type": "application/json" }, "body": update(e, "v", n) }))
+                        .map(|(i, e)| json!({ "id": i.to_string(), "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update"), "headers": { "Content-Type": "application/json" }, "body": update(e, "v", n) }))
                         .collect();
                     let a = s.post("$batch", json!({ "requests": parts }));
                     assert_eq!(a.status, 200, "{}", a.text);
@@ -760,7 +781,7 @@ fn views_and_subsets_changed_while_executed() {
         "Dimensions('A')/Hierarchies('A')/Subsets",
         json!({ "Name": "Sub", "Expression": "{[A].[A].[a], [A].[A].[b]}" }),
     );
-    s.ok("POST", "Cubes('C')/Views", json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "V", "MDX": "SELECT {[A].[A].[Tot]} ON 0 FROM [C] WHERE ([M].[M].[v])" }));
+    s.ok("POST", "Cubes('C')/Views", json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "V", "MDX": "SELECT {[A].[A].[Tot]} ON 0 FROM [C] WHERE ([M].[M].[v])" }));
     race(
         &s,
         60,
@@ -779,18 +800,21 @@ fn views_and_subsets_changed_while_executed() {
                     s.ok(
                         "PATCH",
                         "Cubes('C')/Views('V')",
-                        json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "MDX": m }),
+                        json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "MDX": m }),
                     );
                     i += 1;
                 }
             }),
             none(|s, stop| {
                 while !stop.load(Ordering::Relaxed) {
-                    let a = s.post("Cubes('C')/Views('V')/tm1.Execute?$expand=Cells($select=Value)", json!({}));
+                    let a = s.post(
+                        concat!("Cubes('C')/Views('V')/", schema_alias!(), ".Execute?$expand=Cells($select=Value)"),
+                        json!({}),
+                    );
                     assert_eq!(a.status, 201, "{}", a.text);
                     let b = s.post(
                         "ExecuteMDXSetExpression?$expand=Tuples",
-                        json!({ "MDX": "{TM1SUBSETTOSET([A].[A], \"Sub\")}" }),
+                        json!({ "MDX": concat!("{", name_prefix!(), "SUBSETTOSET([A].[A], \"Sub\")}") }),
                     );
                     assert!(b.status == 201 || (400..500).contains(&b.status), "{} {}", b.status, b.text);
                 }

@@ -237,7 +237,7 @@ pub enum WithItem {
 pub struct Axis {
     pub ordinal: usize,
     pub non_empty: bool,
-    /// `TM1IGNORE_BADTUPLES`: tuples naming members that do not exist are
+    /// `compat::IGNORE_BAD_TUPLES`: tuples naming members that do not exist are
     /// left out instead of failing the query.
     pub ignore_bad_tuples: bool,
     pub set: Expr,

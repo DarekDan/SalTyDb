@@ -2,6 +2,8 @@
 //! before: replies that are not held whole, or not twice. A test binary of
 //! its own: it counts every allocation of the process, one test at a time.
 
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::{self, http};
 use serde_json::{json, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -762,7 +764,7 @@ fn cell_updates_are_read_as_they_come() {
     let body = json!({ "Updates": updates }).to_string();
     let (_, tree) = least_peak(|| serde_json::from_slice::<Value>(body.as_bytes()).unwrap());
     let headers = [("Content-Type", "application/json")];
-    let url = format!("{api}/Cubes('U')/tm1.UpdateCells");
+    let url = format!("{api}/Cubes('U')/{SCHEMA_ALIAS}.UpdateCells");
     let (status, peak) =
         least_peak(|| http::send("POST", &url, &headers, Some(body.as_bytes())).unwrap().status().as_u16());
     assert_eq!(status, 204);
@@ -793,7 +795,7 @@ fn a_request_body_is_held_in_a_block_of_its_length() {
     // most is the body as it was received.)
     let body = vec![b'x'; 9 << 20];
     let headers = [("Content-Type", "application/json")];
-    let url = format!("{api}/Cubes('C')/tm1.UpdateCells");
+    let url = format!("{api}/Cubes('C')/{SCHEMA_ALIAS}.UpdateCells");
     let started = std::time::Instant::now();
     let (status, peak) = least_peak(|| http::send("POST", &url, &headers, Some(&body)).unwrap().status().as_u16());
     assert_eq!(status, 400);

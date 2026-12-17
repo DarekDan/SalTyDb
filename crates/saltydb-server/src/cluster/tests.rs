@@ -209,9 +209,13 @@ fn an_axis_travels_as_its_members_and_rows() {
     });
     db.execute(ops).unwrap();
     let model = db.model();
-    let q = mdx::parse_query(
-        "SELECT {[Gauge].[Gauge].[Gauge number 0]} ON 0,              {TM1SUBSETALL([Berth].[Berth])} * {TM1SUBSETALL([Tide].[Tide])} ON 1 FROM [Moorings]",
-    )
+    let q = mdx::parse_query(concat!(
+        "SELECT {[Gauge].[Gauge].[Gauge number 0]} ON 0,              {",
+        saltydb_core::name_prefix!(),
+        "SUBSETALL([Berth].[Berth])} * {",
+        saltydb_core::name_prefix!(),
+        "SUBSETALL([Tide].[Tide])} ON 1 FROM [Moorings]"
+    ))
     .unwrap();
     let result = mdx::execute(&model, &q, mdx::MdxOptions::default(), &mdx::AllowAll).unwrap();
     let shape = |r: &CellsetResult| -> Vec<Vec<Vec<(String, i64, i64, i64)>>> {

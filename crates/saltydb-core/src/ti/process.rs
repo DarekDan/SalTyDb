@@ -76,7 +76,8 @@ impl SourceValue {
 /// Where the data procedures read their records from.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DataSource {
-    /// `None`, `ASCII`, `TM1CubeView`, `TM1DimensionSubset`, `ODBC`, ...
+    /// `None`, `ASCII`, `ODBC`, a cube view or a dimension subset (the kinds
+    /// a process reads are in `saltydb_ti::compat`), ...
     pub kind: String,
     /// The remaining properties, in the order they were given.
     pub properties: Vec<(String, SourceValue)>,

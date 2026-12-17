@@ -3,6 +3,11 @@
 //! total stays the same, and readers that read the total and the leaves
 //! must always find the invariant.
 
+use saltydb_server::sandbox_header;
+use saltydb_server::schema_alias;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -26,14 +31,14 @@ fn iso() -> Arc<Server> {
             updates.push(json!({ "Tuple@odata.bind": bind(&[("L", l), ("M", m)]), "Value": TOTAL / LEAVES as f64 }));
         }
     }
-    s.ok("POST", "Cubes('Iso')/tm1.UpdateCells", json!({ "Updates": updates }));
+    s.ok("POST", concat!("Cubes('Iso')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     Arc::new(s)
 }
 
 /// A reader of All and every leaf of `m` in one query (under `headers`):
 /// the violations it saw.
 fn reader(s: &Server, stop: &AtomicBool, m: &str, headers: &[(&str, &str)]) -> Vec<String> {
-    let q = format!("SELECT {{[L].[L].[All], TM1FILTERBYLEVEL({{TM1SUBSETALL([L].[L])}}, 0)}} ON 0 FROM [Iso] WHERE ([M].[M].[{m}])");
+    let q = format!("SELECT {{[L].[L].[All], {NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([L].[L])}}, 0)}} ON 0 FROM [Iso] WHERE ([M].[M].[{m}])");
     let mut bad = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let a = s.send("POST", "ExecuteMDX?$expand=Cells($select=Value)", headers, &json!({ "MDX": q }));
@@ -100,7 +105,7 @@ fn mover(s: &Server, stop: &AtomicBool, m: &str, headers: &[(&str, &str)]) {
             { "Tuple@odata.bind": bind(&[("L", &format!("l{i}")), ("M", m)]), "Value": vals[i] },
             { "Tuple@odata.bind": bind(&[("L", &format!("l{j}")), ("M", m)]), "Value": vals[j] },
         ] });
-        let a = s.send("POST", "Cubes('Iso')/tm1.UpdateCells", headers, &updates);
+        let a = s.send("POST", concat!("Cubes('Iso')/", schema_alias!(), ".UpdateCells"), headers, &updates);
         assert!(a.status < 300, "{}", a.text);
     }
 }
@@ -131,7 +136,7 @@ fn transfers_of_ten_cells_in_one_request_are_seen_whole() {
                 .enumerate()
                 .map(|(i, p)| json!({ "Tuple@odata.bind": bind(&[("L", &format!("l{i}")), ("M", "w")]), "Value": p }))
                 .collect();
-            let a = s.post("Cubes('Iso')/tm1.UpdateCells", json!({ "Updates": updates }));
+            let a = s.post(concat!("Cubes('Iso')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
             assert!(a.status < 300, "{}", a.text);
         }
     }));
@@ -193,9 +198,14 @@ fn a_sandbox_publish_is_seen_whole() {
                 { "Tuple@odata.bind": bind(&[("L", "l3"), ("M", "v")]), "Value": x },
                 { "Tuple@odata.bind": bind(&[("L", "l4"), ("M", "v")]), "Value": y },
             ] });
-            let a = s.send("POST", "Cubes('Iso')/tm1.UpdateCells", &[("TM1-Sandbox", "Pub")], &updates);
+            let a = s.send(
+                "POST",
+                concat!("Cubes('Iso')/", schema_alias!(), ".UpdateCells"),
+                &[(sandbox_header!(), "Pub")],
+                &updates,
+            );
             assert!(a.status < 300, "{}", a.text);
-            let p = s.post("Sandboxes('Pub')/tm1.Publish", json!({}));
+            let p = s.post(concat!("Sandboxes('Pub')/", schema_alias!(), ".Publish"), json!({}));
             assert_eq!(p.status, 204, "{}", p.text);
         }
     }));
@@ -205,7 +215,7 @@ fn a_sandbox_publish_is_seen_whole() {
 fn readers_inside_a_sandbox_see_base_transfers_whole() {
     let s = iso();
     s.ok("POST", "Sandboxes", json!({ "Name": "Look", "IncludeInSandboxDimension": false }));
-    none_seen(check(&s, 2000, "v", &[("TM1-Sandbox", "Look")], |s, stop| mover(s, stop, "v", &[])));
+    none_seen(check(&s, 2000, "v", &[(sandbox_header!(), "Look")], |s, stop| mover(s, stop, "v", &[])));
 }
 
 /// A sandbox that holds a write of its own reads the base under it: base
@@ -216,19 +226,21 @@ fn readers_of_a_written_sandbox_see_base_transfers_whole() {
     s.ok("POST", "Sandboxes", json!({ "Name": "Own", "IncludeInSandboxDimension": false }));
     let a = s.send(
         "POST",
-        "Cubes('Iso')/tm1.Update",
-        &[("TM1-Sandbox", "Own")],
+        concat!("Cubes('Iso')/", schema_alias!(), ".Update"),
+        &[(sandbox_header!(), "Own")],
         &json!({ "Cells": [{ "Tuple": ["l0", "w"] }], "Value": 5 }),
     );
     assert_eq!(a.status, 204, "{}", a.text);
-    none_seen(check(&s, 2500, "v", &[("TM1-Sandbox", "Own")], |s, stop| mover(s, stop, "v", &[])));
+    none_seen(check(&s, 2500, "v", &[(sandbox_header!(), "Own")], |s, stop| mover(s, stop, "v", &[])));
 }
 
 #[test]
 fn transfers_inside_a_sandbox_are_seen_whole_inside() {
     let s = iso();
     s.ok("POST", "Sandboxes", json!({ "Name": "In", "IncludeInSandboxDimension": false }));
-    none_seen(check(&s, 2000, "w", &[("TM1-Sandbox", "In")], |s, stop| mover(s, stop, "w", &[("TM1-Sandbox", "In")])));
+    none_seen(check(&s, 2000, "w", &[(sandbox_header!(), "In")], |s, stop| {
+        mover(s, stop, "w", &[(sandbox_header!(), "In")])
+    }));
     // The base did not move.
     let v = values(&s, "SELECT {[L].[L].[l0]} ON 0 FROM [Iso] WHERE ([M].[M].[w])");
     assert_eq!(v, vec![json!(100)]);
@@ -249,7 +261,7 @@ fn proportional_spreads_of_the_total_are_seen_whole() {
                     flip = !flip;
                     let code = if flip { "P2000" } else { "P1000" };
                     let a = s2.post(
-                        "Cubes('Iso')/tm1.Update",
+                        concat!("Cubes('Iso')/", schema_alias!(), ".Update"),
                         json!({ "Cells": [{ "Tuple": ["All", "v"] }], "Value": code }),
                     );
                     assert!(a.status < 300, "{}", a.text);
@@ -327,7 +339,11 @@ fn an_acknowledged_write_is_read_at_once_from_another_connection() {
     within_on(60, "read your writes", Some(&s), move || {
         let other = Server { base: s2.base.clone(), registry: s2.registry.clone(), dir: None, agent: agent() };
         for i in 0..400 {
-            s2.ok("POST", "Cubes('Iso')/tm1.Update", json!({ "Cells": [{ "Tuple": ["l7", "w"] }], "Value": i }));
+            s2.ok(
+                "POST",
+                concat!("Cubes('Iso')/", schema_alias!(), ".Update"),
+                json!({ "Cells": [{ "Tuple": ["l7", "w"] }], "Value": i }),
+            );
             let v = values(&other, "SELECT {[L].[L].[All]} ON 0 FROM [Iso] WHERE ([M].[M].[w])");
             assert_eq!(v[0].as_f64().unwrap(), 900.0 + i as f64, "write {i} not seen in the total");
         }
@@ -389,7 +405,7 @@ fn transfers_in_batches_of_requests() {
                 { "Tuple@odata.bind": bind(&[("L", &format!("l{i}")), ("M", "w")]), "Value": vals[i] },
                 { "Tuple@odata.bind": bind(&[("L", &format!("l{j}")), ("M", "w")]), "Value": vals[j] },
             ] });
-            let a = s.post("$batch", json!({ "requests": [{ "id": "1", "method": "POST", "url": "Cubes('Iso')/tm1.UpdateCells", "headers": { "Content-Type": "application/json" }, "body": body }] }));
+            let a = s.post("$batch", json!({ "requests": [{ "id": "1", "method": "POST", "url": concat!("Cubes('Iso')/", schema_alias!(), ".UpdateCells"), "headers": { "Content-Type": "application/json" }, "body": body }] }));
             assert_eq!(a.status, 200, "{}", a.text);
             k += 1;
         }

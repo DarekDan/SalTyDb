@@ -1,6 +1,10 @@
 //! Requests as such: limits, kinds of content, headers, batches, requests
 //! answered later, compression, conflicts, odd addresses.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 use std::time::{Duration, Instant};
 
@@ -95,7 +99,7 @@ fn dependent_requests_of_a_batch() {
 fn an_atomic_group_of_cell_writes() {
     let s = serve();
     small(&s);
-    let w = |id: &str, a: &str, v: i32| json!({ "id": id, "atomicityGroup": "g", "method": "POST", "url": "Cubes('C')/tm1.Update", "headers": { "Content-Type": "application/json" }, "body": update(a, "v", v) });
+    let w = |id: &str, a: &str, v: i32| json!({ "id": id, "atomicityGroup": "g", "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update"), "headers": { "Content-Type": "application/json" }, "body": update(a, "v", v) });
     let a = s.post("$batch", json!({ "requests": [w("1", "a", 1), w("2", "Tot", 2), w("3", "b", 3)] }));
     let st: Vec<i64> = a.body["responses"].as_array().unwrap().iter().map(|r| r["status"].as_i64().unwrap()).collect();
     assert_eq!(st, [424, 400, 424], "{}", a.text);
@@ -110,7 +114,12 @@ fn an_atomic_group_of_cell_writes() {
 fn a_write_answered_later_is_done_once() {
     let s = serve();
     small(&s);
-    let a = s.send("POST", "Cubes('C')/tm1.Update", &[("Prefer", "respond-async")], &update("a", "v", 5));
+    let a = s.send(
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        &[("Prefer", "respond-async")],
+        &update("a", "v", 5),
+    );
     assert_eq!(a.status, 202);
     assert_eq!(a.header("Preference-Applied"), Some("respond-async"));
     let location = a.header("Location").unwrap().to_string();
@@ -201,7 +210,7 @@ fn errors_have_a_code_and_a_message() {
         ("POST", "ExecuteMDX", json!({ "MDX": "nonsense" })),
         ("GET", "Dimensions?$filter=(", Value::Null),
         ("DELETE", "Cubes('No')", Value::Null),
-        ("POST", "Cubes('C')/tm1.Update", update("a", "nope", 1)),
+        ("POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "nope", 1)),
         ("PATCH", "Cubes('No')", json!({ "Rules": null })),
     ] {
         let a = s.send(m, p, &[], &b);
@@ -235,7 +244,7 @@ fn odd_addresses_are_answered() {
         "Dimensions?$orderby=,",
         "Dimensions?$filter=Name eq ''''''",
         "Cellsets('x')/Cells(99999999999999999999)",
-        "Cubes('C')/tm1.",
+        concat!("Cubes('C')/", schema_alias!(), "."),
         "Cubes('C')/..",
         "Dimensions('A')/Hierarchies('A')/Edges(ParentName=)",
         "Dimensions('A')/Hierarchies('A')/Levels(-1)",
@@ -292,7 +301,7 @@ fn writes_from_many_clients_all_land() {
                 for i in 0..10 {
                     let body = update(&format!("e{}", c * 10 + i), "v", 1).to_string();
                     agent
-                        .post(&format!("{}/Cubes('C')/tm1.Update", s.base))
+                        .post(&format!("{}/Cubes('C')/{SCHEMA_ALIAS}.Update", s.base))
                         .header("Content-Type", "application/json")
                         .send(&body)
                         .unwrap();

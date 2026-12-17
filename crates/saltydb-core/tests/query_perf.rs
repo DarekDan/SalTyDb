@@ -2,6 +2,10 @@
 //! data changed since the last query), the case under constant writes.
 //! Ignored: `cargo test --release -p saltydb-core --test query_perf -- --ignored --nocapture`.
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -98,11 +102,15 @@ fn cold_consolidating_query() {
         })
         .collect();
     db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells }]).unwrap();
-    let q = mdx::parse_query(
+    let q = mdx::parse_query(concat!(
         "SELECT {[Measure].[Measure].[Units], [Measure].[Measure].[Sales]} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] \
-         WHERE ([Region].[Region].[All Regions], [Month].[Month].[Year])",
-    )
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] \
+         WHERE ([Region].[Region].[All Regions], [Month].[Month].[Year])"
+    ))
     .unwrap();
     // Reading through a snapshot while writes pile up in the undo log.
     {
@@ -1256,27 +1264,88 @@ fn mdx_engine() {
         cube.compact_now();
     }
     let queries = [
-        ("leaf grid 2000 x 2000 (4M cells)", "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[e1])"),
-        ("leaf grid 2000 x 2000 NON EMPTY", "SELECT NON EMPTY {TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)} ON 0, NON EMPTY {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[e1])"),
+        ("leaf grid 2000 x 2000 (4M cells)", concat!("SELECT {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)} ON 0, {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[e1])")),
+        ("leaf grid 2000 x 2000 NON EMPTY", concat!("SELECT NON EMPTY {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)} ON 0, NON EMPTY {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[e1])")),
         ("consolidated grid 20 x 20 groups", "SELECT {[Customer].[Customer].[All].Children} ON 0, {[Product].[Product].[All].Children} ON 1 FROM [Sales] WHERE ([Month].[Month].[All])"),
-        ("groups x leaves 20 x 2000", "SELECT {[Customer].[Customer].[All].Children} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[All])"),
+        ("groups x leaves 20 x 2000", concat!("SELECT {[Customer].[Customer].[All].Children} ON 0, {", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Product].[Product])}, 0)} ON 1 FROM [Sales] WHERE ([Month].[Month].[All])")),
         ("FILTER 20 groups by value", "SELECT {FILTER({[Customer].[Customer].[All].Children}, [Sales].([Month].[Month].[All], [Product].[Product].[All]) > 2500000)} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])"),
-        ("FILTER 2000 leaves by value", "SELECT {FILTER({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, [Sales].([Month].[Month].[All], [Product].[Product].[All]) > 2500000)} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])"),
-        ("TOPCOUNT 10 of 2000 customers", "SELECT {TOPCOUNT({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, 10, [Sales].([Month].[Month].[All], [Product].[Product].[All]))} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])"),
-        ("ORDER 2000 customers by value", "SELECT {ORDER({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, [Sales].([Month].[Month].[All], [Product].[Product].[All]), BDESC)} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])"),
-        ("crossjoin 2000 x 20 on one axis", "SELECT {CROSSJOIN({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, {[Product].[Product].[All].Children})} ON 0 FROM [Sales] WHERE ([Month].[Month].[All])"),
+        ("FILTER 2000 leaves by value", concat!("SELECT {FILTER({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}, [Sales].([Month].[Month].[All], [Product].[Product].[All]) > 2500000)} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])")),
+        ("TOPCOUNT 10 of 2000 customers", concat!("SELECT {TOPCOUNT({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}, 10, [Sales].([Month].[Month].[All], [Product].[Product].[All]))} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])")),
+        ("ORDER 2000 customers by value", concat!("SELECT {ORDER({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}, [Sales].([Month].[Month].[All], [Product].[Product].[All]), BDESC)} ON 0 FROM [Sales] WHERE ([Month].[Month].[All], [Product].[Product].[All])")),
+        ("crossjoin 2000 x 20 on one axis", concat!("SELECT {CROSSJOIN({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}, {[Product].[Product].[All].Children})} ON 0 FROM [Sales] WHERE ([Month].[Month].[All])")),
     ];
     // Zero-suppressed crossjoins far larger than the stored cells.
     for (name, mdx) in [
-        ("NON EMPTY customers x products (4M tuples) x 1 month", "SELECT {[Month].[Month].[e1]} ON 0, NON EMPTY {CROSSJOIN({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)})} ON 1 FROM [Sales]".to_string()),
-        ("NON EMPTY customers x products (4M tuples) x 20 month groups", "SELECT {[Month].[Month].[All].Children} ON 0, NON EMPTY {CROSSJOIN({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)})} ON 1 FROM [Sales]".to_string()),
-        ("NON EMPTY 100 customers x months x products (400M tuples) on one axis", "SELECT NON EMPTY {{[Customer].[Customer].[G3].Children} * {TM1FILTERBYLEVEL({TM1SUBSETALL([Month].[Month])}, 0)} * {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)}} ON 0 FROM [Sales]".to_string()),
-        ("NON EMPTY customers x products (4M tuples) x 2 month groups", "SELECT {[Month].[Month].[G3], [Month].[Month].[G4]} ON 0, NON EMPTY {CROSSJOIN({TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}, {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)})} ON 1 FROM [Sales]".to_string()),
+        (
+            "NON EMPTY customers x products (4M tuples) x 1 month",
+            concat!(
+                "SELECT {[Month].[Month].[e1]} ON 0, NON EMPTY {CROSSJOIN({",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Customer].[Customer])}, 0)}, {",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Product].[Product])}, 0)})} ON 1 FROM [Sales]"
+            )
+            .to_string(),
+        ),
+        (
+            "NON EMPTY customers x products (4M tuples) x 20 month groups",
+            concat!(
+                "SELECT {[Month].[Month].[All].Children} ON 0, NON EMPTY {CROSSJOIN({",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Customer].[Customer])}, 0)}, {",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Product].[Product])}, 0)})} ON 1 FROM [Sales]"
+            )
+            .to_string(),
+        ),
+        (
+            "NON EMPTY 100 customers x months x products (400M tuples) on one axis",
+            concat!(
+                "SELECT NON EMPTY {{[Customer].[Customer].[G3].Children} * {",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Month].[Month])}, 0)} * {",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Product].[Product])}, 0)}} ON 0 FROM [Sales]"
+            )
+            .to_string(),
+        ),
+        (
+            "NON EMPTY customers x products (4M tuples) x 2 month groups",
+            concat!(
+                "SELECT {[Month].[Month].[G3], [Month].[Month].[G4]} ON 0, NON EMPTY {CROSSJOIN({",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Customer].[Customer])}, 0)}, {",
+                name_prefix!(),
+                "FILTERBYLEVEL({",
+                name_prefix!(),
+                "SUBSETALL([Product].[Product])}, 0)})} ON 1 FROM [Sales]"
+            )
+            .to_string(),
+        ),
     ] {
         let q = mdx::parse_query(&mdx).unwrap();
         let t = std::time::Instant::now();
         match mdx::execute(&db.model(), &q, MdxOptions::default(), &AllowAll) {
-            Ok(r) => println!("{name}: {:?} ({} tuples on the last axis, {} cells)", t.elapsed(), r.axes.last().map_or(0, |a| a.tuples.len()), r.cells.len()),
+            Ok(r) => println!(
+                "{name}: {:?} ({} tuples on the last axis, {} cells)",
+                t.elapsed(),
+                r.axes.last().map_or(0, |a| a.tuples.len()),
+                r.cells.len()
+            ),
             Err(e) => println!("{name}: failed after {:?}: {e}", t.elapsed()),
         }
     }
@@ -1680,7 +1749,7 @@ fn large_set_functions() {
         .collect();
     db.execute(vec![Op::WriteCells { cube: "Items".into(), cells }]).unwrap();
     let model = db.model();
-    let all = "TM1FILTERBYLEVEL({TM1SUBSETALL([Item].[Item])}, 0)";
+    let all = concat!(name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Item].[Item])}, 0)");
     for (name, mdx) in [
         ("ORDER 30000 leaves, DESC (hierarchy kept)", format!("SELECT {{ORDER({{{all}}}, [Fig].[Fig].[v], DESC)}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v])")),
         ("ORDER 30000 leaves, BDESC", format!("SELECT {{ORDER({{{all}}}, [Fig].[Fig].[v], BDESC)}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v])")),
@@ -1692,9 +1761,9 @@ fn large_set_functions() {
         ("HEAD 10 of FILTER 30000 leaves by value", format!("SELECT {{HEAD(FILTER({{{all}}}, [Fig].[Fig].[v] > 0), 10)}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
         ("FILTER 30000 leaves by attribute", format!("SELECT {{FILTER({{{all}}}, [Item].[Item].CurrentMember.Properties('Colour') = 'Red')}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
         ("ORDER 30000 leaves by attribute", format!("SELECT {{ORDER({{{all}}}, [Item].[Item].CurrentMember.Properties('Colour'), BASC)}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
-        ("FILTER 100 sides x 3000 leaves by the side's region", format!("SELECT {{FILTER(CROSSJOIN({{TM1FILTERBYLEVEL({{TM1SUBSETALL([Side].[Side])}}, 0)}}, {{HEAD({{{all}}}, 3000)}}), [Side].[Side].CurrentMember.Properties('Region') = 'North')}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v])")),
-        ("TM1SORT 30000 leaves", format!("SELECT {{TM1SORT({{{all}}}, ASC)}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
-        ("TM1FILTERBYPATTERN 30000 leaves", format!("SELECT {{TM1FILTERBYPATTERN({{{all}}}, \"*7*\")}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
+        ("FILTER 100 sides x 3000 leaves by the side's region", format!("SELECT {{FILTER(CROSSJOIN({{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([Side].[Side])}}, 0)}}, {{HEAD({{{all}}}, 3000)}}), [Side].[Side].CurrentMember.Properties('Region') = 'North')}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v])")),
+        (concat!(name_prefix!(), "SORT 30000 leaves"), format!("SELECT {{{NAME_PREFIX}SORT({{{all}}}, ASC)}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
+        (concat!(name_prefix!(), "FILTERBYPATTERN 30000 leaves"), format!("SELECT {{{NAME_PREFIX}FILTERBYPATTERN({{{all}}}, \"*7*\")}} ON 0 FROM [Items] WHERE ([Fig].[Fig].[v], [Side].[Side].[s0])")),
     ] {
         let q = mdx::parse_query(&mdx).unwrap();
         let t = std::time::Instant::now();
@@ -1752,7 +1821,7 @@ fn set_functions_over_tuples() {
     drop(model);
     db.execute(vec![Op::WriteCells { cube: "Pairs".into(), cells }]).unwrap();
     let model = db.model();
-    let leaves = |d: &str| format!("TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 0)");
+    let leaves = |d: &str| format!("{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 0)");
     let one = leaves("Long");
     let two = format!("CROSSJOIN({{{}}}, {{{}}})", leaves("Item"), leaves("Side"));
     let at_one = "WHERE ([Item].[Item].[k0], [Side].[Side].[s0], [Fig].[Fig].[v])";
@@ -1856,7 +1925,7 @@ fn set_functions_over_tuples() {
             (
                 format!("200 cells: whether {what} of 30000 members, drilled down, is first"),
                 format!(
-                    "WITH MEMBER [Fig].[Fig].[n] AS IIF(TM1DRILLDOWNMEMBER({{[Long].[Long].[AllLong], [Long].[Long].CurrentMember}}, ALL, RECURSIVE).Item({zero}).Item(0).Name = 'AllLong', 1, 0)                      SELECT {{[Fig].[Fig].[n]}} ON 0, {{HEAD({{{one}}}, 200)}} ON 1 FROM [Pairs] WHERE ([Item].[Item].[k0], [Side].[Side].[s0])"
+                    "WITH MEMBER [Fig].[Fig].[n] AS IIF({NAME_PREFIX}DRILLDOWNMEMBER({{[Long].[Long].[AllLong], [Long].[Long].CurrentMember}}, ALL, RECURSIVE).Item({zero}).Item(0).Name = 'AllLong', 1, 0)                      SELECT {{[Fig].[Fig].[n]}} ON 0, {{HEAD({{{one}}}, 200)}} ON 1 FROM [Pairs] WHERE ([Item].[Item].[k0], [Side].[Side].[s0])"
                 ),
             ),
         ]);
@@ -1895,7 +1964,7 @@ fn set_functions_over_tuples() {
         ("200 cells: first leaf under the cell's parent's parent".to_string(), format!(
             "WITH MEMBER [Fig].[Fig].[n] AS DESCENDANTS([Long].[Long].CurrentMember.Parent.Parent, 2).Item(0).Item(0).Name              SELECT {{[Fig].[Fig].[n]}} ON 0, {{HEAD({one}, 200)}} ON 1 FROM [Pairs] WHERE ([Item].[Item].[k0], [Side].[Side].[s0])")),
         ("200 cells: first leaf under the cell's parent's parent, by level".to_string(), format!(
-            "WITH MEMBER [Fig].[Fig].[n] AS TM1FILTERBYLEVEL(DESCENDANTS([Long].[Long].CurrentMember.Parent.Parent), 0).Item(0).Item(0).Name              SELECT {{[Fig].[Fig].[n]}} ON 0, {{HEAD({one}, 200)}} ON 1 FROM [Pairs] WHERE ([Item].[Item].[k0], [Side].[Side].[s0])")),
+            "WITH MEMBER [Fig].[Fig].[n] AS {NAME_PREFIX}FILTERBYLEVEL(DESCENDANTS([Long].[Long].CurrentMember.Parent.Parent), 0).Item(0).Item(0).Name              SELECT {{[Fig].[Fig].[n]}} ON 0, {{HEAD({one}, 200)}} ON 1 FROM [Pairs] WHERE ([Item].[Item].[k0], [Side].[Side].[s0])")),
     ]);
     for (name, mdx) in cases {
         let q = mdx::parse_query(&mdx).unwrap();
@@ -2087,7 +2156,8 @@ fn calculated_members_grid() {
         db.execute(vec![Op::WriteCells { cube: "Sales".into(), cells }]).unwrap();
     }
     db.model().cube("Sales").unwrap().compact_now();
-    let customers = "{TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}";
+    let customers =
+        concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}");
     let with = "WITH MEMBER [Product].[Product].[Diff] AS [Product].[Product].[G0] - [Product].[Product].[G1] \
                 MEMBER [Product].[Product].[Share] AS [Product].[Product].[G0] / [Product].[Product].[All] \
                 MEMBER [Product].[Product].[Flag] AS IIF([Product].[Product].[G0] > [Product].[Product].[G1], 1, 0) ";
@@ -2105,7 +2175,7 @@ fn calculated_members_grid() {
         ("2000 customers x (1 group + rank among 2000 by value)", format!("WITH SET [Cs] AS {customers} MEMBER [Product].[Product].[Place] AS RANK([Customer].[Customer].CurrentMember, [Cs], [Product].[Product].[G0]) SELECT {{[Product].[Product].[G0], [Product].[Product].[Place]}} ON 0, {customers} ON 1 FROM [Sales] WHERE ([Month].[Month].[All])")),
         ("2000 customers x 20 groups, share of the customer groups' sum", format!("WITH MEMBER [Month].[Month].[Part] AS [Month].[Month].[All] / SUM({{[Customer].[Customer].[All].Children}}, [Month].[Month].[All]) SELECT {{{groups}}} ON 0, {customers} ON 1 FROM [Sales] WHERE ([Month].[Month].[Part])")),
         ("2000 customers x 2000 months x (1 group + 1 calculated), NON EMPTY rows", format!("{with}SELECT {{[Product].[Product].[G0], [Product].[Product].[Diff]}} ON 0, NON EMPTY {{CROSSJOIN({customers}, {{[Month].[Month].[G0].Children}})}} ON 1 FROM [Sales]")),
-        ("2000 customers x 2000 months (4M tuples) x (1 group + 1 calculated), NON EMPTY rows", format!("{with}SELECT {{[Product].[Product].[G0], [Product].[Product].[Diff]}} ON 0, NON EMPTY {{CROSSJOIN({customers}, {{TM1FILTERBYLEVEL({{TM1SUBSETALL([Month].[Month])}}, 0)}})}} ON 1 FROM [Sales]")),
+        ("2000 customers x 2000 months (4M tuples) x (1 group + 1 calculated), NON EMPTY rows", format!("{with}SELECT {{[Product].[Product].[G0], [Product].[Product].[Diff]}} ON 0, NON EMPTY {{CROSSJOIN({customers}, {{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([Month].[Month])}}, 0)}})}} ON 1 FROM [Sales]")),
     ] {
         let q = mdx::parse_query(&mdx).unwrap();
         // A write between runs: every run computes its values afresh.
@@ -2260,8 +2330,8 @@ fn long_axis() {
         .collect();
     db.execute(vec![Op::WriteCells { cube: "Big".into(), cells }]).unwrap();
     let model = db.model();
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([R].[R])}, 0)}";
-    let cols = "{TM1FILTERBYLEVEL({TM1SUBSETALL([C].[C])}, 0)}";
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([R].[R])}, 0)}");
+    let cols = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([C].[C])}, 0)}");
     for (name, mdx) in [
         (
             "200K rows of two members",
@@ -2453,8 +2523,8 @@ fn rule_leaf_grid() {
         db.execute(vec![Op::WriteCells { cube: "Big".into(), cells: chunk.to_vec() }]).unwrap();
     }
     drop(model);
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)}";
-    let cols = "{HEAD({TM1FILTERBYLEVEL({TM1SUBSETALL([B].[B])}, 0)}, 50)}";
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([A].[A])}, 0)}");
+    let cols = concat!("{HEAD({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([B].[B])}, 0)}, 50)}");
     for label in ["Units before the cube has rules", "Units", "Revenue", "Revenue where a condition gives it"] {
         let m = label.split(' ').next().unwrap();
         // (`SALTYDB_NO_RULES=1`: the cube stays without rules throughout.)
@@ -2540,7 +2610,7 @@ fn rule_leaf_grid() {
     // Grids of totals, as a view shows them: groups by groups (20 x 20,
     // each over 100 x 100 leaves), and every row against the groups
     // (2,000 x 20), first after a write and again.
-    let groups = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 1)}}");
+    let groups = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 1)}}");
     for (label, rows) in [("20 x 20 totals", groups("A")), ("2,000 leaves x 20 totals", rows.to_string())] {
         for m in ["Units", "Revenue"] {
             let q =
@@ -2919,8 +2989,8 @@ fn totals_after_a_write_to_a_cube_the_rules_read() {
     }
     let one_rate = rate(7);
     drop(model);
-    let groups = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 1)}}");
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)}".to_string();
+    let groups = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 1)}}");
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([A].[A])}, 0)}").to_string();
     for (label, rows) in [("20 x 20 totals", groups("A")), ("2,000 leaves x 20 totals", rows)] {
         let q =
             mdx::parse_query(&format!("SELECT {} ON 0, {rows} ON 1 FROM [Big] WHERE ([M].[M].[Revenue])", groups("B")))
@@ -3027,9 +3097,14 @@ fn grid_values_as_numbers() {
     for chunk in cells.chunks(200_000) {
         db.execute(vec![Op::WriteCells { cube: "Grid".into(), cells: chunk.to_vec() }]).unwrap();
     }
-    let q =
-        mdx::parse_query("SELECT {TM1SUBSETALL([Cols].[Cols])} ON 0, {TM1SUBSETALL([Rows].[Rows])} ON 1 FROM [Grid]")
-            .unwrap();
+    let q = mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "SUBSETALL([Cols].[Cols])} ON 0, {",
+        name_prefix!(),
+        "SUBSETALL([Rows].[Rows])} ON 1 FROM [Grid]"
+    ))
+    .unwrap();
     let model = db.model();
     let query = best(&mut || {
         let r = mdx::execute(&model, &q, MdxOptions::default(), &AllowAll).unwrap();
@@ -3092,7 +3167,16 @@ fn query_sets_referred_to_many_times() {
         dimension: "Items".into(),
         hierarchy: String::new(),
         name: "Picked".into(),
-        expression: Some("{HEAD({TM1FILTERBYPATTERN({TM1SUBSETALL([Items].[Items])}, \"item3*\")}, 50)}".into()),
+        expression: Some(
+            concat!(
+                "{HEAD({",
+                name_prefix!(),
+                "FILTERBYPATTERN({",
+                name_prefix!(),
+                "SUBSETALL([Items].[Items])}, \"item3*\")}, 50)}"
+            )
+            .into(),
+        ),
         elements: Vec::new(),
     }])
     .unwrap();
@@ -3110,7 +3194,13 @@ fn query_sets_referred_to_many_times() {
         times.sort();
         println!("{label}: {:?} (median {:?})", times[0], times[2]);
     };
-    let set = "WITH SET [Sevens] AS {TM1FILTERBYPATTERN({TM1SUBSETALL([Items].[Items])}, \"*7*\")}";
+    let set = concat!(
+        "WITH SET [Sevens] AS {",
+        name_prefix!(),
+        "FILTERBYPATTERN({",
+        name_prefix!(),
+        "SUBSETALL([Items].[Items])}, \"*7*\")}"
+    );
     run(
         "the set on an axis once (its first five)",
         &format!("{set} SELECT {{[Kind].[Kind].[Amount]}} ON 0, {{HEAD([Sevens], 5)}} ON 1 FROM [Stock]"),
@@ -3122,37 +3212,37 @@ fn query_sets_referred_to_many_times() {
     // Sets written out where they are evaluated at every tuple or cell.
     run(
         "a filter over 1,000 members whose condition takes an item of a set of 20,000 written out in it",
-        "SELECT {[Kind].[Kind].[Amount]} ON 0, {FILTER({HEAD({TM1SUBSETALL([Items].[Items])}, 1000)}, {TAIL({HEAD({TM1SUBSETALL([Items].[Items])}, 20000)}, 19990)}.Item(0).Item(0).Name = [Items].[Items].CurrentMember.Name)} ON 1 FROM [Stock]",
+        concat!("SELECT {[Kind].[Kind].[Amount]} ON 0, {FILTER({HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 1000)}, {TAIL({HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 20000)}, 19990)}.Item(0).Item(0).Name = [Items].[Items].CurrentMember.Name)} ON 1 FROM [Stock]"),
     );
     run(
         "1,000 cells, each summing over a set of 50 written out in the member",
-        "WITH MEMBER [Kind].[Kind].[Fifty] AS SUM({HEAD({TM1FILTERBYPATTERN({TM1SUBSETALL([Items].[Items])}, \"item7*\")}, 50)}, [Kind].[Kind].[Amount]) SELECT {[Kind].[Kind].[Fifty]} ON 0, {HEAD({TM1SUBSETALL([Items].[Items])}, 1000)} ON 1 FROM [Stock]",
+        concat!("WITH MEMBER [Kind].[Kind].[Fifty] AS SUM({HEAD({", name_prefix!(), "FILTERBYPATTERN({", name_prefix!(), "SUBSETALL([Items].[Items])}, \"item7*\")}, 50)}, [Kind].[Kind].[Amount]) SELECT {[Kind].[Kind].[Fifty]} ON 0, {HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 1000)} ON 1 FROM [Stock]"),
     );
-    let small = "WITH SET [Some] AS {HEAD({TM1SUBSETALL([Items].[Items])}, 20000)}";
+    let small = concat!("WITH SET [Some] AS {HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 20000)}");
     run(
         "1,000 cells, each counting a set of 20,000",
-        &format!("{small} MEMBER [Kind].[Kind].[Counted] AS COUNT([Some]) SELECT {{[Kind].[Kind].[Counted]}} ON 0, {{HEAD({{TM1SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
+        &format!("{small} MEMBER [Kind].[Kind].[Counted] AS COUNT([Some]) SELECT {{[Kind].[Kind].[Counted]}} ON 0, {{HEAD({{{NAME_PREFIX}SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
     );
     run(
         "1,000 cells, each counting what EXCEPT leaves of a set of 20,000",
-        &format!("{small} MEMBER [Kind].[Kind].[Left] AS COUNT(EXCEPT([Some], {{[Items].[Items].CurrentMember}})) SELECT {{[Kind].[Kind].[Left]}} ON 0, {{HEAD({{TM1SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
+        &format!("{small} MEMBER [Kind].[Kind].[Left] AS COUNT(EXCEPT([Some], {{[Items].[Items].CurrentMember}})) SELECT {{[Kind].[Kind].[Left]}} ON 0, {{HEAD({{{NAME_PREFIX}SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
     );
     run(
         "1,000 cells, each the first of a set of 20,000 in reverse order",
-        &format!("{small} MEMBER [Kind].[Kind].[Last] AS ORDER([Some], [Items].[Items].CurrentMember.Name, BDESC).ITEM(0).ITEM(0).Name SELECT {{[Kind].[Kind].[Last]}} ON 0, {{HEAD({{TM1SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
+        &format!("{small} MEMBER [Kind].[Kind].[Last] AS ORDER([Some], [Items].[Items].CurrentMember.Name, BDESC).ITEM(0).ITEM(0).Name SELECT {{[Kind].[Kind].[Last]}} ON 0, {{HEAD({{{NAME_PREFIX}SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
     );
     let written: Vec<String> = (0..300).map(|i| format!("[Items].[Items].[item{}]", i * 7)).collect();
     run(
         "1,000 cells, each summing over 300 members written out",
-        &format!("WITH MEMBER [Kind].[Kind].[Many] AS SUM({{{}}}, [Kind].[Kind].[Amount]) SELECT {{[Kind].[Kind].[Many]}} ON 0, {{HEAD({{TM1SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]", written.join(", ")),
+        &format!("WITH MEMBER [Kind].[Kind].[Many] AS SUM({{{}}}, [Kind].[Kind].[Amount]) SELECT {{[Kind].[Kind].[Many]}} ON 0, {{HEAD({{{NAME_PREFIX}SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]", written.join(", ")),
     );
     run(
         "1,000 tuples filtered by membership in a dynamic subset of 50",
-        "SELECT {[Kind].[Kind].[Amount]} ON 0, {FILTER({HEAD({TM1SUBSETALL([Items].[Items])}, 1000)}, COUNT(INTERSECT({[Items].[Items].CurrentMember}, [Items].[Items].[Picked])) > 0)} ON 1 FROM [Stock]",
+        concat!("SELECT {[Kind].[Kind].[Amount]} ON 0, {FILTER({HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 1000)}, COUNT(INTERSECT({[Items].[Items].CurrentMember}, [Items].[Items].[Picked])) > 0)} ON 1 FROM [Stock]"),
     );
     run(
         "1,000 cells, each the first of a set of 20,000",
-        &format!("{small} MEMBER [Kind].[Kind].[First] AS ([Some].ITEM(0), [Kind].[Kind].[Amount]) SELECT {{[Kind].[Kind].[First]}} ON 0, {{HEAD({{TM1SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
+        &format!("{small} MEMBER [Kind].[Kind].[First] AS ([Some].ITEM(0), [Kind].[Kind].[Amount]) SELECT {{[Kind].[Kind].[First]}} ON 0, {{HEAD({{{NAME_PREFIX}SUBSETALL([Items].[Items])}}, 1000)}} ON 1 FROM [Stock]"),
     );
 }
 
@@ -3222,7 +3312,7 @@ fn mdx_request_shapes() {
         times.sort();
         println!("{label}: {:?}", times[0]);
     };
-    let all = "{TM1SUBSETALL([Items].[Items])}";
+    let all = concat!("{", name_prefix!(), "SUBSETALL([Items].[Items])}");
     let amount = "{[Kind].[Kind].[Amount]}";
     for n in [3_000, 30_000] {
         run(&format!("Generate over {n} tuples, one tuple each"), &format!("SELECT {amount} ON 0, {{TAIL(GENERATE({{HEAD({all}, {n})}}, {{[Items].[Items].CurrentMember}}), 10)}} ON 1 FROM [Stock]"), 2);
@@ -3311,7 +3401,7 @@ fn secured_queries() {
     let first = |d: &str, n: usize| (0..n).map(|i| format!("[{d}].[{d}].[e{i}]")).collect::<Vec<_>>().join(", ");
     let queries = [
         ("grid 1000 x 1000", format!("SELECT {{{}}} ON 0, {{{}}} ON 1 FROM [Sales] WHERE ([Month].[Month].[m1])", first("Customer", 1000), first("Product", 1000))),
-        ("crossjoin 2000 x 500 on one axis", format!("SELECT {{[Month].[Month].[m1]}} ON 0, {{CROSSJOIN({{TM1FILTERBYLEVEL({{TM1SUBSETALL([Customer].[Customer])}}, 0)}}, {{{}}})}} ON 1 FROM [Sales]", first("Product", 500))),
+        ("crossjoin 2000 x 500 on one axis", format!("SELECT {{[Month].[Month].[m1]}} ON 0, {{CROSSJOIN({{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([Customer].[Customer])}}, 0)}}, {{{}}})}} ON 1 FROM [Sales]", first("Product", 500))),
     ];
     let run = |label: &str, principal: Option<&Principal>| {
         for (name, text) in &queries {
@@ -3436,8 +3526,9 @@ fn nonempty_functions() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     cube.compact_now();
-    let cust = "{TM1FILTERBYLEVEL({TM1SUBSETALL([Customer].[Customer])}, 0)}";
-    let prod = "{TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 0)}";
+    let cust =
+        concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Customer].[Customer])}, 0)}");
+    let prod = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Product].[Product])}, 0)}");
     let groups = "{[Product].[Product].[All].Children}";
     let queries = [
         ("NON EMPTY axis, customers x products", format!("SELECT {{[Month].[Month].[m1]}} ON 0, NON EMPTY {{CROSSJOIN({cust}, {prod})}} ON 1 FROM [Sales]")),
@@ -3507,8 +3598,8 @@ fn rule_text_from_a_lookup_cube() {
         },
     ])
     .unwrap();
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)}";
-    let cols = "{HEAD({TM1FILTERBYLEVEL({TM1SUBSETALL([B].[B])}, 0)}, 50)}";
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([A].[A])}, 0)}");
+    let cols = concat!("{HEAD({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([B].[B])}, 0)}, 50)}");
     let q = mdx::parse_query(&format!("SELECT {cols} ON 0, {rows} ON 1 FROM [Big] WHERE ([M].[M].[Label])")).unwrap();
     let mut times = Vec::new();
     let mut open = 0usize;
@@ -3542,7 +3633,10 @@ fn grid_of_cells_with_picklists() {
         dimension: "P".into(),
         hierarchy: String::new(),
         name: "First".into(),
-        expression: Some("{HEAD({TM1FILTERBYLEVEL({TM1SUBSETALL([P].[P])}, 0)}, 20)}".into()),
+        expression: Some(
+            concat!("{HEAD({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([P].[P])}, 0)}, 20)}")
+                .into(),
+        ),
         elements: vec![],
     });
     ops.push(Op::CreateDimension { name: "M".into() });
@@ -3567,7 +3661,7 @@ fn grid_of_cells_with_picklists() {
     }
     ops.push(Op::CreateCube { name: "Tasks".into(), dimensions: vec!["A".into(), "M".into()] });
     db.execute(ops).unwrap();
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)}";
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([A].[A])}, 0)}");
     let q = mdx::parse_query(&format!("SELECT {{[M].[M].Members}} ON 0, {rows} ON 1 FROM [Tasks]")).unwrap();
     let mut times = Vec::new();
     let mut values = 0usize;
@@ -3771,7 +3865,7 @@ ViewExtractSkipZeroesSet('Stock', 'slice', 1); ViewExtractSkipCalcsSet('Stock', 
     run(&extract);
     let mut read = ti::Process::new("Read");
     read.data_source = ti::DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), ti::SourceValue::Text("Stock".into())),
             ("view".into(), ti::SourceValue::Text("slice".into())),
@@ -3950,7 +4044,7 @@ fn rule_reading_totals_of_a_lookup_cube() {
         db.execute(vec![Op::WriteCells { cube: "Big".into(), cells: chunk.to_vec() }]).unwrap();
     }
     db.checkpoint().unwrap();
-    let groups = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 1)}}");
+    let groups = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 1)}}");
     let q = mdx::parse_query(&format!(
         "SELECT {} ON 0, {} ON 1 FROM [Big] WHERE ([M].[M].[Revenue])",
         groups("B"),
@@ -4084,10 +4178,18 @@ fn non_empty_over_rule_cells() {
         rules: Some("['Revenue'] = N: ['Units'] * ['Price'];\n".into()),
     }])
     .unwrap();
-    let q = mdx::parse_query(
-        "SELECT {[M].[M].[Revenue]} ON 0, NON EMPTY {TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)} * \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([B].[B])}, 0)} ON 1 FROM [Big]",
-    )
+    let q = mdx::parse_query(concat!(
+        "SELECT {[M].[M].[Revenue]} ON 0, NON EMPTY {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([A].[A])}, 0)} * \
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([B].[B])}, 0)} ON 1 FROM [Big]"
+    ))
     .unwrap();
     let mut times = Vec::new();
     let mut rows = 0;
@@ -4105,10 +4207,18 @@ fn non_empty_over_rule_cells() {
     // A grid of the rule's cells and the stored ones beside them, with and
     // without the cells' flags (whether a rule gives each, worked out per
     // cell where they are asked for).
-    let grid = mdx::parse_query(
-        "SELECT {[M].[M].Members} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)} * \
-         {HEAD(TM1FILTERBYLEVEL({TM1SUBSETALL([B].[B])}, 0), 100)} ON 1 FROM [Big]",
-    )
+    let grid = mdx::parse_query(concat!(
+        "SELECT {[M].[M].Members} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([A].[A])}, 0)} * \
+         {HEAD(",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([B].[B])}, 0), 100)} ON 1 FROM [Big]"
+    ))
     .unwrap();
     for (rule, flags) in [("plain", false), ("plain", true), ("conditional", false), ("conditional", true)] {
         // (A rule that may leave a cell as it is: whether it gives a cell
@@ -4197,7 +4307,7 @@ fn readers_at_once() {
         rules: Some("['Revenue'] = N: ['Units'] * ['Price'];\n".into()),
     }])
     .unwrap();
-    let groups = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 1)}}");
+    let groups = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 1)}}");
     let shapes = [
         ("a group total of a plain cube", "Plain", "Units", true),
         ("a group total of a rule cube", "Ruled", "Revenue", true),
@@ -4349,7 +4459,7 @@ fn view_reader(cube: &str, view: &str, names: [&str; 3]) -> saltydb_ti::Process 
     use saltydb_ti as ti;
     let mut p = ti::Process::new("Reader");
     p.data_source = ti::DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), ti::SourceValue::Text(cube.into())),
             ("view".into(), ti::SourceValue::Text(view.into())),
@@ -4518,10 +4628,18 @@ fn totals_after_a_subset_is_made() {
     }
     db.execute(vec![Op::SetRules { cube: "Ledge".into(), rules: Some("['Worth'] = N: ['Qty'] * ['Rate'];\n".into()) }])
         .unwrap();
-    let q = mdx::parse_query(
-        "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Part].[Part])}, 0)} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Item].[Item])}, 1)} ON 1 FROM [Ledge] WHERE ([Gauge].[Gauge].[Worth])",
-    )
+    let q = mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Part].[Part])}, 0)} ON 0, \
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Item].[Item])}, 1)} ON 1 FROM [Ledge] WHERE ([Gauge].[Gauge].[Worth])"
+    ))
     .unwrap();
     let query = || {
         let t = std::time::Instant::now();
@@ -4543,12 +4661,12 @@ fn totals_after_a_subset_is_made() {
     println!("20 x 500 totals of a rule: first {first:?}, again {again:?}, after a subset is made {after:?}");
     let env = process_env(dir.path());
     let mut p = view_reader("Ledge", "tb", ["vI", "vP", "vG"]);
-    p.prolog = "ViewCreate('Ledge', 'tb', 1);
+    p.prolog = concat!("ViewCreate('Ledge', 'tb', 1);
 SubsetCreate('Gauge', 'tb', 1); SubsetElementInsert('Gauge', 'tb', 'Worth', 1); ViewSubsetAssign('Ledge', 'tb', 'Gauge', 'tb');
-SubsetCreateByMDX('tb_i', '{TM1FILTERBYLEVEL({TM1SUBSETALL([Item])}, 1)}', 'Item', 1); ViewSubsetAssign('Ledge', 'tb', 'Item', 'tb_i');
-SubsetCreateByMDX('tb_p', '{TM1FILTERBYLEVEL({TM1SUBSETALL([Part])}, 0)}', 'Part', 1); ViewSubsetAssign('Ledge', 'tb', 'Part', 'tb_p');
+SubsetCreateByMDX('tb_i', '{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Item])}, 1)}', 'Item', 1); ViewSubsetAssign('Ledge', 'tb', 'Item', 'tb_i');
+SubsetCreateByMDX('tb_p', '{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([Part])}, 0)}', 'Part', 1); ViewSubsetAssign('Ledge', 'tb', 'Part', 'tb_p');
 ViewExtractSkipZeroesSet('Ledge', 'tb', 1); ViewExtractSkipCalcsSet('Ledge', 'tb', 0); ViewExtractSkipRuleValuesSet('Ledge', 'tb', 0);
-DatasourceType = 'VIEW'; DatasourceNameForServer = 'Ledge'; DatasourceCubeview = 'tb'; t = 0;"
+DatasourceType = 'VIEW'; DatasourceNameForServer = 'Ledge'; DatasourceCubeview = 'tb'; t = 0;")
         .into();
     p.data = "t = t + vN;".into();
     let mut times = Vec::new();
@@ -4658,16 +4776,24 @@ fn balance_carried_forward_in_a_grid() {
   + DB('Book', !Unit, !Month, 'All Desks', 'Net Result');\n";
     let grid = |months: &str| {
         mdx::parse_query(&format!(
-            "SELECT {{{months}}} ON 0, {{TM1FILTERBYLEVEL({{TM1SUBSETALL([Unit].[Unit])}}, 0)}} ON 1 FROM [Book] \
+            "SELECT {{{months}}} ON 0, {{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([Unit].[Unit])}}, 0)}} ON 1 FROM [Book] \
              WHERE ([Desk].[Desk].[All Desks], [Line].[Line].[Carried])"
         ))
         .unwrap()
     };
-    let every_line = mdx::parse_query(
-        "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Line].[Line])}, 0)} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
-         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])",
-    )
+    let every_line = mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Line].[Line])}, 0)} ON 0, \
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
+         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])"
+    ))
     .unwrap();
     for (label, q) in [
         ("one month (130 cells)", grid("[Month].[Month].[m12]")),

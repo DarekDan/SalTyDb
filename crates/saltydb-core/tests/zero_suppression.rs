@@ -4,7 +4,11 @@
 //! on values, a native view's suppression, and a view as a process's data
 //! source. What counts as empty is decided by the value: an empty or zero
 //! number, an empty string. The reference server's answers for this model
-//! are recorded in docs/tm1-compatibility.md ("Zero suppression").
+//! are recorded in the compatibility notes under docs/ ("Zero suppression").
+
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -88,8 +92,8 @@ fn racks() -> (tempfile::TempDir, Arc<Database>) {
     (dir, db)
 }
 
-const S: &str = "{TM1SUBSETALL([Nook].[Nook])}";
-const G: &str = "{TM1SUBSETALL([Gauge].[Gauge])}";
+const S: &str = concat!("{", name_prefix!(), "SUBSETALL([Nook].[Nook])}");
+const G: &str = concat!("{", name_prefix!(), "SUBSETALL([Gauge].[Gauge])}");
 
 /// The ways a query's zero suppression is worked out; all must agree.
 fn ways() -> [(&'static str, MdxOptions, u64); 4] {
@@ -232,7 +236,7 @@ fn the_mechanisms_agree() {
                     rows: vec![ViewAxis {
                         dimension: "Nook".into(),
                         hierarchy: "Nook".into(),
-                        subset: SubsetRef::Expression("TM1SUBSETALL([Nook].[Nook])".into()),
+                        subset: SubsetRef::Expression(concat!(name_prefix!(), "SUBSETALL([Nook].[Nook])").into()),
                     }],
                     titles: vec![ViewTitle {
                         axis: ViewAxis {
@@ -313,7 +317,7 @@ fn extract(db: &Database, dir: &std::path::Path, cube: &str, view: &str, prolog:
     let mut p = Process::new("read");
     p.prolog = prolog.into();
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text(cube.into())),
             ("view".into(), SourceValue::Text(view.into())),
@@ -344,7 +348,7 @@ fn made(cube: &str, zeroes: u8, calcs: u8, rules: u8) -> String {
 /// A view as a data source gives what its settings say, in the view's
 /// order. Checked against the reference server record by record; where it
 /// answers by its feeders or by how it walks, the cells decide here (see
-/// docs/tm1-compatibility.md).
+/// the compatibility notes under docs/).
 #[test]
 fn a_view_extract_follows_its_settings() {
     let (d, db) = racks();
@@ -542,7 +546,7 @@ fn a_rule_cubes_view_is_extracted_from_its_cells() {
     let mut p = Process::new("read");
     p.prolog = "ViewCreate('Wide', 'all'); n = 0; total = 0; high = 0;".into();
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("Wide".into())),
             ("view".into(), SourceValue::Text("all".into())),
@@ -674,7 +678,7 @@ fn an_axis_left_empty_keeps_its_hierarchies() {
 fn non_empty_sets_of_leaves_come_from_the_stored_cells() {
     let (_d, db) = racks();
     let model = db.model();
-    let leaves = |h: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{h}].[{h}])}}, 0)}}");
+    let leaves = |h: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{h}].[{h}])}}, 0)}}");
     let (nooks, gauges) = (leaves("Nook"), leaves("Gauge"));
     for lap in ["l1", "l2"] {
         let q = |set: &str| format!("SELECT {{{set}}} ON 0 FROM [Bare] WHERE ([Lap].[Lap].[{lap}])");
@@ -704,10 +708,10 @@ fn a_filter_of_a_query_set_is_the_same_down_its_own_hierarchy() {
     let (_d, db) = racks();
     let model = db.model();
     let q = mdx::parse_query(
-        "WITH SET [Some] AS {TM1SUBSETALL([Nook].[Nook])} \
+        concat!("WITH SET [Some] AS {", name_prefix!(), "SUBSETALL([Nook].[Nook])} \
          MEMBER [Gauge].[Gauge].[Big] AS COUNT(FILTER([Some], [Gauge].[Gauge].[g1] > 3)) \
          MEMBER [Gauge].[Gauge].[Own] AS COUNT(FILTER([Some], [Gauge].[Gauge].[g1] >= ([Gauge].[Gauge].[g1], [Nook].[Nook].[n3]))) \
-         MEMBER [Gauge].[Gauge].[Mid] AS MEDIAN([Some], [Gauge].[Gauge].[g1]) \n         MEMBER [Gauge].[Gauge].[Dev] AS STDEV([Some], [Gauge].[Gauge].[g1]) \n         SELECT {[Lap].[Lap].[l1], [Lap].[Lap].[l2]} * {[Gauge].[Gauge].[Big], [Gauge].[Gauge].[Own], [Gauge].[Gauge].[Mid], [Gauge].[Gauge].[Dev]} ON 0, {[Some]} ON 1 FROM [Bare]",
+         MEMBER [Gauge].[Gauge].[Mid] AS MEDIAN([Some], [Gauge].[Gauge].[g1]) \n         MEMBER [Gauge].[Gauge].[Dev] AS STDEV([Some], [Gauge].[Gauge].[g1]) \n         SELECT {[Lap].[Lap].[l1], [Lap].[Lap].[l2]} * {[Gauge].[Gauge].[Big], [Gauge].[Gauge].[Own], [Gauge].[Gauge].[Mid], [Gauge].[Gauge].[Dev]} ON 0, {[Some]} ON 1 FROM [Bare]"),
     )
     .unwrap();
     let values = |opts: MdxOptions| -> Vec<Option<f64>> {
@@ -737,7 +741,7 @@ fn an_item_of_a_kept_order_is_the_item_of_the_whole_order() {
         )
     };
     let q = mdx::parse_query(&format!(
-        "WITH SET [Some] AS {{TM1SUBSETALL([Nook].[Nook])}} {} {} {} {} \
+        "WITH SET [Some] AS {{{NAME_PREFIX}SUBSETALL([Nook].[Nook])}} {} {} {} {} \
          MEMBER [Gauge].[Gauge].[Top] AS TOPCOUNT([Some], 3, [Gauge].[Gauge].[g1]).ITEM(2).ITEM(0).Name \
          SELECT {{[Gauge].[Gauge].[First], [Gauge].[Gauge].[Second], [Gauge].[Gauge].[Fifth], [Gauge].[Gauge].[Far], [Gauge].[Gauge].[Top]}} ON 0, \
          {{[Some]}} ON 1 FROM [Bare] WHERE ([Lap].[Lap].[l1])",
@@ -793,12 +797,13 @@ fn an_item_of_a_set_function_is_the_item_of_its_whole_result() {
         format!("HIERARCHIZE({{{me}, [Some]}})"),
         format!("HIERARCHIZE({{[Pairs], ({me}, [Lap].[Lap].[l2])}})"),
         format!("DESCENDANTS({me}.Parent)"),
-        format!("TM1FILTERBYLEVEL(DESCENDANTS({me}.Parent), 0)"),
+        format!("{NAME_PREFIX}FILTERBYLEVEL(DESCENDANTS({me}.Parent), 0)"),
         format!("TAIL(EXCEPT([Some], {{{me}}}), 3)"),
         format!("UNION({{{me}}}, [Some], ALL)"),
         format!("UNORDER(EXCEPT([Some], {{{me}}}))"),
         "DRILLDOWNMEMBER({[Nook].[Nook].[NAll], [Nook].[Nook].[NTwo]}, {[Nook].[Nook].[NTwo]})".to_string(),
-        "TM1DRILLDOWNMEMBER({[Nook].[Nook].[NTwo], [Nook].[Nook].[NAll]}, ALL, RECURSIVE)".to_string(),
+        concat!(name_prefix!(), "DRILLDOWNMEMBER({[Nook].[Nook].[NTwo], [Nook].[Nook].[NAll]}, ALL, RECURSIVE)")
+            .to_string(),
     ];
     let places = [0, 1, 3, 17, 500];
     let mut members = String::new();
@@ -812,7 +817,7 @@ fn an_item_of_a_set_function_is_the_item_of_its_whole_result() {
         }
     }
     let q = mdx::parse_query(&format!(
-        "WITH SET [Some] AS {{TM1SUBSETALL([Nook].[Nook])}} \
+        "WITH SET [Some] AS {{{NAME_PREFIX}SUBSETALL([Nook].[Nook])}} \
          SET [Pairs] AS {{[Some] * {{[Lap].[Lap].[l1], [Lap].[Lap].[l2]}}}}{members} \
          SELECT {{{}}} ON 0, {{[Some]}} ON 1 FROM [Bare]",
         columns.join(", ")
@@ -872,7 +877,7 @@ fn a_count_compared_with_a_number_is_the_whole_count_compared() {
         }
     }
     let q = mdx::parse_query(&format!(
-        "WITH SET [Some] AS {{TM1SUBSETALL([Nook].[Nook])}}{members}          SELECT {{{}}} ON 0, {{[Some]}} ON 1 FROM [Bare]",
+        "WITH SET [Some] AS {{{NAME_PREFIX}SUBSETALL([Nook].[Nook])}}{members}          SELECT {{{}}} ON 0, {{[Some]}} ON 1 FROM [Bare]",
         columns.join(", ")
     ))
     .unwrap();
@@ -929,8 +934,8 @@ fn a_set_asked_for_piece_by_piece_gives_what_the_whole_gives() {
         format!("DISTINCT({{HEAD([Leaves], 400), HEAD([Leaves], 400), {me}, [Leaves]}})"),
         format!("UNION({{HEAD([Leaves], 400)}}, {{HEAD([Leaves], 400), {me}}}, [Leaves])"),
         format!("{{{{HEAD([Leaves], 400), {me}}} - HEAD([Leaves], 390)}}"),
-        format!("TM1FILTERBYLEVEL({{[Rung].[Rung].[RAll], {me}, [Rung].[Rung].[RAll], [Leaves]}}, 0)"),
-        format!("TM1FILTERBYLEVEL(DESCENDANTS({me}.Parent), 0)"),
+        format!("{NAME_PREFIX}FILTERBYLEVEL({{[Rung].[Rung].[RAll], {me}, [Rung].[Rung].[RAll], [Leaves]}}, 0)"),
+        format!("{NAME_PREFIX}FILTERBYLEVEL(DESCENDANTS({me}.Parent), 0)"),
         format!("FILTER(DESCENDANTS({me}.Parent), {})", over(1)),
     ];
     let places = [0, 1, 2, 5, 70, 1600];
@@ -945,7 +950,7 @@ fn a_set_asked_for_piece_by_piece_gives_what_the_whole_gives() {
         columns.push(format!("[Dial].[Dial].[c{i}]"));
     }
     let q = mdx::parse_query(&format!(
-        "WITH SET [Leaves] AS {{TM1FILTERBYLEVEL({{TM1SUBSETALL([Rung].[Rung])}}, 0)}}{members} \
+        "WITH SET [Leaves] AS {{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([Rung].[Rung])}}, 0)}}{members} \
          SELECT {{{}}} ON 0, {{[Rung].[Rung].[r0], [Rung].[Rung].[r70], [Rung].[Rung].[r300], [Rung].[Rung].[r1499]}} ON 1 FROM [Far]",
         columns.join(", ")
     ))

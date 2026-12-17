@@ -2,6 +2,11 @@
 //! processes, chores, views and subsets of others, the built-in groups,
 //! read-only users.
 
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 
 fn sec_cube(s: &Server, name: &str, dims: &[&str]) {
@@ -37,7 +42,7 @@ fn a_user_changes_no_model() {
         (
             "POST",
             "Cubes('C')/Views".into(),
-            json!({ "@odata.type": "#ibm.tm1.api.v1.MDXView", "Name": "x", "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C]" }),
+            json!({ "@odata.type": concat!("#", type_namespace!(), ".MDXView"), "Name": "x", "MDX": "SELECT {[A].[A].[a]} ON 0 FROM [C]" }),
         ),
         ("POST", "Processes".into(), json!({ "Name": "x" })),
         (
@@ -54,7 +59,7 @@ fn a_user_changes_no_model() {
         let a = s.by("u1", method, &path, body);
         assert!(a.status >= 400, "{method} {path}: {} {}", a.status, a.text);
     }
-    assert_eq!(s.by("u1", "POST", "Cubes('C')/tm1.Update", update("a", "v", 5)).status, 204);
+    assert_eq!(s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 5)).status, 204);
     assert_eq!(
         read_as(&s, "u1", "SELECT {[A].[A].[Tot]} ON 0 FROM [C] WHERE ([M].[M].[v])").body["Cells"][0]["Value"],
         5
@@ -72,10 +77,18 @@ fn a_cube_to_read_takes_no_write_by_any_way() {
     assert_eq!(cs.status, 201);
     let id = cs.body["ID"].as_str().unwrap().to_string();
     for (method, path, body) in [
-        ("POST", "Cubes('C')/tm1.Update".to_string(), update("a", "v", 5)),
-        ("POST", "Cubes('C')/tm1.Update".into(), update("Tot", "v", "S5")),
-        ("POST", "Cubes('C')/tm1.UpdateCells".into(), json!({ "Updates": [{ "Tuple": ["a", "v"], "Value": 5 }] })),
-        ("POST", format!("Cellsets('{id}')/tm1.UpdateCells"), json!({ "Updates": [{ "Ordinal": 0, "Value": 5 }] })),
+        ("POST", concat!("Cubes('C')/", schema_alias!(), ".Update").to_string(), update("a", "v", 5)),
+        ("POST", concat!("Cubes('C')/", schema_alias!(), ".Update").into(), update("Tot", "v", "S5")),
+        (
+            "POST",
+            concat!("Cubes('C')/", schema_alias!(), ".UpdateCells").into(),
+            json!({ "Updates": [{ "Tuple": ["a", "v"], "Value": 5 }] }),
+        ),
+        (
+            "POST",
+            format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
+            json!({ "Updates": [{ "Ordinal": 0, "Value": 5 }] }),
+        ),
         ("PATCH", format!("Cellsets('{id}')/Cells"), json!([{ "Ordinal": 0, "Value": 5 }])),
     ] {
         let a = s.by("u1", method, &path, body);
@@ -99,8 +112,8 @@ fn a_hidden_cube_is_nowhere() {
         ("GET", "Cubes('Hidden')"),
         ("GET", "Cubes('Hidden')/Views"),
         ("GET", "Cubes('Hidden')/Dimensions"),
-        ("POST", "Cubes('Hidden')/tm1.Update"),
-        ("POST", "Cubes('Hidden')/tm1.TraceCellCalculation"),
+        ("POST", concat!("Cubes('Hidden')/", schema_alias!(), ".Update")),
+        ("POST", concat!("Cubes('Hidden')/", schema_alias!(), ".TraceCellCalculation")),
     ] {
         let a = s.by("u1", m, p, if m == "POST" { update("a", "v", 1) } else { Value::Null });
         assert!(a.status >= 400, "{m} {p}: {} {}", a.status, a.text);
@@ -131,7 +144,7 @@ fn a_hidden_dimension_is_not_listed() {
 fn hidden_elements_count_in_totals() {
     let s = guarded();
     for (a, v) in [("a", 1), ("b", 10)] {
-        admin(&s, "POST", "Cubes('C')/tm1.Update", update(a, "v", v));
+        admin(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update(a, "v", v));
     }
     sec_cube(&s, "}ElementSecurity_A", &["A", "}Groups"]);
     for e in ["Tot", "a"] {
@@ -150,10 +163,10 @@ fn an_element_to_read_refuses_the_whole_list() {
     sec_cube(&s, "}ElementSecurity_A", &["A", "}Groups"]);
     right(&s, "}ElementSecurity_A", "a", "G1", "READ");
     right(&s, "}ElementSecurity_A", "b", "G1", "WRITE");
-    assert_eq!(s.by("u1", "POST", "Cubes('C')/tm1.Update", update("a", "v", 1)).status, 400);
-    assert_eq!(s.by("u1", "POST", "Cubes('C')/tm1.Update", update("b", "v", 1)).status, 204);
+    assert_eq!(s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 1)).status, 400);
+    assert_eq!(s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("b", "v", 1)).status, 204);
     let both = json!({ "Updates": [{ "Tuple": ["b", "v"], "Value": 7 }, { "Tuple": ["a", "v"], "Value": 7 }] });
-    assert!(s.by("u1", "POST", "Cubes('C')/tm1.UpdateCells", both).status >= 400);
+    assert!(s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".UpdateCells"), both).status >= 400);
     assert_eq!(
         read_as(&s, "Admin", "SELECT {[A].[A].[b]} ON 0 FROM [C] WHERE ([M].[M].[v])").body["Cells"][0]["Value"],
         1
@@ -206,11 +219,16 @@ fn a_right_taken_away_counts_at_once() {
     let s = guarded();
     sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
     right(&s, "}CubeSecurity", "C", "G1", "WRITE");
-    let first = s.by("u1", "POST", "Cubes('C')/tm1.Update", update("a", "v", 1));
+    let first = s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 1));
     assert_eq!(first.status, 204);
     let cookie = first.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string();
     right(&s, "}CubeSecurity", "C", "G1", "NONE");
-    let again = s.send("POST", "Cubes('C')/tm1.Update", &[("Cookie", &cookie)], &update("a", "v", 2));
+    let again = s.send(
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        &[("Cookie", &cookie)],
+        &update("a", "v", 2),
+    );
     assert!(again.status >= 400, "{}", again.status);
     right(&s, "}CubeSecurity", "C", "G1", "READ");
     assert_eq!(s.send("GET", "Cubes('C')?$select=Name", &[("Cookie", &cookie)], &Value::Null).status, 200);
@@ -227,7 +245,7 @@ fn a_cellset_is_not_written_once_the_right_is_gone() {
     let a = s.by(
         "u1",
         "POST",
-        &format!("Cellsets('{id}')/tm1.UpdateCells"),
+        &format!("Cellsets('{id}')/{SCHEMA_ALIAS}.UpdateCells"),
         json!({ "Updates": [{ "Ordinal": 0, "Value": 5 }] }),
     );
     assert!(a.status >= 400, "{}", a.status);
@@ -241,7 +259,7 @@ fn a_batch_has_its_senders_rights() {
     right(&s, "}CubeSecurity", "C", "G1", "READ");
     let a = s.by("u1", "POST", "$batch", json!({ "requests": [
         { "id": "1", "method": "GET", "url": "Cubes('C')?$select=Name" },
-        { "id": "2", "method": "POST", "url": "Cubes('C')/tm1.Update", "headers": { "Content-Type": "application/json" }, "body": update("a", "v", 1) },
+        { "id": "2", "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update"), "headers": { "Content-Type": "application/json" }, "body": update("a", "v", 1) },
         { "id": "3", "method": "POST", "url": "Dimensions", "headers": { "Content-Type": "application/json" }, "body": { "Name": "X" } } ] }));
     let statuses: Vec<i64> =
         a.body["responses"].as_array().unwrap().iter().map(|r| r["status"].as_i64().unwrap()).collect();
@@ -284,12 +302,12 @@ fn a_sandbox_write_is_checked_as_a_write_to_the_cube() {
         let made = s.by(u, "POST", "Sandboxes", json!({ "Name": "S", "IncludeInSandboxDimension": false }));
         assert_eq!(made.status, 201, "{}", made.text);
     }
-    let inside = "Cubes('C')/tm1.Update?!sandbox=S";
+    let inside = concat!("Cubes('C')/", schema_alias!(), ".Update?!sandbox=S");
     assert_eq!(s.by("u1", "POST", inside, update("a", "v", 5)).status, 204);
     sec_cube(&s, "}CubeSecurity", &["}Cubes", "}Groups"]);
     right(&s, "}CubeSecurity", "C", "G1", "READ");
     right(&s, "}CubeSecurity", "C", "G2", "WRITE");
-    let base = s.by("u1", "POST", "Cubes('C')/tm1.Update", update("a", "v", 6));
+    let base = s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 6));
     let boxed = s.by("u1", "POST", inside, update("a", "v", 6));
     assert!(base.status >= 400 && base.text.contains("No write access"), "{} {}", base.status, base.text);
     assert_eq!(
@@ -308,7 +326,8 @@ fn a_sandbox_write_is_checked_as_a_write_to_the_cube() {
     };
     assert_eq!((seen("u1"), seen("u2")), (json!(5), json!(7)));
     // A sandbox the user has none of.
-    let none = s.by("u1", "POST", "Cubes('C')/tm1.Update?!sandbox=Other", update("a", "v", 8));
+    let none =
+        s.by("u1", "POST", concat!("Cubes('C')/", schema_alias!(), ".Update?!sandbox=Other"), update("a", "v", 8));
     assert!(none.status >= 400, "{} {}", none.status, none.text);
 }
 

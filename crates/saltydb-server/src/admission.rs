@@ -236,7 +236,9 @@ pub fn is_read(method: &str, resource: &str) -> bool {
     let r = resource.to_ascii_lowercase();
     let action = r.rsplit('/').next().unwrap_or("");
     let action = action.split('?').next().unwrap_or("");
-    matches!(action, "executemdx" | "executemdxsetexpression") || (r.contains("views(") && action == "tm1.execute")
+    matches!(action, "executemdx" | "executemdxsetexpression")
+        || (r.contains("views(")
+            && action.strip_prefix(crate::compat::SCHEMA_ALIAS).and_then(|a| a.strip_prefix('.')) == Some("execute"))
 }
 
 #[cfg(test)]
@@ -247,22 +249,25 @@ mod tests {
     fn classifies_requests() {
         assert!(is_read("GET", "Cubes('x')"));
         assert!(is_read("POST", "ExecuteMDX"));
-        assert!(is_read("POST", "Cubes('c')/Views('v')/tm1.Execute"));
+        assert!(is_read("POST", concat!("Cubes('c')/Views('v')/", crate::schema_alias!(), ".Execute")));
         // (Only the actions there are: no other name starting the same way.)
         assert!(!is_read("POST", "ExecuteMDXCellValues"));
-        assert!(!is_read("POST", "Cubes('c')/tm1.Update"));
-        assert!(!is_read("POST", "Processes('p')/tm1.ExecuteWithReturn"));
+        assert!(!is_read("POST", concat!("Cubes('c')/", crate::schema_alias!(), ".Update")));
+        assert!(!is_read("POST", concat!("Processes('p')/", crate::schema_alias!(), ".ExecuteWithReturn")));
         assert!(!is_read("PATCH", "Cubes('c')"));
         // Running a process or a chore is no read (a view's execution is).
-        assert!(!is_read("POST", "Processes('p')/tm1.Execute"));
-        assert!(!is_read("POST", "Chores('c')/tm1.Execute"));
-        assert_eq!(kind("POST", "Processes('p')/tm1.Execute", 20), Kind::Long);
-        assert_eq!(kind("POST", "Processes('p')/tm1.ExecuteWithReturn", 0), Kind::Long);
+        assert!(!is_read("POST", concat!("Processes('p')/", crate::schema_alias!(), ".Execute")));
+        assert!(!is_read("POST", concat!("Chores('c')/", crate::schema_alias!(), ".Execute")));
+        assert_eq!(kind("POST", concat!("Processes('p')/", crate::schema_alias!(), ".Execute"), 20), Kind::Long);
+        assert_eq!(
+            kind("POST", concat!("Processes('p')/", crate::schema_alias!(), ".ExecuteWithReturn"), 0),
+            Kind::Long
+        );
         assert_eq!(kind("POST", "ExecuteProcessWithReturn", 900), Kind::Long);
-        assert_eq!(kind("POST", "Chores('c')/tm1.Execute", 0), Kind::Long);
+        assert_eq!(kind("POST", concat!("Chores('c')/", crate::schema_alias!(), ".Execute"), 0), Kind::Long);
         assert_eq!(kind("PATCH", "Processes('p')", 900), Kind::Write);
-        assert_eq!(kind("POST", "Cubes('c')/tm1.Update", 300), Kind::Write);
-        assert_eq!(kind("POST", "Cubes('c')/tm1.UpdateCells", 1 << 20), Kind::Long);
+        assert_eq!(kind("POST", concat!("Cubes('c')/", crate::schema_alias!(), ".Update"), 300), Kind::Write);
+        assert_eq!(kind("POST", concat!("Cubes('c')/", crate::schema_alias!(), ".UpdateCells"), 1 << 20), Kind::Long);
         assert_eq!(kind("POST", "ExecuteMDX", 1 << 20), Kind::Read);
         assert_eq!(kind("GET", "Processes('p')", 0), Kind::Read);
     }

@@ -5,6 +5,8 @@
 //! (a restart from the log, from a checkpoint, and a copy of the folder
 //! taken while a run had writes pending).
 
+use saltydb_core::name_prefix;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -208,7 +210,7 @@ fn from_file(p: &mut Process, file: &str, header_lines: f64) {
 /// `vMeasure` and `vValue`.
 fn from_view(p: &mut Process, cube: &str, view: &str) {
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text(cube.into())),
             ("view".into(), SourceValue::Text(view.into())),
@@ -2781,12 +2783,12 @@ fn a_subset_source_does_not_grow_with_the_elements_its_records_insert() {
         };
         db.execute(vec![
             make("Listed", None, &["North", "South", "East"]),
-            make("Every", Some("{TM1SUBSETALL([Depot])}"), &[]),
+            make("Every", Some(concat!("{", name_prefix!(), "SUBSETALL([Depot])}")), &[]),
         ])
         .unwrap();
         let mut p = prolog("p", "n = 0;");
         p.data_source = DataSource {
-            kind: "TM1DimensionSubset".into(),
+            kind: concat!(name_prefix!(), "DimensionSubset").into(),
             properties: vec![
                 ("dataSourceNameForServer".into(), SourceValue::Text("Depot".into())),
                 ("subset".into(), SourceValue::Text(subset_name.into())),

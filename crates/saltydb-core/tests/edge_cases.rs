@@ -4,6 +4,10 @@
 //! beside it (never taken from the engine). A test marked `#[ignore]` is a
 //! failure found by the audit (see audit/engine-edge-cases.md).
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -1292,7 +1296,7 @@ fn c07_a_total_without_children() {
 /// second hierarchy, `@M` Month, `@F` Measure; `@ALL` every region in
 /// index order, `@LEAVES` the three leaf regions.
 fn q(text: &str) -> String {
-    text.replace("@ALL", "{TM1SubsetAll([Region].[Region])}")
+    text.replace("@ALL", concat!("{", name_prefix!(), "SubsetAll([Region].[Region])}"))
         .replace("@LEAVES", "{[Region].[Region].[UK], [Region].[Region].[France], [Region].[Region].[Japan]}")
         .replace("@R", R)
         .replace("@B", BS)
@@ -1676,8 +1680,17 @@ fn z24_a_sparse_grid_with_rule_values() {
     );
     let rev = |i: usize, j: usize| units(i, j) * price(i);
     let mix = |i: usize, j: usize| rev(i, j) + flag(i, j) * 100.0;
-    let leaves =
-        "{TM1FilterByLevel(TM1SubsetAll([Item].[Item]), 0)} * {TM1FilterByLevel(TM1SubsetAll([Site].[Site]), 0)}";
+    let leaves = concat!(
+        "{",
+        name_prefix!(),
+        "FilterByLevel(",
+        name_prefix!(),
+        "SubsetAll([Item].[Item]), 0)} * {",
+        name_prefix!(),
+        "FilterByLevel(",
+        name_prefix!(),
+        "SubsetAll([Site].[Site]), 0)}"
+    );
     let shapes: [(&str, &dyn Fn(usize, usize) -> f64); 3] = [("Rev", &rev), ("Flag", &flag), ("Mix", &mix)];
     for (fig, f) in shapes {
         let mut want_rows = Vec::new();
@@ -1710,7 +1723,7 @@ fn z24_a_sparse_grid_with_rule_values() {
             &db,
             &format!(
                 "SELECT {{[Fig].[Fig].[{fig}]}} ON 0, \
-                 NON EMPTY {{[Item].[Item].[All Items]}} * {{TM1FilterByLevel(TM1SubsetAll([Site].[Site]), 0)}} ON 1 FROM [Yard]"
+                 NON EMPTY {{[Item].[Item].[All Items]}} * {{{NAME_PREFIX}FilterByLevel({NAME_PREFIX}SubsetAll([Site].[Site]), 0)}} ON 1 FROM [Yard]"
             ),
         );
         assert_eq!(rows, by_site.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), "{fig} by site");
@@ -1991,12 +2004,12 @@ fn m12_odd_names() {
     }
     let r = run(
         &db,
-        &format!("SELECT {{[Fig].[Fig].[v]}} ON 0, {{TM1FilterByPattern({{{h}.[All ]]].Children}}, \"*]*\")}} ON 1 FROM [Odd Cube]"),
+        &format!("SELECT {{[Fig].[Fig].[v]}} ON 0, {{{NAME_PREFIX}FilterByPattern({{{h}.[All ]]].Children}}, \"*]*\")}} ON 1 FROM [Odd Cube]"),
     );
     assert_eq!(names(&r, 1), ["A]B", "[d]"]);
     let r = run(
         &db,
-        &format!("SELECT {{[Fig].[Fig].[v]}} ON 0, {{TM1FilterByPattern({{{h}.[All ]]].Children}}, \"?'*\")}} ON 1 FROM [Odd Cube]"),
+        &format!("SELECT {{[Fig].[Fig].[v]}} ON 0, {{{NAME_PREFIX}FilterByPattern({{{h}.[All ]]].Children}}, \"?'*\")}} ON 1 FROM [Odd Cube]"),
     );
     assert_eq!(names(&r, 1), ["O'Brien"]);
     // A calculated member with such a name, used by another.
@@ -2097,25 +2110,50 @@ fn m17_patterns_and_subsets() {
     };
     db.execute(vec![
         subset("Pick", None, &["Japan", "UK"]),
-        subset("Dyn", Some("{TM1FILTERBYLEVEL(TM1SUBSETALL([Region].[Region]), 0)}"), &[]),
-        subset("Dyn 2", Some("{HEAD(TM1SubsetToSet([Region].[Region], \"Dyn\"), 2)}"), &[]),
+        subset(
+            "Dyn",
+            Some(concat!("{", name_prefix!(), "FILTERBYLEVEL(", name_prefix!(), "SUBSETALL([Region].[Region]), 0)}")),
+            &[],
+        ),
+        subset("Dyn 2", Some(concat!("{HEAD(", name_prefix!(), "SubsetToSet([Region].[Region], \"Dyn\"), 2)}")), &[]),
     ])
     .unwrap();
     let rows = |set: &str| {
         let r = run(db, &q(&format!("SELECT {{@F.[Units]}} ON 0, {set} ON 1 FROM [Sales] WHERE (@M.[Jan])")));
         names(&r, 1)
     };
-    assert_eq!(rows("TM1FilterByPattern(@ALL, \"*a*\")"), ["France", "Asia", "Japan", "Half", "Diamond"]);
-    assert_eq!(rows("TM1FilterByPattern(@ALL, \"g?\", \"Code\")"), ["UK"]);
-    assert_eq!(rows("TM1SubsetToSet(@R, \"Pick\")"), ["Japan", "UK"]);
-    assert_eq!(rows("TM1SubsetToSet(@R, \"dyn2\")"), ["UK", "France"]);
-    assert_eq!(rows("Except(TM1SubsetToSet(@R, \"Dyn\"), TM1SubsetToSet(@R, \"Pick\"))"), ["France"]);
-    assert_eq!(rows("TM1Sort(TM1SubsetToSet(@R, \"Dyn\"), DESC)"), ["UK", "Japan", "France"]);
+    assert_eq!(
+        rows(concat!(name_prefix!(), "FilterByPattern(@ALL, \"*a*\")")),
+        ["France", "Asia", "Japan", "Half", "Diamond"]
+    );
+    assert_eq!(rows(concat!(name_prefix!(), "FilterByPattern(@ALL, \"g?\", \"Code\")")), ["UK"]);
+    assert_eq!(rows(concat!(name_prefix!(), "SubsetToSet(@R, \"Pick\")")), ["Japan", "UK"]);
+    assert_eq!(rows(concat!(name_prefix!(), "SubsetToSet(@R, \"dyn2\")")), ["UK", "France"]);
+    assert_eq!(
+        rows(concat!(
+            "Except(",
+            name_prefix!(),
+            "SubsetToSet(@R, \"Dyn\"), ",
+            name_prefix!(),
+            "SubsetToSet(@R, \"Pick\"))"
+        )),
+        ["France"]
+    );
+    assert_eq!(
+        rows(concat!(name_prefix!(), "Sort(", name_prefix!(), "SubsetToSet(@R, \"Dyn\"), DESC)")),
+        ["UK", "Japan", "France"]
+    );
     let (_, _, v) = grid(
         db,
-        &q("WITH MEMBER @R.[Mine] AS Sum(TM1SubsetToSet(@R, \"Dyn 2\")) \
-            MEMBER @F.[N] AS Count(TM1SubsetToSet(@R, \"Dyn\")), SOLVE_ORDER = 1 \
-            SELECT {@F.[Units], @F.[N]} ON 0, {@R.[Mine]} ON 1 FROM [Sales] WHERE (@M.[Jan])"),
+        &q(concat!(
+            "WITH MEMBER @R.[Mine] AS Sum(",
+            name_prefix!(),
+            "SubsetToSet(@R, \"Dyn 2\")) \
+            MEMBER @F.[N] AS Count(",
+            name_prefix!(),
+            "SubsetToSet(@R, \"Dyn\")), SOLVE_ORDER = 1 \
+            SELECT {@F.[Units], @F.[N]} ON 0, {@R.[Mine]} ON 1 FROM [Sales] WHERE (@M.[Jan])"
+        )),
     );
     assert_eq!(v, ["14", "3"]);
 }
@@ -2521,7 +2559,10 @@ fn m12b_a_caret_in_a_name() {
     .unwrap();
     put(&db, "OddC", &["x^y", "v"], 8.0);
     put(&db, "OddC", &["y", "v"], 1.0);
-    let r = run(&db, "SELECT {[Fig].[Fig].[v]} ON 0, {TM1SubsetAll([Odd].[Odd])} ON 1 FROM [OddC]");
+    let r = run(
+        &db,
+        concat!("SELECT {[Fig].[Fig].[v]} ON 0, {", name_prefix!(), "SubsetAll([Odd].[Odd])} ON 1 FROM [OddC]"),
+    );
     assert_eq!(values(&r), ["8", "1", "1"]);
     let r = run(&db, "SELECT {[Fig].[Fig].[v]} ON 0, {[Odd].[Odd].[x^y]} ON 1 FROM [OddC]");
     assert_eq!(names(&r, 1), ["x^y"]);
@@ -2947,8 +2988,14 @@ fn m05_set_functions_asked_about_a_calculated_member() {
             Err(_) => Err("PANIC".into()),
         }
     };
-    assert_eq!(rows("TM1FilterByPattern({@R.[UK], @R.[France], @R.[EU2]}, \"*U*\")"), Ok(strs(&["UK", "EU2"])));
-    assert_eq!(rows("TM1Sort({@R.[UK], @R.[EU2], @R.[France]}, ASC)"), Ok(strs(&["EU2", "France", "UK"])));
+    assert_eq!(
+        rows(concat!(name_prefix!(), "FilterByPattern({@R.[UK], @R.[France], @R.[EU2]}, \"*U*\")")),
+        Ok(strs(&["UK", "EU2"]))
+    );
+    assert_eq!(
+        rows(concat!(name_prefix!(), "Sort({@R.[UK], @R.[EU2], @R.[France]}, ASC)")),
+        Ok(strs(&["EU2", "France", "UK"]))
+    );
     assert_eq!(rows("StripCalculatedMembers({@R.[UK], @R.[EU2]})"), Ok(strs(&["UK"])));
     assert_eq!(
         rows("DrilldownMember({@R.[World], @R.[EU2]}, {@R.[World], @R.[EU2]})"),
@@ -2963,8 +3010,8 @@ fn m05_set_functions_asked_about_a_calculated_member() {
         "{@R.[EU2].PrevMember, @R.[EU2].NextMember, @R.[EU2].Lag(2)}",
         "Ascendants(@R.[EU2])",
         "{@R.[UK] : @R.[EU2]}",
-        "TM1FilterByLevel({@R.[UK], @R.[EU2]}, 0)",
-        "TM1DrilldownMember({@R.[EU2]}, ALL, RECURSIVE)",
+        concat!(name_prefix!(), "FilterByLevel({@R.[UK], @R.[EU2]}, 0)"),
+        concat!(name_prefix!(), "DrilldownMember({@R.[EU2]}, ALL, RECURSIVE)"),
         "{Ancestor(@R.[EU2], 1), Cousin(@R.[EU2], @R.[World])}",
         "Order({@R.[World], @R.[EU2], @R.[UK]}, @F.[Units], DESC)",
         "Exists({@R.[EU2]}, {@R.[UK]})",
@@ -3140,8 +3187,11 @@ fn m70_filter_and_order_in_context() {
     assert_eq!(rows("{@R.[UK], @R.[UK]}", "Jan"), "UK,UK");
     assert_eq!(rows("Union({@R.[UK]}, {@R.[UK]}, ALL)", "Jan"), "UK,UK");
     assert_eq!(rows("Union({@R.[UK]}, {@R.[UK]})", "Jan"), "UK");
-    assert_eq!(rows("TM1FilterByLevel({TM1SubsetAll(@B)}, 1)", "Jan"), "Big,Small");
-    assert_eq!(rows("{TM1SubsetAll(@B)}", "Jan"), "All Sizes,Big,Small,UK,Japan,France");
+    assert_eq!(
+        rows(concat!(name_prefix!(), "FilterByLevel({", name_prefix!(), "SubsetAll(@B)}, 1)"), "Jan"),
+        "Big,Small"
+    );
+    assert_eq!(rows(concat!("{", name_prefix!(), "SubsetAll(@B)}"), "Jan"), "All Sizes,Big,Small,UK,Japan,France");
 }
 
 /// The name of the current member where it is a calculated member of the
@@ -3386,7 +3436,7 @@ fn c11_totals_follow_writes() {
 #[test]
 fn z42_suppression_of_rule_values_follows_writes() {
     let mut big = Big::new(400);
-    let leaves = "{TM1FilterByLevel(TM1SubsetAll([Item].[Item]), 0)}";
+    let leaves = concat!("{", name_prefix!(), "FilterByLevel(", name_prefix!(), "SubsetAll([Item].[Item]), 0)}");
     let mut seed = 777u64;
     let mut next = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -3561,8 +3611,17 @@ fn z41_calculated_columns_over_a_sparse_crossjoin() {
     let db = &y.db;
     let rev = |i: usize, j: usize| yard_units(i, j) * yard_price(i);
     let f = "[Fig].[Fig]";
-    let leaves =
-        "{TM1FilterByLevel(TM1SubsetAll([Item].[Item]), 0)} * {TM1FilterByLevel(TM1SubsetAll([Site].[Site]), 0)}";
+    let leaves = concat!(
+        "{",
+        name_prefix!(),
+        "FilterByLevel(",
+        name_prefix!(),
+        "SubsetAll([Item].[Item]), 0)} * {",
+        name_prefix!(),
+        "FilterByLevel(",
+        name_prefix!(),
+        "SubsetAll([Site].[Site]), 0)}"
+    );
     let r2 = |i: usize, j: usize| rev(i, j) * 2.0;
     let d = |i: usize, j: usize| rev(i, j) - yard_units(i, j);
     let qq = |i: usize, j: usize| if rev(i, j) != 0.0 { yard_units(i, j) / rev(i, j) } else { 0.0 };
@@ -3612,7 +3671,7 @@ fn z41_calculated_columns_over_a_sparse_crossjoin() {
             &format!(
                 "WITH MEMBER [Item].[Item].[Pair] AS [Item].[Item].[it3] + [Item].[Item].[it43] \
                  SELECT {{{f}.[{fig}]}} ON 0, \
-                 NON EMPTY {{[Item].[Item].[Pair]}} * {{TM1FilterByLevel(TM1SubsetAll([Site].[Site]), 0)}} ON 1 FROM [Yard]"
+                 NON EMPTY {{[Item].[Item].[Pair]}} * {{{NAME_PREFIX}FilterByLevel({NAME_PREFIX}SubsetAll([Site].[Site]), 0)}} ON 1 FROM [Yard]"
             ),
         );
         assert_eq!(rows, want_rows, "Pair {fig}");

@@ -8,6 +8,12 @@
 //! copy of every cube cell by cell. No fault is injected here; every test
 //! bounds its running time.
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -303,7 +309,7 @@ impl Node {
     }
 
     fn write(&self, cube: &str, region: &str, m: &str, v: impl Into<Value>) -> (u16, Value) {
-        self.call("POST", &format!("/Cubes('{cube}')/tm1.Update"), Some(update(region, m, v.into())))
+        self.call("POST", &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"), Some(update(region, m, v.into())))
     }
 
     #[track_caller]
@@ -324,7 +330,7 @@ impl Node {
     fn run(&self, process: &str, params: Value) -> (u16, bool, Value) {
         let (s, b) = self.call(
             "POST",
-            &format!("/Processes('{process}')/tm1.ExecuteWithReturn"),
+            &format!("/Processes('{process}')/{SCHEMA_ALIAS}.ExecuteWithReturn"),
             Some(json!({ "Parameters": params })),
         );
         let done = s == 201 && b["ProcessExecuteStatusCode"] == "CompletedSuccessfully";
@@ -487,7 +493,7 @@ const ELEMENTS: &str = "/Dimensions('Region')/Hierarchies('Region')/Elements";
 const EDGES: &str = "/Dimensions('Region')/Hierarchies('Region')/Edges";
 const SUBSETS: &str = "/Dimensions('Region')/Hierarchies('Region')/Subsets";
 const ATTRIBUTES: &str = "/Dimensions('Region')/Hierarchies('Region')/ElementAttributes";
-const ATTRIBUTE_CUBE: &str = "/Cubes('%7DElementAttributes_Region')/tm1.Update";
+const ATTRIBUTE_CUBE: &str = concat!("/Cubes('%7DElementAttributes_Region')/", schema_alias!(), ".Update");
 
 fn attribute(element: &str, name: &str, value: Value) -> Value {
     json!({ "Cells": [{ "Tuple@odata.bind": [
@@ -1516,7 +1522,7 @@ fn children_put_under_one_total_through_every_node_at_once_are_all_kept() {
                     } else {
                         node.ok_soon(
                             "POST",
-                            &format!("{ELEMENTS}('Pool')/tm1.SetComponent"),
+                            &format!("{ELEMENTS}('Pool')/{SCHEMA_ALIAS}.SetComponent"),
                             json!({ "Element@odata.bind": format!("Dimensions('Region')/Hierarchies('Region')/Elements('{e}')"), "Weight": 1 }),
                         );
                     }
@@ -1909,7 +1915,7 @@ fn a_rule_branching_on_text_attributes_while_they_change() {
                 .collect();
             n[round % 3].ok_soon(
                 "POST",
-                "/Cubes('%7DElementAttributes_Region')/tm1.UpdateCells",
+                concat!("/Cubes('%7DElementAttributes_Region')/", schema_alias!(), ".UpdateCells"),
                 json!({ "Updates": cells }),
             );
         }
@@ -1996,7 +2002,7 @@ fn a_dimension_deleted_and_made_again_while_every_shard_is_written() {
     n[1].ok_soon("POST", "/Cubes", cube_over("SpareCube", "Spare"));
     let (s, b) = n[2].soon(
         "POST",
-        "/Cubes('SpareCube')/tm1.Update",
+        concat!("/Cubes('SpareCube')/", schema_alias!(), ".Update"),
         Some(json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('Spare')/Hierarchies('Spare')/Elements('s16')", "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"] }], "Value": 4 })),
     );
     assert_eq!(s, 204, "{b}");
@@ -2055,7 +2061,7 @@ fn a_dimension_and_its_only_cube_deleted_through_two_nodes_at_once() {
         n[0].ok_soon("POST", "/Cubes", cube_over(&c, &d));
         n[0].ok_soon(
             "POST",
-            &format!("/Cubes('{c}')/tm1.Update"),
+            &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": [format!("Dimensions('{d}')/Hierarchies('{d}')/Elements('y')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"] }], "Value": 5 }),
         );
         caught_up(&n);
@@ -2099,7 +2105,7 @@ fn a_dimension_made_again_in_another_order_keeps_cells_by_name() {
     let put = |x: &Node, e: &str, v: f64| {
         x.ok_soon(
             "POST",
-            "/Cubes('Shelf')/tm1.Update",
+            concat!("/Cubes('Shelf')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": [format!("Dimensions('Aisle')/Hierarchies('Aisle')/Elements('{e}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"] }], "Value": v }),
         );
     };
@@ -3224,7 +3230,9 @@ fn a_subset_made_again_is_never_answered_as_before_once_seen_new() {
             sc.spawn(move || {
                 let mut seen = 0usize;
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(v) = node.try_set("{TM1SUBSETTOSET([Region].[Region], 'Gen')}") {
+                    if let Some(v) =
+                        node.try_set(concat!("{", name_prefix!(), "SUBSETTOSET([Region].[Region], 'Gen')}"))
+                    {
                         let g: usize = v.first().map_or(seen, |e| e[1..].parse().unwrap());
                         if g < seen {
                             bad.lock().unwrap().push(format!("node {i} answered R{g} after R{seen}"));
@@ -3244,7 +3252,9 @@ fn a_subset_made_again_is_never_answered_as_before_once_seen_new() {
     let bad = bad.into_inner().unwrap();
     assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(4)]);
     converged(&n);
-    fresh_by(&n, "the subset", &strs(&["R5"]), |x| x.try_set("{TM1SUBSETTOSET([Region].[Region], 'Gen')}"));
+    fresh_by(&n, "the subset", &strs(&["R5"]), |x| {
+        x.try_set(concat!("{", name_prefix!(), "SUBSETTOSET([Region].[Region], 'Gen')}"))
+    });
     drop(n);
     t.end();
 }
@@ -3259,7 +3269,7 @@ fn a_view_made_again_while_run_on_every_node() {
     for r in 0..6 {
         n[0].put("K0", &format!("R{r}"), "Sales", r as f64);
     }
-    let view = |g: usize| json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": "Board", "MDX": cell_q("K0", &format!("R{g}"), "Sales") });
+    let view = |g: usize| json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": "Board", "MDX": cell_q("K0", &format!("R{g}"), "Sales") });
     n[0].ok("POST", "/Cubes('K0')/Views", view(0));
     caught_up(&n);
     let stop = AtomicBool::new(false);
@@ -3273,7 +3283,11 @@ fn a_view_made_again_while_run_on_every_node() {
                 while !stop.load(Ordering::Relaxed) {
                     let (s, v) = node.call(
                         "POST",
-                        "/Cubes('K0')/Views('Board')/tm1.Execute?$expand=Cells($select=Value)",
+                        concat!(
+                            "/Cubes('K0')/Views('Board')/",
+                            schema_alias!(),
+                            ".Execute?$expand=Cells($select=Value)"
+                        ),
                         Some(json!({})),
                     );
                     match s {
@@ -3364,7 +3378,11 @@ fn three_changes_of_a_chore_through_three_nodes_at_once_are_all_kept() {
                 )
             });
             sc.spawn(|| {
-                let action = if round % 2 == 1 { "tm1.Activate" } else { "tm1.Deactivate" };
+                let action = if round % 2 == 1 {
+                    concat!(schema_alias!(), ".Activate")
+                } else {
+                    concat!(schema_alias!(), ".Deactivate")
+                };
                 n[2].ok_soon("POST", &format!("/Chores('Daily')/{action}"), json!({}))
             });
         });
@@ -3510,7 +3528,7 @@ fn atomic_batches_over_two_shards_while_their_dimension_changes() {
                 let mut k = w;
                 while k < 40 {
                     let part = |id: &str, cube: &str| {
-                        json!({ "id": id, "atomicityGroup": "g", "method": "POST", "url": format!("Cubes('{cube}')/tm1.Update"),
+                        json!({ "id": id, "atomicityGroup": "g", "method": "POST", "url": format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
                             "headers": { "Content-Type": "application/json" }, "body": update(&format!("B{k}"), "Sales", json!(k + 1)) })
                     };
                     let (s, b) = node.call("POST", "/$batch", Some(json!({ "requests": [part("1", "K0"), part("2", "K1")] })));
@@ -3594,7 +3612,7 @@ fn a_cube_right_taken_away_through_one_node_is_refused_on_every_node() {
     let right = |x: &Node, r: &str| {
         x.ok_soon(
             "POST",
-            "/Cubes('%7DCubeSecurity')/tm1.UpdateCells",
+            concat!("/Cubes('%7DCubeSecurity')/", schema_alias!(), ".UpdateCells"),
             json!({ "Updates": [{ "Tuple": ["K1", "Readers"], "Value": r }] }),
         );
     };
@@ -3765,7 +3783,7 @@ fn an_edge_naming_an_element_just_made_through_another_node_is_taken() {
 fn a_name_freed_through_one_node_is_taken_at_once_through_another() {
     let t = three(1);
     let n = t.refs();
-    let view = |w: usize, g: usize| json!({ "@odata.type": "ibm.tm1.api.v1.MDXView", "Name": format!("Pane{w}"), "MDX": cell_q("K0", &format!("R{}", g % 6), "Sales") });
+    let view = |w: usize, g: usize| json!({ "@odata.type": concat!(type_namespace!(), ".MDXView"), "Name": format!("Pane{w}"), "MDX": cell_q("K0", &format!("R{}", g % 6), "Sales") });
     let subset = |w: usize, g: usize| json!({ "Name": format!("Pick{w}"), "Expression": format!("{{[Region].[Region].[R{}]}}", g % 6) });
     for w in 0..3 {
         n[0].ok("POST", "/Cubes('K0')/Views", view(w, 0));

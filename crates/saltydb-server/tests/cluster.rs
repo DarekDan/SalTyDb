@@ -1,6 +1,10 @@
 //! Multi-node clusters (sharding stages S2/S3): real peer connections,
 //! consensus groups and HTTP servers in one process.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::path::Path;
 use std::sync::Arc;
@@ -331,9 +335,9 @@ fn two_nodes_route_writes_reads_and_mdx() {
     assert_eq!((shard(&b, "C0"), shard(&b, "C1")), (0, 1));
 
     // Writes go to the node owning the cube, from either node.
-    a.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 7.0));
-    b.ok("POST", "/Cubes('C0')/tm1.Update", update("North", 3.0));
-    a.ok("POST", "/Cubes('C0')/tm1.Update", update("South", 4.0));
+    a.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 7.0));
+    b.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 3.0));
+    a.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("South", 4.0));
 
     // Cell data lives only on the owner.
     let stored = |n: &Node, c: &str| {
@@ -378,7 +382,7 @@ fn two_nodes_route_writes_reads_and_mdx() {
     a.ok("POST", "/Processes", json!({ "Name": "Spread", "PrologProcedure":
         "DimensionElementInsert('Region', '', 'West', 'N');\r\nDimensionElementComponentAdd('Region', 'Total', 'West', 1);\r\n",
         "EpilogProcedure": "CellPutN(5, 'C0', 'West', 'Sales');\r\nCellPutN(6, 'C1', 'West', 'Sales');\r\nCellPutN(9, 'C1', 'North', 'Sales');\r\n" }));
-    let v = b.ok("POST", "/Processes('Spread')/tm1.ExecuteWithReturn", json!({}));
+    let v = b.ok("POST", concat!("/Processes('Spread')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert_eq!(v["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{v}");
     let west = "SELECT {[Region].[Region].[West],[Region].[Region].[North]} ON 0 FROM [C1] WHERE ([Measure].[Measure].[Sales])";
     assert_eq!(a.mdx(west), vec![json!(6), json!(9)], "visible as soon as the run returns");
@@ -388,7 +392,7 @@ fn two_nodes_route_writes_reads_and_mdx() {
     a.ok("POST", "/Processes", json!({ "Name": "MakeCube", "PrologProcedure":
         "CubeCreate('C2', 'Region', 'Measure');\r\n",
         "EpilogProcedure": "CellPutN(11, 'C2', 'North', 'Sales');\r\nCellPutN(12, 'C0', 'South', 'Sales');\r\nCellPutN(13, 'C1', 'South', 'Sales');\r\n" }));
-    let v = b.ok("POST", "/Processes('MakeCube')/tm1.ExecuteWithReturn", json!({}));
+    let v = b.ok("POST", concat!("/Processes('MakeCube')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert_eq!(v["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{v}");
     let c2 = "SELECT {[Region].[Region].[North]} ON 0 FROM [C2] WHERE ([Measure].[Measure].[Sales])";
     assert_eq!(a.mdx(c2), vec![json!(11)]);
@@ -450,8 +454,8 @@ fn nodes_speak_tls_to_each_other() {
     a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
     a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     a.ok("POST", "/Cubes", cube("C0"));
-    b.ok("POST", "/Cubes('C0')/tm1.Update", update("North", 5.0));
-    c.ok("POST", "/Cubes('C0')/tm1.Update", update("South", 2.0));
+    b.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 5.0));
+    c.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("South", 2.0));
     let q = "SELECT {[Region].[Region].[Total]} ON 0 FROM [C0] WHERE ([Measure].[Measure].[Sales])";
     for n in [&a, &b, &c] {
         wait_until("the writes everywhere", || n.mdx(q) == vec![json!(7)]);
@@ -494,8 +498,8 @@ fn every_node_logs_the_old_values() {
     a.ok("POST", "/Dimensions", dim("Region", &["North", "South"]));
     a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     a.ok("POST", "/Cubes", cube("C1"));
-    b.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 5.0));
-    a.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 8.0));
+    b.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 5.0));
+    a.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 8.0));
     let olds = |n: &Node| {
         let mut seen = Vec::new();
         n.db()
@@ -534,7 +538,7 @@ fn peer_catches_up_after_restart() {
     for name in ["C0", "C1", "C2"] {
         a.ok("POST", "/Cubes", cube(name));
     }
-    b.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 5.0));
+    b.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 5.0));
     wait_until("replication", || c.db().last_lsn() == a.db().last_lsn());
     c.stop();
 
@@ -544,7 +548,7 @@ fn peer_catches_up_after_restart() {
     a.db().checkpoint().unwrap();
     a.ok("POST", "/Dimensions", dim("Year", &["FY24"]));
     for name in ["C0", "C1", "C2"] {
-        a.ok("POST", &format!("/Cubes('{name}')/tm1.Update"), update("South", 2.0));
+        a.ok("POST", &format!("/Cubes('{name}')/{SCHEMA_ALIAS}.Update"), update("South", 2.0));
     }
 
     let c = cl.start(2, dir.path());
@@ -610,7 +614,7 @@ fn replicas_serve_reads_after_the_writes_they_saw() {
     let q = "SELECT {[Region].[Region].[Total]} ON 0 FROM [C0] WHERE ([Measure].[Measure].[Sales])";
     for i in 1..=20 {
         let via = &nodes[1 + i % 2];
-        via.ok("POST", "/Cubes('C0')/tm1.Update", update("North", i as f64));
+        via.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", i as f64));
         assert_eq!(via.mdx(q), vec![json!(i)], "write {i} read back through the node it went through");
     }
     let replica_reads: u64 = nodes[1..].iter().map(|n| n.db().reads_served_by_replicas()).sum();
@@ -710,7 +714,7 @@ fn single_cells_of_rules_read_from_other_nodes() {
     a.ok("POST", "/Cubes", cube("C0"));
     a.ok("POST", "/Cubes", cube("C1"));
     a.ok("PATCH", "/Cubes('C1')", json!({ "Rules": "['South'] = N: DB('C0', 'North', !Measure) * 2;" }));
-    a.ok("POST", "/Cubes('C0')/tm1.Update", update("North", 21.0));
+    a.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 21.0));
     wait_until("catalog replication", || a.db().last_lsn() == b.db().last_lsn());
     for n in [&b, &a] {
         for (element, want) in [("South", 42.0), ("Total", 42.0)] {
@@ -749,7 +753,11 @@ fn increments_from_every_node_all_land() {
         for n in &nodes {
             s.spawn(move || {
                 for _ in 0..per_node {
-                    let (status, body) = n.call("POST", "/Processes('Bump')/tm1.ExecuteWithReturn", Some(json!({})));
+                    let (status, body) = n.call(
+                        "POST",
+                        concat!("/Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"),
+                        Some(json!({})),
+                    );
                     assert_eq!(status, 201, "{body}");
                 }
             });
@@ -790,7 +798,11 @@ fn read_modify_writes_from_every_node_are_serialized() {
         for n in &nodes {
             s.spawn(move || {
                 for _ in 0..per_node {
-                    let (status, body) = n.call("POST", "/Processes('Add')/tm1.ExecuteWithReturn", Some(json!({})));
+                    let (status, body) = n.call(
+                        "POST",
+                        concat!("/Processes('Add')/", schema_alias!(), ".ExecuteWithReturn"),
+                        Some(json!({})),
+                    );
                     assert_eq!(status, 201, "{body}");
                     assert_eq!(body["ProcessExecuteStatusCode"], json!("CompletedSuccessfully"), "{body}");
                 }
@@ -800,8 +812,11 @@ fn read_modify_writes_from_every_node_are_serialized() {
             let n = &nodes[1];
             s.spawn(move || {
                 for _ in 0..per_node {
-                    let (status, body) =
-                        n.call("POST", "/Processes('AddSouth')/tm1.ExecuteWithReturn", Some(json!({})));
+                    let (status, body) = n.call(
+                        "POST",
+                        concat!("/Processes('AddSouth')/", schema_alias!(), ".ExecuteWithReturn"),
+                        Some(json!({})),
+                    );
                     assert_eq!(status, 201, "{body}");
                     assert_eq!(body["ProcessExecuteStatusCode"], json!("CompletedSuccessfully"), "{body}");
                 }
@@ -845,7 +860,7 @@ fn rebalancing_spreads_cubes_over_shards() {
             .iter()
             .map(|r| json!({ "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('{r}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"], "Value": 1 }))
             .collect();
-        nodes[0].ok_again("POST", &format!("/Cubes('{c}')/tm1.UpdateCells"), json!({ "Updates": updates }));
+        nodes[0].ok_again("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.UpdateCells"), json!({ "Updates": updates }));
     }
     nodes[0].ok("POST", "/Cubes", cube("Rule6"));
     nodes[0].ok("PATCH", "/Cubes('Rule6')", json!({ "Rules": "['Sales'] = N: DB('Big6', !Region, !Measure) * 3;\n" }));
@@ -913,7 +928,7 @@ fn nodes_join_and_leave() {
     nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     for c in ["C0", "C1", "C2"] {
         nodes[0].ok("POST", "/Cubes", cube(c));
-        nodes[0].ok("POST", &format!("/Cubes('{c}')/tm1.Update"), update("North", 10.0));
+        nodes[0].ok("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("North", 10.0));
     }
     wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
     let q =
@@ -950,7 +965,7 @@ fn nodes_join_and_leave() {
     // It reads and writes like any node.
     wait_until("joiner catches up", || nodes[3].mdx(&q("C1")) == vec![json!(10)]);
     for c in ["C0", "C1", "C2"] {
-        nodes[3].ok("POST", &format!("/Cubes('{c}')/tm1.Update"), update("South", 5.0));
+        nodes[3].ok("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("South", 5.0));
     }
     wait_until("writes through the joiner", || {
         nodes.iter().all(|n| ["C0", "C1", "C2"].iter().all(|c| n.mdx(&q(c)) == vec![json!(15)]))
@@ -967,7 +982,7 @@ fn nodes_join_and_leave() {
     }
     nodes.remove(0).stop();
     for c in ["C0", "C1", "C2"] {
-        nodes[0].ok("POST", &format!("/Cubes('{c}')/tm1.Update"), update("East", 1.0));
+        nodes[0].ok("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("East", 1.0));
     }
     wait_until("writes without the node that left", || {
         nodes.iter().all(|n| ["C0", "C1", "C2"].iter().all(|c| n.mdx(&q(c)) == vec![json!(16)]))
@@ -1073,10 +1088,10 @@ fn a_leader_that_gives_its_replica_up_reads_and_writes_through_the_new_leader() 
     let (on_shard_0, on_shard_1) = (on_shard(0), on_shard(1));
     let q0 =
         format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{on_shard_0}] WHERE ([Measure].[Measure].[Sales])");
-    let path0 = format!("/Cubes('{on_shard_0}')/tm1.Update");
+    let path0 = format!("/Cubes('{on_shard_0}')/{SCHEMA_ALIAS}.Update");
     let q =
         format!("SELECT {{[Region].[Region].[Total]}} ON 0 FROM [{on_shard_1}] WHERE ([Measure].[Measure].[Sales])");
-    let path = format!("/Cubes('{on_shard_1}')/tm1.Update");
+    let path = format!("/Cubes('{on_shard_1}')/{SCHEMA_ALIAS}.Update");
     nodes[1].ok_again("POST", &path, update("North", 1.0));
     nodes[2].ok_again("POST", &path0, update("North", 1.0));
     // (Still so as the replicas move: else the test has no leader give its
@@ -1217,7 +1232,7 @@ fn rules_prefetch_cells_of_other_nodes() {
         .enumerate()
         .map(|(i, r)| json!({ "Tuple@odata.bind": [format!("Dimensions('Region')/Hierarchies('Region')/Elements('{r}')"), "Dimensions('Measure')/Hierarchies('Measure')/Elements('Sales')"], "Value": i + 1 }))
         .collect();
-    nodes[0].ok("POST", "/Cubes('Source')/tm1.UpdateCells", json!({ "Updates": updates }));
+    nodes[0].ok("POST", concat!("/Cubes('Source')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
     let q = "SELECT {[Region].[Region].Members} ON 0 FROM [Derived] WHERE ([Measure].[Measure].[Sales])";
     let want: Vec<Value> = std::iter::once(json!(200 * 201)).chain((0..200).map(|i| json!((i + 1) * 2))).collect();
@@ -1293,7 +1308,11 @@ fn totals_over_cubes_led_by_other_nodes() {
         updates.push(cell(p, "Sales", (i + 1) as f64));
         updates.push(cell(p, "Units", 2.0));
     }
-    nodes[0].ok("POST", "/Cubes('Feedstock')/tm1.UpdateCells", json!({ "Updates": updates }));
+    nodes[0].ok(
+        "POST",
+        concat!("/Cubes('Feedstock')/", schema_alias!(), ".UpdateCells"),
+        json!({ "Updates": updates }),
+    );
     wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
     // On different shards, whichever each was made on.
     let source = nodes[0].db().model().cube("Feedstock").unwrap().shard();
@@ -1362,7 +1381,7 @@ fn totals_over_cubes_led_by_other_nodes() {
     // Written on another node than the first: a0 sells 101, a5 has 12 units.
     nodes[1].ok(
         "POST",
-        "/Cubes('Feedstock')/tm1.UpdateCells",
+        concat!("/Cubes('Feedstock')/", schema_alias!(), ".UpdateCells"),
         json!({ "Updates": [cell("a0", "Sales", 101.0), cell("a5", "Units", 12.0)] }),
     );
     let want = expected(101.0, 90.0);
@@ -1408,7 +1427,7 @@ fn cubes_move_between_shards() {
         .map(|(i, r)| json!({ "Tuple@odata.bind": tuple(r, "Sales"), "Value": i + 1 }))
         .collect();
     updates.push(json!({ "Tuple@odata.bind": tuple("R7", "Note"), "Value": "seven" }));
-    nodes[0].ok("POST", "/Cubes('Mover')/tm1.UpdateCells", json!({ "Updates": updates }));
+    nodes[0].ok("POST", concat!("/Cubes('Mover')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
     let from = nodes[0].db().model().cube("Mover").unwrap().shard();
     let to = (from + 1) % 3;
@@ -1436,7 +1455,7 @@ fn cubes_move_between_shards() {
             std::thread::sleep(Duration::from_millis(50));
             nodes[2].ok(
                 "POST",
-                "/Cubes('Mover')/tm1.UpdateCells",
+                concat!("/Cubes('Mover')/", schema_alias!(), ".UpdateCells"),
                 json!({ "Updates": [{ "Tuple@odata.bind": tuple("R299", "Note"), "Value": "moved" }] }),
             );
         });
@@ -1455,7 +1474,7 @@ fn cubes_move_between_shards() {
     // Writes go to the new shard and are read everywhere.
     nodes[0].ok(
         "POST",
-        "/Cubes('Mover')/tm1.UpdateCells",
+        concat!("/Cubes('Mover')/", schema_alias!(), ".UpdateCells"),
         json!({ "Updates": [{ "Tuple@odata.bind": tuple("R1", "Sales"), "Value": 1000 }] }),
     );
     let q3 = "SELECT {[Region].[Region].[Total]} ON 0 FROM [Mover] WHERE ([Measure].[Measure].[Double])";
@@ -1485,7 +1504,7 @@ fn leader_failover_keeps_the_cluster_writable() {
     nodes[0].ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     nodes[0].ok("POST", "/Cubes", cube("C0"));
     wait_until("catalog replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
-    nodes[1].ok("POST", "/Cubes('C0')/tm1.Update", update("North", 4.0));
+    nodes[1].ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 4.0));
     wait_until("replication", || nodes.iter().all(|n| n.db().last_lsn() == nodes[0].db().last_lsn()));
     // Every node keeps every shard (3 replicas).
     let shard = nodes[0].db().model().cube("C0").unwrap().shard();
@@ -1498,7 +1517,7 @@ fn leader_failover_keeps_the_cluster_writable() {
     let leader = nodes.remove(0);
     leader.stop();
     let started = Instant::now();
-    nodes[0].ok("POST", "/Cubes('C0')/tm1.Update", update("South", 6.0));
+    nodes[0].ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("South", 6.0));
     nodes[1].ok("POST", "/Dimensions", dim("Version", &["Actual"]));
     eprintln!("failover write after {} ms", started.elapsed().as_millis());
     let q = "SELECT {[Region].[Region].[Total]} ON 0 FROM [C0] WHERE ([Measure].[Measure].[Sales])";
@@ -1553,7 +1572,11 @@ fn concurrent_writes_with_every_write_synced() {
             s.spawn(move || {
                 let (cube, region) = (format!("C{}", w % 3), regions[w / 3 * 2 + w % 2]);
                 for i in 1..=rounds {
-                    node.ok("POST", &format!("/Cubes('{cube}')/tm1.Update"), update(region, (w * 1000 + i) as f64));
+                    node.ok(
+                        "POST",
+                        &format!("/Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
+                        update(region, (w * 1000 + i) as f64),
+                    );
                     if i % 10 == 0 {
                         node.ok("POST", "/Dimensions", dim(&format!("D{w}x{i}"), &["x"]));
                     }
@@ -1599,7 +1622,7 @@ fn concurrent_writes_with_every_write_synced() {
         b.db().last_lsn() == a.db().last_lsn()
             && before.iter().enumerate().all(|(i, cells)| read(&b, &format!("C{i}")) == *cells)
     });
-    b.ok("POST", "/Cubes('C1')/tm1.Update", update("North", 7.0));
+    b.ok("POST", concat!("/Cubes('C1')/", schema_alias!(), ".Update"), update("North", 7.0));
     // (The members come with the total first.)
     wait_until("the write on every node", || [&a, &b, &c].iter().all(|n| read(n, "C1")[1] == json!(7)));
     // Increments from twelve threads through every node, to a cell nothing
@@ -1629,7 +1652,7 @@ fn concurrent_writes_with_every_write_synced() {
             let node = [&a, &b, &c][t % 3];
             s.spawn(move || {
                 for _ in 0..each {
-                    node.ok("POST", "/Processes('Bump')/tm1.ExecuteWithReturn", json!({}));
+                    node.ok("POST", concat!("/Processes('Bump')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
                 }
             });
         }
@@ -1699,7 +1722,7 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     let regions = ["North", "South", "East", "West"];
     for i in 0..16 {
         let r = regions[i % 4];
-        b.ok("POST", "/Cubes('C0')/tm1.Update", update(r, (i + 1) as f64));
+        b.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update(r, (i + 1) as f64));
     }
     a.ok("POST", "/Dimensions", dim("Region2", &["x"]));
     a.ok(
@@ -1738,7 +1761,7 @@ fn lagging_replica_catches_up_from_a_snapshot() {
     wait_until("recovery", || c.db().last_lsn() == b.db().last_lsn() && a.db().last_lsn() == b.db().last_lsn());
     assert_eq!(stored(&c), 4);
     assert!(c.db().model().dimension("D11").is_ok());
-    b.ok("POST", "/Cubes('C0')/tm1.Update", update("North", 100.0));
+    b.ok("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 100.0));
     // (Written through b: c answers from its own copy what it has seen
     // committed, and has this write a moment after b has. Read at once it
     // answered 13 on a busy machine.)
@@ -1780,7 +1803,7 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
     wait_until("a to lead the shard", || led_here(&nodes[0]));
     hold(&nodes[1], false);
     hold(&nodes[2], false);
-    nodes[0].ok_again("POST", "/Cubes('C0')/tm1.Update", update("North", 1.0));
+    nodes[0].ok_again("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), update("North", 1.0));
 
     // A transaction on c owns the cube at a.
     let c = nodes.pop().unwrap();
@@ -1797,7 +1820,8 @@ fn a_cube_owned_at_a_leader_that_stops_stays_owned_at_the_next() {
     let written = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         let writer = s.spawn(|| {
-            let (status, body) = b.call("POST", "/Cubes('C0')/tm1.Update", Some(update("North", 7.0)));
+            let (status, body) =
+                b.call("POST", concat!("/Cubes('C0')/", schema_alias!(), ".Update"), Some(update("North", 7.0)));
             written.store(true, std::sync::atomic::Ordering::Release);
             (status, body)
         });
@@ -1836,7 +1860,7 @@ fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
     a.ok("POST", "/Dimensions", dim("Measure", &["Sales"]));
     a.ok("POST", "/Cubes", cube("Mover"));
     for (r, v) in [("North", 1.0), ("South", 2.0), ("East", 3.0)] {
-        a.ok_again("POST", "/Cubes('Mover')/tm1.Update", update(r, v));
+        a.ok_again("POST", concat!("/Cubes('Mover')/", schema_alias!(), ".Update"), update(r, v));
     }
     let local = |n: &Node| -> Result<Vec<f64>, String> {
         let model = n.db().model();
@@ -1866,9 +1890,9 @@ fn a_replica_given_a_catalog_image_after_a_missed_move_has_the_moved_cells() {
     let (status, body) = a.call("POST", "/Cubes('Mover')/saltydb.MoveToShard", Some(json!({ "Shard": to })));
     assert_eq!(status, 204, "{body}");
     wait_until("the move on b", || b.db().model().cube("Mover").unwrap().shard() == to);
-    b.ok_again("POST", "/Cubes('Mover')/tm1.Update", update("West", 4.0));
-    b.ok_again("POST", "/Cubes('Mover')/tm1.Update", update("South", 0.0));
-    b.ok_again("POST", "/Cubes('Mover')/tm1.Update", update("North", 10.0));
+    b.ok_again("POST", concat!("/Cubes('Mover')/", schema_alias!(), ".Update"), update("West", 4.0));
+    b.ok_again("POST", concat!("/Cubes('Mover')/", schema_alias!(), ".Update"), update("South", 0.0));
+    b.ok_again("POST", concat!("/Cubes('Mover')/", schema_alias!(), ".Update"), update("North", 10.0));
     // Enough catalog entries for several snapshots: the log of the move is
     // let go of, and c can only be given an image.
     for i in 0..12 {
@@ -1930,7 +1954,7 @@ fn lagging_replica_receives_the_runs_of_a_shard() {
 
     // 90,000 cells in one transaction (a sorted run on the nodes that
     // apply it), then entries enough for snapshots behind it.
-    let v = b.ok("POST", "/Processes('FillGrid')/tm1.ExecuteWithReturn", json!({}));
+    let v = b.ok("POST", concat!("/Processes('FillGrid')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert_eq!(v["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{v}");
     let tuple = |r: &str, m: &str| {
         json!([
@@ -1941,7 +1965,7 @@ fn lagging_replica_receives_the_runs_of_a_shard() {
     for i in 0..12 {
         b.ok(
             "POST",
-            "/Cubes('Grid300')/tm1.Update",
+            concat!("/Cubes('Grid300')/", schema_alias!(), ".Update"),
             json!({ "Cells": [{ "Tuple@odata.bind": tuple("R7", "M9") }], "Value": 0.5 + f64::from(i) }),
         );
     }
@@ -1999,7 +2023,7 @@ fn lagging_replica_receives_the_runs_of_a_shard() {
     wait_until("recovery", || stored(&c) == 90_000);
     b.ok(
         "POST",
-        "/Cubes('Grid300')/tm1.Update",
+        concat!("/Cubes('Grid300')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": tuple("R300", "M9") }], "Value": 1 }),
     );
     wait_until("a write after", || c.mdx(q)[1] == json!(1));
@@ -2032,7 +2056,7 @@ fn large_commands_commit_as_several_entries() {
     for n in &nodes {
         assert!(n.db().model().dimension("Region").unwrap().id_capacity() > 20_000);
     }
-    let v = nodes[1].ok("POST", "/Processes('FillGrid')/tm1.ExecuteWithReturn", json!({}));
+    let v = nodes[1].ok("POST", concat!("/Processes('FillGrid')/", schema_alias!(), ".ExecuteWithReturn"), json!({}));
     assert_eq!(v["ProcessExecuteStatusCode"], "CompletedSuccessfully", "{v}");
     let stored = |n: &Node| n.db().model().cube("Rows20k").unwrap().stored_cells().0;
     wait_until("the cells on every node", || nodes.iter().all(|n| stored(n) == 100_000));
@@ -2127,8 +2151,8 @@ fn sandbox_cells_are_read_from_every_node() {
     a.ok("POST", "/Cubes", cube("C1"));
     wait_until("the cubes on b", || b.call("GET", "/Cubes('C1')", None).0 == 200);
     for c in ["C0", "C1"] {
-        a.ok("POST", &format!("/Cubes('{c}')/tm1.Update"), update("North", 3.0));
-        a.ok("POST", &format!("/Cubes('{c}')/tm1.Update"), update("South", 4.0));
+        a.ok("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("North", 3.0));
+        a.ok("POST", &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update"), update("South", 4.0));
     }
     a.ok("POST", "/Sandboxes", json!({ "Name": "Plan" }));
     let read = |n: &Node, c: &str, sandbox: bool| -> Vec<Value> {
@@ -2142,7 +2166,11 @@ fn sandbox_cells_are_read_from_every_node() {
     // once from both: each cube's cells are on one of them only.
     for (round, (writer, value)) in [(&a, 10), (&b, 20), (&a, 30)].into_iter().enumerate() {
         for c in ["C0", "C1"] {
-            writer.ok("POST", &format!("/Cubes('{c}')/tm1.Update?!sandbox=Plan"), update("North", f64::from(value)));
+            writer.ok(
+                "POST",
+                &format!("/Cubes('{c}')/{SCHEMA_ALIAS}.Update?!sandbox=Plan"),
+                update("North", f64::from(value)),
+            );
             for (name, n) in [("a", &a), ("b", &b)] {
                 assert_eq!(
                     read(n, c, true),
@@ -2391,9 +2419,9 @@ fn a_cube_loaded_through_a_replica_is_read_whole_at_once() {
                 ], "Value": f64::from(round) * 10.0 + i as f64 + 0.5 })
             })
             .collect();
-        via.ok("POST", &format!("/Cubes('{name}')/tm1.UpdateCells"), json!({ "Updates": updates }));
+        via.ok("POST", &format!("/Cubes('{name}')/{SCHEMA_ALIAS}.UpdateCells"), json!({ "Updates": updates }));
         via.ok("PATCH", &format!("/Cubes('{name}')"), json!({ "Rules": "SKIPCHECK;\n['Twice'] = N: ['Sales'] * 2;" }));
-        via.ok("POST", &format!("/Cubes('{name}')/tm1.CheckRules"), json!({}));
+        via.ok("POST", &format!("/Cubes('{name}')/{SCHEMA_ALIAS}.CheckRules"), json!({}));
         let total: f64 = (0..regions.len()).map(|i| f64::from(round) * 10.0 + i as f64 + 0.5).sum();
         for again in 0..3 {
             let cells = via.mdx(&format!(

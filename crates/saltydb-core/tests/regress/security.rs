@@ -2,6 +2,8 @@
 //! nothing is assigned, the strongest group, capabilities, element and cell
 //! rights in queries, rights by rules, members of several groups.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::security::{ElementFilter, Level, Principal, ADMIN, DATA_ADMIN, SECURITY_ADMIN};
 use saltydb_core::Op;
 
@@ -63,7 +65,7 @@ fn as_user(db: &Database, user: &str, q: &str) -> (String, String) {
     (names.join(" "), values)
 }
 
-const ALL: &str = "SELECT {TM1SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[v])";
+const ALL: &str = concat!("SELECT {", name_prefix!(), "SUBSETALL([A].[A])} ON 0 FROM [C] WHERE ([M].[M].[v])");
 
 /// The levels in their order, however they are written; anything else is none.
 #[test]

@@ -4,6 +4,9 @@
 //! change hierarchies and remake cubes, and over damaged files (refused
 //! or recovered, never served as other data).
 
+use saltydb_server::sandbox_header;
+use saltydb_server::schema_alias;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -183,7 +186,7 @@ fn alternate_hierarchies_over_restarts_and_deletion() {
 fn a_leaf_only_in_an_alternate_hierarchy_keeps_its_cell() {
     let s = small_server();
     s.ok("POST", "Dimensions('A')/Hierarchies", hierarchy("Alt", "Y:C a extra", "Y>a Y>extra"));
-    let a = s.post("Cubes('C')/tm1.Update", json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('A')/Hierarchies('Alt')/Elements('extra')", "Dimensions('M')/Hierarchies('M')/Elements('v')"] }], "Value": 9 }));
+    let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), json!({ "Cells": [{ "Tuple@odata.bind": ["Dimensions('A')/Hierarchies('Alt')/Elements('extra')", "Dimensions('M')/Hierarchies('M')/Elements('v')"] }], "Value": 9 }));
     survived(&s, &a, "a write through another hierarchy");
     if a.status == 204 {
         let q = "SELECT {[A].[Alt].[Y]} ON 0 FROM [C] WHERE ([M].[M].[v])";
@@ -245,7 +248,7 @@ fn a_stop_while_writers_write_keeps_every_acknowledged_write() {
                     let mut n = 0;
                     while !stop.load(Ordering::Relaxed) {
                         n += 1;
-                        let a = s.post("Cubes('C')/tm1.Update", update(e, "v", n));
+                        let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update(e, "v", n));
                         if a.status == 204 {
                             last = n;
                         } else {
@@ -287,7 +290,7 @@ fn a_stop_while_model_changes_and_writes_run() {
             if a.status != 201 {
                 break;
             }
-            let w = s2.post("Cubes('C')/tm1.Update", update(&format!("m{made}"), "v", 1));
+            let w = s2.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update(&format!("m{made}"), "v", 1));
             if w.status != 204 {
                 break;
             }
@@ -327,11 +330,16 @@ fn a_sandbox_published_after_a_restart() {
     let s = small_server();
     put(&s, "a", "v", 1);
     s.ok("POST", "Sandboxes", json!({ "Name": "Keep", "IncludeInSandboxDimension": false }));
-    let a = s.send("POST", "Cubes('C')/tm1.Update", &[("TM1-Sandbox", "Keep")], &update("a", "v", 10));
+    let a = s.send(
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".Update"),
+        &[(sandbox_header!(), "Keep")],
+        &update("a", "v", 10),
+    );
     assert_eq!(a.status, 204);
     s.registry.default_db().checkpoint().unwrap();
     let s = s.restart();
-    s.ok("POST", "Sandboxes('Keep')/tm1.Publish", json!({}));
+    s.ok("POST", concat!("Sandboxes('Keep')/", schema_alias!(), ".Publish"), json!({}));
     assert_eq!(cell(&s, "a", "v"), json!(10));
     let s = s.restart();
     assert_eq!(cell(&s, "a", "v"), json!(10));
@@ -355,10 +363,14 @@ fn a_hundred_thousand_cells_over_a_checkpoint_and_restart() {
                 updates.push(json!({ "Tuple@odata.bind": bind(&[("R", r), ("Kd", k)]), "Value": 1 }));
             }
         }
-        s.ok("POST", "Cubes('Big')/tm1.UpdateCells", json!({ "Updates": updates }));
+        s.ok("POST", concat!("Cubes('Big')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     }
     s.registry.default_db().checkpoint().unwrap();
-    s.ok("POST", "Cubes('Big')/tm1.Update", json!({ "Cells": [{ "Tuple": ["r0", "k0"] }], "Value": 1001 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('Big')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["r0", "k0"] }], "Value": 1001 }),
+    );
     let s = s.restart();
     let v = values(&s, "SELECT {[R].[R].[All]} ON 0 FROM [Big] WHERE ([Kd].[Kd].[K])");
     assert_eq!(v, vec![json!(101_000)]);
@@ -465,7 +477,7 @@ fn a_restart_keeps_attributes_and_their_aliases() {
     s.ok("POST", "Dimensions('A')/Hierarchies('A')/ElementAttributes", json!({ "Name": "Nick", "Type": "Alias" }));
     s.ok(
         "POST",
-        "Cubes('}ElementAttributes_A')/tm1.Update",
+        concat!("Cubes('}ElementAttributes_A')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["a", "Nick"] }], "Value": "Alfa" }),
     );
     put(&s, "a", "v", 8);
