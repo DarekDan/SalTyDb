@@ -716,7 +716,9 @@ the base data as it is just before the publish's own cells go in: a cell the pub
 does not decide it for another cell it publishes. (It is worked out first while other writers
 go on, and kept once they are held off only where nothing it depends on has changed meanwhile:
 the cubes the rules read, the rules, the dimensions, the sandbox; otherwise, and for rules that
-read the clock, it is worked out again then.) (A sandbox that
+read the clock, it is worked out again then. A publish on its own, as `Publish` sends it, is
+worked out only so: a sandbox that is gone or changed since, a lock, a total or a value a cell
+cannot take refuses it then, before other writers are held off.) (A sandbox that
 changes a condition and a cell the condition governs publishes that cell if the rule left it
 alone before the publish, and the rule's value shows over it afterwards; it leaves the cell out
 if the rule calculated it before the publish, and the cell keeps the base's value, where

@@ -2088,3 +2088,56 @@ fn a_plain_write_is_judged_on_the_cube_its_rule_reads_where_that_cube_is_led() {
         }
     }
 }
+
+/// Times this thread worked out what a publish comes to.
+fn worked_out() -> u32 {
+    transaction::PUBLISHES_WORKED_OUT.with(std::cell::Cell::get)
+}
+
+/// A publish sent on its own on a database alone (`Database::execute`) is
+/// worked out once before the commit takes the gate, and once more under
+/// it only where something it depends on changed in between: not also as
+/// it is taken, where what it came to was never used. What that refused is
+/// refused as before, with the same errors and before the gate: a sandbox
+/// that is gone, one changed since the revision asked for, a lock.
+#[test]
+fn a_publish_on_its_own_is_worked_out_once_a_commit_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = region(dir.path(), false);
+    flagged(&db);
+    into_s(&db, "North", 5.0);
+    into_s(&db, "South", 6.0);
+    let before = (worked_out(), kept());
+    db.execute(vec![publish_s()]).unwrap();
+    assert_eq!((worked_out(), kept()), (before.0 + 1, before.1 + 1));
+    assert_eq!((units(&db, "North"), units(&db, "South")), (5.0, 6.0));
+    // A write the rule's condition reads, in between: worked out again
+    // under the gate, and the cell it now calculates left out.
+    into_s(&db, "North", 7.0);
+    let before = worked_out();
+    assert!(!publish_with(&db, |db| flag(db, "North", 1.0)));
+    assert_eq!(worked_out(), before + 2);
+    db.execute(vec![Op::SetRules { cube: "Sales".into(), rules: None }]).unwrap();
+    assert_eq!(units(&db, "North"), 5.0);
+    // Refused before the gate, with the errors staging gave.
+    let refused = |db: &Database, op: Op| {
+        transaction::BEFORE_GATE.with(|h| *h.borrow_mut() = Some(Box::new(|_: &Database| panic!("the gate"))));
+        let e = db.execute(vec![op]).unwrap_err();
+        transaction::BEFORE_GATE.with(|h| *h.borrow_mut() = None);
+        e
+    };
+    let gone = Op::PublishSandbox { owner: "ann".into(), name: "Nope".into(), at_revision: None };
+    assert!(matches!(refused(&db, gone), Error::NotFound { kind: "Sandbox", .. }));
+    into_s(&db, "North", 8.0);
+    let revision = db.model().sandbox("ann", "S").unwrap().revision();
+    let stale = Op::PublishSandbox { owner: "ann".into(), name: "S".into(), at_revision: Some(revision - 1) };
+    let e = refused(&db, stale);
+    assert!(matches!(&e, Error::Invalid(m) if m.contains("was changed while it was published")), "{e:?}");
+    db.execute(vec![lock_sales(Some("bob"))]).unwrap();
+    let e = refused(&db, publish_s());
+    assert!(matches!(e, Error::AccessDenied { .. }), "{e:?}");
+    db.execute(vec![lock_sales(None)]).unwrap();
+    assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 1);
+    db.execute(vec![publish_s()]).unwrap();
+    assert_eq!(units(&db, "North"), 8.0);
+}

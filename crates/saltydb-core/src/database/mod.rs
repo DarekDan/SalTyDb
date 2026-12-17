@@ -1877,7 +1877,7 @@ impl Database {
 
     fn execute_model(&self, ops: Vec<Op>) -> Result<u64> {
         let mut txn = self.begin();
-        txn.execute(ops)?;
+        txn.execute_to_commit(ops)?;
         txn.commit()
     }
 
@@ -2069,6 +2069,7 @@ impl Database {
             heir: None,
             refuse: None,
             refused: false,
+            unstaged: false,
         }
     }
 

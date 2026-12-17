@@ -88,6 +88,10 @@ pub struct Transaction<'a> {
     /// and whether one was asked for.
     pub(super) refuse: Option<fn(&Op) -> bool>,
     pub(super) refused: bool,
+    /// Whether its operations were taken without being staged on its model
+    /// (see [`Self::execute_to_commit`]): what staging them refuses is
+    /// refused by the commit, before it takes the gate.
+    pub(super) unstaged: bool,
 }
 
 impl<'a> Transaction<'a> {
@@ -393,31 +397,7 @@ impl Transaction<'_> {
             self.ops.extend(ops);
             return Ok(());
         }
-        // Own the cubes written before staging, so their private copies
-        // start from a state no other writer changes afterwards.
-        for op in &ops {
-            // Increments are relative: they need no ownership.
-            let written = match op {
-                Op::ClearCube { cube } => Some(cube.as_str()),
-                _ => op.cell_writes().filter(|_| !op.adds()).map(|(cube, _)| cube),
-            };
-            if let Some(cube) = written {
-                if let Ok(c) = self.model.cube(cube).cloned() {
-                    self.own(&c)?;
-                }
-            }
-            // A publish writes the cubes of the sandbox's changes. (A cube
-            // the sandbox comes to change before the commit is not owned:
-            // a publish at a revision is then refused, and made again.)
-            if let Op::PublishSandbox { owner, name, .. } = op {
-                let cubes = self.model.sandbox(owner, name).map(|s| s.cubes()).unwrap_or_default();
-                for cube in cubes {
-                    if let Ok(c) = self.model.cube(&cube).cloned() {
-                        self.own(&c)?;
-                    }
-                }
-            }
-        }
+        self.own_written(&ops)?;
         let mut effects = Vec::new();
         // Cell writes leave the model unchanged: validate them in place.
         let cells_only = ops.iter().all(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube)));
@@ -577,6 +557,65 @@ impl Transaction<'_> {
                 (_, op) => self.ops.push(op),
             }
         }
+        Ok(())
+    }
+
+    /// Owns the cubes `ops` write, before they are staged, so their
+    /// private copies start from a state no other writer changes
+    /// afterwards.
+    fn own_written(&mut self, ops: &[Op]) -> Result<()> {
+        for op in ops {
+            // Increments are relative: they need no ownership.
+            let written = match op {
+                Op::ClearCube { cube } => Some(cube.as_str()),
+                _ => op.cell_writes().filter(|_| !op.adds()).map(|(cube, _)| cube),
+            };
+            if let Some(cube) = written {
+                if let Ok(c) = self.model.cube(cube).cloned() {
+                    self.own(&c)?;
+                }
+            }
+            // A publish writes the cubes of the sandbox's changes. (A cube
+            // the sandbox comes to change before the commit is not owned:
+            // a publish at a revision is then refused, and made again.)
+            if let Op::PublishSandbox { owner, name, .. } = op {
+                let cubes = self.model.sandbox(owner, name).map(|s| s.cubes()).unwrap_or_default();
+                for cube in cubes {
+                    if let Ok(c) = self.model.cube(&cube).cloned() {
+                        self.own(&c)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::execute`] of the operations of a transaction that commits
+    /// next with nothing else (`Database::execute`). Publishes of
+    /// sandboxes alone, on a database on its own, are not staged here: the
+    /// commit works them out on the model as it is then, before it takes
+    /// the gate and where anything they depend on changed under it, and
+    /// what they come to here was never used. (Each was worked out here
+    /// once more for nothing: whether a rule calculates each of its cells
+    /// was asked once more than the commit asks it.) The cubes
+    /// they write are owned here as before, and what staging them refuses
+    /// (a sandbox that is gone or changed since its revision, a lock, a
+    /// total, a value a cell cannot take) the commit refuses with the same
+    /// error before it takes the gate.
+    pub(super) fn execute_to_commit(&mut self, ops: Vec<Op>) -> Result<()> {
+        let alone = self.db.config.sharding.role.is_none()
+            && self.ops.is_empty()
+            && self.refuse.is_none()
+            && !ops.is_empty()
+            && ops.iter().all(|o| matches!(o, Op::PublishSandbox { .. }));
+        if !alone {
+            return self.execute(ops);
+        }
+        self.own_written(&ops)?;
+        self.keep_effects = true;
+        self.staged_model = true;
+        self.unstaged = true;
+        self.ops = ops;
         Ok(())
     }
 
@@ -1074,7 +1113,7 @@ impl Transaction<'_> {
                         Ok(restaged) => ahead = Some((current.generation, writes, restaged, inputs)),
                         // (Decided under the gate, on the data as it is
                         // then: a lock may have gone meanwhile.)
-                        Err(_) if publishes => {}
+                        Err(_) if publishes && !self.unstaged => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -1225,6 +1264,9 @@ thread_local! {
     /// Publishes of this thread whose writes, worked out before the gate,
     /// were kept under it (see `publish_inputs`).
     pub(super) static PUBLISHES_KEPT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Times this thread worked out what a publish comes to
+    /// (`stage::publish_ops`).
+    pub(crate) static PUBLISHES_WORKED_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Times this thread worked out what a transaction's addresses meant
     /// while it held the gate alone.
     pub(super) static STAGED_UNDER_GATE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

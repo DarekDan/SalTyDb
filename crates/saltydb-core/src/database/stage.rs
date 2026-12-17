@@ -777,6 +777,8 @@ pub(super) fn check_sandbox_write(
 /// (A merge into another sandbox leaves the same cells out: its writes
 /// into the other sandbox are these writes.)
 pub fn publish_ops(model: &Model, owner: &str, name: &str, at_revision: Option<u64>) -> Result<(Vec<Op>, Vec<String>)> {
+    #[cfg(test)]
+    super::transaction::PUBLISHES_WORKED_OUT.with(|n| n.set(n.get() + 1));
     let s = model
         .sandboxes
         .get(&(NameKey::new(owner), NameKey::new(name)))
