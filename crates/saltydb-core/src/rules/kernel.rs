@@ -1020,6 +1020,22 @@ impl<'a> Kernels<'a> {
     pub(super) fn leaf(&self, coords: &[ElementId], depth: u32) -> Option<f64> {
         self.kernels[0].leaf(self, coords, depth)
     }
+
+    /// The value of a numeric leaf cell of the cube being consolidated, with
+    /// a plain stored source value carried alongside it from the sparsity scan.
+    pub(super) fn leaf_with_carried(
+        &self,
+        coords: &[ElementId],
+        subst: &[(usize, ElementId)],
+        val: f64,
+    ) -> Option<f64> {
+        let k0 = &self.kernels[0];
+        if k0.tables.as_was || k0.tables.detached.has_overlay() {
+            return k0.leaf(self, coords, 0);
+        }
+        let _guard = Reset(&k0.carried_top, k0.carried_top.replace(Some((subst as *const [(usize, ElementId)], val))));
+        k0.leaf(self, coords, 0)
+    }
 }
 
 /// Evaluates rule leaves of one cube against one view of its cells, on one
@@ -1059,8 +1075,13 @@ pub(super) struct Kernel<'a> {
     /// (Keyed as the memo is, not boxed: memory audit 8.)
     pub(super) sums: std::cell::RefCell<CellMap<f64>>,
     /// Where each stored-cell reference of the rules last found its cell:
-    /// leaves are evaluated in key order, so the next one is near.
-    pub(super) cursors: std::cell::RefCell<FxHashMap<usize, crate::store::ReadCursor>>,
+    /// leaves are evaluated in key order, so the next one is near. Indexed
+    /// directly by pre-assigned slot (`0..=1` for `leaf_cursor`, `2..` for
+    /// `CellRef::cursor`).
+    pub(super) cursors: std::cell::RefCell<Vec<crate::store::ReadCursor>>,
+    /// Plain stored cell value carried alongside the outer (`depth == 0`) leaf
+    /// from the sparsity scan, avoiding re-probing `StoreView`.
+    pub(super) carried_top: Cell<Option<(*const [(usize, ElementId)], f64)>>,
     /// Rule leaves found, in this round, to wait for a total that was asked
     /// for: the next cell that reads one of them waits too, without
     /// following it to the total again. (Stock carried through 36 months:
@@ -1473,6 +1494,7 @@ impl<'a> Kernel<'a> {
         // (The clock starts past 0 when cells are remembered: they are looked up.)
         let has_run_chain = tables.run_chain_len.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let reads = u64::from(shared.is_some() || has_run_chain);
+        let cursor_slots = tables.compiled.map_or(2, |c| (c.cursor_slots as usize).max(2));
         Kernel {
             kept,
             shared,
@@ -1490,7 +1512,8 @@ impl<'a> Kernel<'a> {
             reads: Cell::new(reads),
             gave_up: Cell::new(false),
             sums: std::cell::RefCell::new(sums),
-            cursors: Default::default(),
+            cursors: std::cell::RefCell::new(vec![crate::store::ReadCursor::default(); cursor_slots]),
+            carried_top: Cell::new(None),
             waiting: Default::default(),
             leaf_cursor: Cell::new(0),
             at_total: Cell::new(false),
@@ -1690,7 +1713,7 @@ impl<'a> Kernel<'a> {
                 }
                 let v = match &held {
                     Some(table) => table[at],
-                    None => match self.leaf(all, &leaf, depth) {
+                    None => match self.leaf(all, &leaf, depth + 1) {
                         Some(v) => v,
                         // A leaf of a small total that waits for a total
                         // asked for: the other leaves are gone through all
@@ -1756,9 +1779,18 @@ impl<'a> Kernel<'a> {
         let mut matching =
             self.compiled.map(|c| c.matching(coords).filter(|s| qualifier_applies(&s.qualifier, CellKind::Numeric)));
         let Some(s) = matching.as_mut().and_then(Iterator::next) else {
+            if depth == 0 {
+                if let Some((c_ptr, val)) = self.carried_top.get() {
+                    // SAFETY: `carried_top` is scoped to `leaf_with_carried` via `Reset`.
+                    if unsafe { (&*c_ptr).is_empty() } {
+                        return Some(val);
+                    }
+                }
+            }
             // A stored cell: leaves come in key order, so near the last one.
             let mut cursors = self.cursors.borrow_mut();
-            return Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords));
+            let slot = self.leaf_cursor.get();
+            return Some(self.view.get_number_near(&mut cursors[slot], coords));
         };
         if self.gave_up.get() {
             return None;
@@ -1820,8 +1852,17 @@ impl<'a> Kernel<'a> {
                     Flow::Stet => break,
                 }
             }
+            if depth == 0 {
+                if let Some((c_ptr, val)) = self.carried_top.get() {
+                    // SAFETY: `carried_top` is scoped to `leaf_with_carried` via `Reset`.
+                    if unsafe { (&*c_ptr).is_empty() } {
+                        return Some(val);
+                    }
+                }
+            }
             let mut cursors = self.cursors.borrow_mut();
-            Some(self.view.get_number_near(cursors.entry(self.leaf_cursor.get()).or_default(), coords))
+            let slot = self.leaf_cursor.get();
+            Some(self.view.get_number_near(&mut cursors[slot], coords))
         });
         if v.is_none() && stats::tracing() && !all.deferred.get() {
             // (The first few: which statements send their leaves to the
@@ -2033,6 +2074,25 @@ impl<'a> Kernel<'a> {
         Some(match e {
             CExpr::Num(n) => *n,
             CExpr::Cell(subst, how) => {
+                if !self.at_total.get() && how.plain {
+                    if depth == 0 {
+                        if let Some((c_ptr, val)) = self.carried_top.get() {
+                            // SAFETY: `carried_top` is scoped to `leaf_with_carried` via `Reset`.
+                            let c_subst = unsafe { &*c_ptr };
+                            if !c_subst.is_empty() && subst.as_slice() == c_subst {
+                                return Some(val);
+                            }
+                        }
+                    }
+                    let mut buf = KeyBuf::new(coords);
+                    let k = buf.key();
+                    for (p, id) in subst {
+                        k[*p] = *id;
+                    }
+                    let mut cursors = self.cursors.borrow_mut();
+                    let cur = &mut cursors[how.cursor as usize];
+                    return Some(self.view.get_number_near(cur, k));
+                }
                 let mut buf = KeyBuf::new(coords);
                 let k = buf.key();
                 for (p, id) in subst {
@@ -2052,10 +2112,6 @@ impl<'a> Kernel<'a> {
                     } else {
                         self.leaf(all, k, depth + 1)?
                     }
-                } else if how.plain {
-                    let mut cursors = self.cursors.borrow_mut();
-                    let cur = cursors.entry(std::ptr::from_ref(e) as usize).or_default();
-                    self.view.get_number_near(cur, k)
                 } else if subst.iter().all(|(p, id)| leaf_number(self.dims, *p, *id)) {
                     self.leaf(all, k, depth + 1)?
                 } else if self.tables.to_text(subst) {

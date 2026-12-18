@@ -175,9 +175,126 @@ pub(in crate::rules) fn expand_inner(
     // of six positions were unpacked, scanned for their largest ids and
     // packed again: 17 ms to 47.)
     let packing = src.packing_with(options.iter().flat_map(|(p, o)| o.iter().map(|e| (*p, *e))));
+    // One element at each replaced position: when every replaced position was
+    // constant across `src`, replacing those constants preserves strict store
+    // sort order (no re-sort needed) and preserves aligned carried values 1-to-1!
+    if combos == 1 && !src.is_empty() && src.boxes().is_empty() {
+        let opt_positions: Vec<usize> = options.iter().map(|(p, _)| *p).collect();
+        let const_replaced = match src.packed_constant_at(&opt_positions) {
+            Some(c) => c,
+            None => {
+                let first_src = src.key(0);
+                src.iter().all(|s| options.iter().all(|(p, _)| s[*p] == first_src[*p]))
+            }
+        };
+        if const_replaced {
+            let raw_carried = src.carried_arc().and_then(|(s, v)| s.is_empty().then_some(v));
+            let unfiltered = checked.is_empty() && filter.as_ref().is_none_or(|f| f.holds.is_none());
+            if unfiltered {
+                if let Some(p) = &packing {
+                    let kept = (0..arity).filter(|q| !options.iter().any(|(o, _)| o == q));
+                    if let Some((keys, keep)) = src.projected(kept) {
+                        let placed: u128 = options.iter().map(|(q, o)| p.place(*q, o[0])).sum();
+                        let out: Vec<u128> = keys.iter().map(|k| (k & keep) | placed).collect();
+                        let mut ks = KeySet::from_sorted_packed(p.clone(), out);
+                        if let Some(vals) = raw_carried {
+                            ks = ks.with_carried(Box::new([]), vals.clone());
+                        }
+                        return Some(ks);
+                    }
+                } else {
+                    let replaced: Vec<(usize, ElementId)> = options.iter().map(|(p, o)| (*p, o[0])).collect();
+                    if let Some((new_p, out)) = src.repack_replacing(&replaced) {
+                        let mut ks = KeySet::from_sorted_packed(new_p, out);
+                        if let Some(vals) = raw_carried {
+                            ks = ks.with_carried(Box::new([]), vals.clone());
+                        }
+                        return Some(ks);
+                    }
+                    let mut out_flat = src.flat().into_owned();
+                    for chunk in out_flat.chunks_exact_mut(arity.max(1)) {
+                        for (p, o) in &options {
+                            chunk[*p] = o[0];
+                        }
+                    }
+                    let mut ks = KeySet::from_sorted_flat(arity, out_flat);
+                    if let Some(vals) = raw_carried {
+                        ks = ks.with_carried(Box::new([]), vals.clone());
+                    }
+                    return Some(ks);
+                }
+            } else {
+                let mut out_packed: Vec<u128> = Vec::new();
+                let mut out_flat: Vec<ElementId> = Vec::new();
+                let mut out_vals: Option<Vec<f64>> = raw_carried.map(|_| Vec::with_capacity(src.len()));
+                match &packing {
+                    Some(_) => out_packed.reserve(src.len()),
+                    None => out_flat.reserve(src.len() * arity),
+                }
+                let mut k = vec![0 as ElementId; arity];
+                for (idx, s) in src.iter().enumerate() {
+                    let s: &[ElementId] = &s;
+                    if !checked.iter().all(|(p, bits)| {
+                        bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0)
+                    }) {
+                        continue;
+                    }
+                    k.copy_from_slice(s);
+                    let mut ok = true;
+                    if let Some(holds) = filter.as_deref_mut().and_then(|f| f.holds.as_mut()) {
+                        for (i, u) in uses.iter().enumerate() {
+                            if matches!(u, PredUse::Whole) && !holds.one(i, &k) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    for (p, o) in &options {
+                        k[*p] = o[0];
+                    }
+                    if let Some(holds) = filter.as_deref_mut().and_then(|f| f.holds.as_mut()) {
+                        for (i, u) in uses.iter().enumerate() {
+                            if !matches!(u, PredUse::Whole) && !holds.one(i, &k) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let cur_len = if packing.is_some() { out_packed.len() } else { out_flat.len() / arity.max(1) };
+                    if cur_len.saturating_add(1) > cap {
+                        return None;
+                    }
+                    match &packing {
+                        Some(p) => out_packed.push(p.pack(&k).0),
+                        None => out_flat.extend_from_slice(&k),
+                    }
+                    if let (Some(vals), Some(dst)) = (raw_carried, out_vals.as_mut()) {
+                        dst.push(vals[idx]);
+                    }
+                }
+                let mut ks = match packing {
+                    Some(p) => KeySet::from_sorted_packed(p, out_packed),
+                    None => KeySet::from_sorted_flat(arity, out_flat),
+                };
+                if let (Some(src_vals), Some(vals)) = (raw_carried, out_vals) {
+                    if !vals.is_empty() {
+                        let arc = if vals.len() == src_vals.len() { src_vals.clone() } else { Arc::from(vals) };
+                        ks = ks.with_carried(Box::new([]), arc);
+                    }
+                }
+                return Some(ks);
+            }
+        }
+    }
     // One element at each replaced position, nothing checked and no
     // predicate: each packed key with those positions replaced, without
-    // being unpacked.
+    // being unpacked (when the replaced positions were not constant in `src`).
     if let Some(p) = &packing {
         if combos == 1 && checked.is_empty() && filter.as_ref().is_none_or(|f| f.holds.is_none()) {
             let kept = (0..arity).filter(|q| !options.iter().any(|(o, _)| o == q));

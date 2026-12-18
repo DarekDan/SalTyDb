@@ -168,14 +168,29 @@ pub(in crate::rules) fn open_keys(cube: &Cube, dims: &[Arc<Dimension>], region: 
         return None;
     }
     let arity = region.len();
-    let mut flat: FxHashMap<u128, Vec<ElementId>> = FxHashMap::default();
-    for k in all.iter() {
-        flat.entry(tuple_of(&mut open.iter().map(|&p| k[p]))).or_default().extend_from_slice(&k);
+    let all_vals = all.carried().and_then(|(s, v)| s.is_empty().then_some(v));
+    let mut flat: FxHashMap<u128, (Vec<ElementId>, Vec<f64>)> = FxHashMap::default();
+    for (idx, k) in all.iter().enumerate() {
+        let entry = flat.entry(tuple_of(&mut open.iter().map(|&p| k[p]))).or_default();
+        entry.0.extend_from_slice(&k);
+        if let Some(vals) = all_vals {
+            entry.1.push(vals[idx]);
+        }
     }
     let groups = Arc::new(OpenGroups {
         fixed,
         open,
-        groups: flat.into_iter().map(|(t, f)| (t, KeySet::from_flat(arity, f))).collect(),
+        groups: flat
+            .into_iter()
+            .map(|(t, (f, v))| {
+                let ks = if v.is_empty() {
+                    KeySet::from_sorted_flat(arity, f)
+                } else {
+                    KeySet::from_sorted_flat(arity, f).with_carried(Box::new([]), Arc::from(v))
+                };
+                (t, ks)
+            })
+            .collect(),
         keys: all.len(),
     });
     stats::bump(|s| s.open_scans += 1);
@@ -295,32 +310,42 @@ pub(in crate::rules) fn stored_keys_scan(cube: &Cube, region: &Region) -> KeySet
                 let unfit = std::sync::atomic::AtomicBool::new(false);
                 // Per task: the tasks of one run come in key order, so
                 // their keys put end to end are usually sorted as they are.
-                let mut parts: Vec<(usize, Vec<u128>)> = crate::par::scope(|sc| {
+                let mut parts: Vec<(usize, Vec<u128>, Vec<f64>)> = crate::par::scope(|sc| {
                     let workers: Vec<_> = (0..cores)
                         .map(|_| {
                             crate::par::spawn(sc, || {
-                                let mut done: Vec<(usize, Vec<u128>)> = Vec::new();
+                                let mut done: Vec<(usize, Vec<u128>, Vec<f64>)> = Vec::new();
                                 let mut n = 0u64;
                                 loop {
                                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     let Some(&task) = tasks.get(i) else { break };
-                                    let mut packed: Vec<u128> = Vec::new();
+                                    let mut keys: Vec<u128> = Vec::new();
+                                    let mut vals: Vec<f64> = Vec::new();
                                     let mut over = false;
                                     base.scan_task(task, &sorted, &mut |k, v| {
                                         n += 1;
                                         if v != 0.0 && inside(k) {
                                             let (key, o) = packing.pack(k);
                                             over |= o;
-                                            packed.push(key);
+                                            keys.push(key);
+                                            vals.push(v);
                                         }
                                     });
                                     if over {
                                         unfit.store(true, std::sync::atomic::Ordering::Relaxed);
                                     }
-                                    if !packed.is_sorted() {
-                                        packed.sort_unstable();
+                                    if !keys.is_sorted() {
+                                        let mut pairs: Vec<(u128, f64)> =
+                                            keys.iter().copied().zip(vals.iter().copied()).collect();
+                                        pairs.sort_unstable_by_key(|p| p.0);
+                                        keys.clear();
+                                        vals.clear();
+                                        for (k, v) in pairs {
+                                            keys.push(k);
+                                            vals.push(v);
+                                        }
                                     }
-                                    done.push((i, packed));
+                                    done.push((i, keys, vals));
                                 }
                                 visited.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                                 done
@@ -329,34 +354,42 @@ pub(in crate::rules) fn stored_keys_scan(cube: &Cube, region: &Region) -> KeySet
                         .collect();
                     workers.into_iter().flat_map(|w| w.join().expect("scan thread")).collect()
                 });
-                parts.sort_unstable_by_key(|(i, _)| *i);
+                parts.sort_unstable_by_key(|(i, _, _)| *i);
                 // One part per run (its tasks end to end), one for the rest.
-                let mut by_run: Vec<(Option<usize>, Vec<u128>)> = Vec::new();
-                for (i, part) in parts {
+                let mut by_run: Vec<(Option<usize>, Vec<u128>, Vec<f64>)> = Vec::new();
+                for (i, p_keys, p_vals) in parts {
+                    if p_keys.is_empty() {
+                        continue;
+                    }
                     let run = match tasks[i] {
                         crate::store::ScanTask::Run { run, .. } => Some(run),
                         _ => None,
                     };
                     match by_run.last_mut() {
-                        Some((r, all)) if *r == run && all.last() < part.first() => all.extend_from_slice(&part),
-                        _ => by_run.push((run, part)),
+                        Some((r, all_k, all_v)) if *r == run && all_k.last() < p_keys.first() => {
+                            all_k.extend_from_slice(&p_keys);
+                            all_v.extend_from_slice(&p_vals);
+                        }
+                        _ => by_run.push((run, p_keys, p_vals)),
                     }
                 }
                 if !unfit.load(std::sync::atomic::Ordering::Relaxed) {
-                    let parts: Vec<Vec<u128>> = by_run.into_iter().map(|(_, p)| p).collect();
+                    let parts: Vec<(Vec<u128>, Vec<f64>)> = by_run.into_iter().map(|(_, k, v)| (k, v)).collect();
                     scanned = visited.load(std::sync::atomic::Ordering::Relaxed);
-                    return KeySet::from_sorted_parts(&packing, parts);
+                    return KeySet::from_sorted_parts_with_values(&packing, parts);
                 }
             }
         }
         let mut flat: Vec<ElementId> = Vec::new();
+        let mut values: Vec<f64> = Vec::new();
         store.for_each_number_in(&sorted, |k, v| {
             scanned += 1;
             if v != 0.0 && inside(k) {
                 flat.extend_from_slice(k);
+                values.push(v);
             }
         });
-        KeySet::from_flat(arity, flat)
+        KeySet::from_flat_with_values(arity, flat, values)
     });
     stats::bump(|s| {
         s.stored_scanned += scanned;

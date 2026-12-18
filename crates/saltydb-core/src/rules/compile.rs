@@ -267,6 +267,10 @@ pub struct Compiled {
     /// The longest row of operators in the rules (see
     /// `Compiled::stack_room`).
     pub(super) tallest: usize,
+    /// Number of flat read-cursor slots needed by `Kernel` (slots `0` and `1`
+    /// are reserved for `leaf_cursor`; `2..` are assigned to `how.plain` cell
+    /// references).
+    pub(super) cursor_slots: u32,
 }
 
 impl Compiled {
@@ -627,6 +631,8 @@ pub(super) struct CellRef {
     /// A `DB`: an element of another hierarchy than the cell's total takes
     /// its place. (A `[...]` keeps the total: see `Dimension::meets`.)
     pub(super) whole: bool,
+    /// Pre-assigned slot index into `Kernel::cursors` when `plain` is true.
+    pub(super) cursor: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1151,7 +1157,7 @@ impl Compiler<'_> {
                             // kept: the same as a `[...]` reference.
                             if NameKey::new(target.name()) == NameKey::new(self.cube) {
                                 if let Some(subst) = self.own_reference(rest) {
-                                    return Ok(CExpr::Cell(subst, CellRef { plain: false, whole: true }));
+                                    return Ok(CExpr::Cell(subst, CellRef { plain: false, whole: true, cursor: 0 }));
                                 }
                             }
                             if let Some(d) = self.deps.as_mut() {
@@ -2120,9 +2126,10 @@ pub(super) fn compile_statements(
         .map(|s| s.area.clone())
         .collect();
     let dims = c.dims.clone();
+    let mut cursor_slots: u32 = 2;
     // (An attribute cube has no store of its own to read cells from.)
     for s in out.iter_mut().filter(|_| cube.attribute_dimension().is_none()) {
-        mark_plain_cells(&mut s.expr, &areas, &dims);
+        mark_plain_cells(&mut s.expr, &areas, &dims, &mut cursor_slots);
         s.settled = settled(&s.expr);
     }
     mark_chains(&mut out, &dims, &own);
@@ -2143,6 +2150,7 @@ pub(super) fn compile_statements(
         covered: Default::default(),
         undefvals: parser::declares_undefvals(text),
         tallest: 0,
+        cursor_slots,
     })
 }
 
@@ -2320,7 +2328,12 @@ pub(super) fn leaf_number(dims: &[Arc<Dimension>], p: usize, id: ElementId) -> b
 
 /// Marks cell references whose substituted elements are leaves outside
 /// every leaf statement's area: at a leaf they are plain stored cells.
-pub(super) fn mark_plain_cells(e: &mut CExpr, areas: &[Vec<(usize, Vec<ElementId>)>], dims: &[Arc<Dimension>]) {
+pub(super) fn mark_plain_cells(
+    e: &mut CExpr,
+    areas: &[Vec<(usize, Vec<ElementId>)>],
+    dims: &[Arc<Dimension>],
+    next_cursor: &mut u32,
+) {
     match e {
         CExpr::Cell(subst, how) => {
             how.plain = !subst.is_empty()
@@ -2328,21 +2341,25 @@ pub(super) fn mark_plain_cells(e: &mut CExpr, areas: &[Vec<(usize, Vec<ElementId
                 && areas
                     .iter()
                     .all(|area| area.iter().any(|(p, ids)| subst.iter().any(|(q, id)| q == p && !ids.contains(id))));
+            if how.plain {
+                how.cursor = *next_cursor;
+                *next_cursor += 1;
+            }
         }
-        CExpr::Neg(x) | CExpr::Not(x) => mark_plain_cells(x, areas, dims),
+        CExpr::Neg(x) | CExpr::Not(x) => mark_plain_cells(x, areas, dims, next_cursor),
         CExpr::Bin(_, a, b) => {
-            mark_plain_cells(a, areas, dims);
-            mark_plain_cells(b, areas, dims);
+            mark_plain_cells(a, areas, dims, next_cursor);
+            mark_plain_cells(b, areas, dims, next_cursor);
         }
         CExpr::Db(c, args) => {
-            mark_plain_cells(c, areas, dims);
+            mark_plain_cells(c, areas, dims, next_cursor);
             for a in args {
-                mark_plain_cells(a, areas, dims);
+                mark_plain_cells(a, areas, dims, next_cursor);
             }
         }
         CExpr::Call(_, args) => {
             for a in args {
-                mark_plain_cells(a, areas, dims);
+                mark_plain_cells(a, areas, dims, next_cursor);
             }
         }
         _ => {}

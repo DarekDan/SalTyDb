@@ -2193,17 +2193,22 @@ pub(super) fn leaf_values(
     // A NaN payload no computation produces: still to be read.
     out.resize(block.len(), f64::from_bits(VALUE_UNSET));
     if let Some(tables) = tables {
+        let carried = keys.carried();
+        let eval_cell = |kernel: &Kernels<'_>, i: usize| -> Option<f64> {
+            let idx = block.start + i;
+            let k = keys.key(idx);
+            if !wanted(&k) {
+                return Some(0.0);
+            }
+            match carried {
+                Some((subst, vals)) => kernel.leaf_with_carried(&k, subst, vals[idx]),
+                None => kernel.leaf(&k, 0),
+            }
+        };
         match compiled.chain_pos() {
             Some(cp) if cp > 0 => {
                 let part_fn = |i: usize| keys.series_hash(block.start + i, cp) as usize;
-                kernel_rounds_split(tables, out, KernelSplit::Hashed(&part_fn), &|kernel, i| {
-                    let k = keys.key(block.start + i);
-                    if wanted(&k) {
-                        kernel.leaf(&k, 0)
-                    } else {
-                        Some(0.0)
-                    }
-                });
+                kernel_rounds_split(tables, out, KernelSplit::Hashed(&part_fn), &eval_cell);
             }
             Some(0) => {
                 let align_fn = |mut end: usize, total: usize| {
@@ -2215,24 +2220,10 @@ pub(super) fn leaf_values(
                     }
                     end
                 };
-                kernel_rounds_split(tables, out, KernelSplit::Aligned(&align_fn), &|kernel, i| {
-                    let k = keys.key(block.start + i);
-                    if wanted(&k) {
-                        kernel.leaf(&k, 0)
-                    } else {
-                        Some(0.0)
-                    }
-                });
+                kernel_rounds_split(tables, out, KernelSplit::Aligned(&align_fn), &eval_cell);
             }
             _ => {
-                kernel_rounds(tables, out, &|kernel, i| {
-                    let k = keys.key(block.start + i);
-                    if wanted(&k) {
-                        kernel.leaf(&k, 0)
-                    } else {
-                        Some(0.0)
-                    }
-                });
+                kernel_rounds(tables, out, &eval_cell);
             }
         }
         for slot in out.iter_mut() {

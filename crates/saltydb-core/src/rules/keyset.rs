@@ -19,12 +19,24 @@ const PACKED_ARITY: usize = 16;
 /// Sets of at least this many addresses are kept packed where they can be.
 const PACK_FROM: usize = 1 << 15;
 
+#[derive(Debug, Clone)]
+pub(crate) struct CarriedValues {
+    /// Substituted `(pos, ElementId)` coordinates of the plain stored source
+    /// cells these values came from (empty when directly from `Support::Stored`
+    /// at the listed addresses; populated when mapped 1-to-1 by `Gen::Same`).
+    pub(crate) subst: Box<[(usize, ElementId)]>,
+    /// Values aligned 1-to-1 with `KeySet::len()`.
+    pub(crate) values: Arc<[f64]>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct KeySet {
     arity: usize,
     keys: Keys,
     /// Boxes whose cells are all in the set (none of them is listed).
     boxes: Vec<Arc<DenseBox>>,
+    /// Values carried alongside the listed addresses from a store scan.
+    carried: Option<CarriedValues>,
 }
 
 /// The listed addresses of a set, in key order.
@@ -130,7 +142,7 @@ impl DenseBox {
         // (A block is small: listed flat, its vector used again.)
         let mut flat: Vec<ElementId> = Vec::new();
         let mut give = |flat: &mut Vec<ElementId>| -> Result<()> {
-            let cells = KeySet { arity, keys: Keys::Flat(std::mem::take(flat)), boxes: Vec::new() };
+            let cells = KeySet { arity, keys: Keys::Flat(std::mem::take(flat)), boxes: Vec::new(), carried: None };
             let r = f(&cells);
             if let Keys::Flat(mut back) = cells.keys {
                 back.clear();
@@ -174,7 +186,93 @@ pub(crate) fn key_cmp(a: &[ElementId], b: &[ElementId]) -> Ordering {
 
 impl KeySet {
     pub(crate) fn empty(arity: usize) -> KeySet {
-        KeySet { arity, keys: Keys::default(), boxes: Vec::new() }
+        KeySet { arity, keys: Keys::default(), boxes: Vec::new(), carried: None }
+    }
+
+    pub(crate) fn carried(&self) -> Option<(&[(usize, ElementId)], &[f64])> {
+        let c = self.carried.as_ref()?;
+        (c.values.len() == self.len()).then_some((&c.subst, &c.values))
+    }
+
+    pub(crate) fn carried_arc(&self) -> Option<(&[(usize, ElementId)], &Arc<[f64]>)> {
+        let c = self.carried.as_ref()?;
+        (c.values.len() == self.len()).then_some((&c.subst, &c.values))
+    }
+
+    pub(crate) fn with_carried(mut self, subst: Box<[(usize, ElementId)]>, values: Arc<[f64]>) -> Self {
+        if values.len() == self.len() && self.boxes.is_empty() {
+            self.carried = Some(CarriedValues { subst, values });
+        }
+        self
+    }
+
+    pub(crate) fn set_carried_subst(&mut self, subst: Box<[(usize, ElementId)]>) {
+        if let Some(c) = self.carried.as_mut() {
+            if c.subst.is_empty() {
+                c.subst = subst;
+            }
+        }
+    }
+
+    /// The union of sorted parts of packed keys and aligned values, merged and
+    /// deduplicated in separate columnar `(Vec<u128>, Vec<f64>)` arrays without
+    /// struct padding or split-copying.
+    pub(crate) fn from_sorted_parts_with_values(packing: &Packing, mut parts: Vec<(Vec<u128>, Vec<f64>)>) -> KeySet {
+        let arity = packing.arity();
+        parts.retain(|(k, _)| !k.is_empty());
+        let (mut packed, mut vals) = if parts.windows(2).all(|w| w[0].0.last() < w[1].0.first()) {
+            let mut it = parts.into_iter();
+            let (mut all_k, mut all_v) = it.next().unwrap_or_default();
+            let more: usize = it.as_slice().iter().map(|(k, _)| k.len()).sum();
+            all_k.reserve(more);
+            all_v.reserve(more);
+            for (pk, pv) in it {
+                all_k.extend_from_slice(&pk);
+                all_v.extend_from_slice(&pv);
+            }
+            (all_k, all_v)
+        } else {
+            while parts.len() > 1 {
+                let mut pairs: Vec<((Vec<u128>, Vec<f64>), Option<(Vec<u128>, Vec<f64>)>)> =
+                    Vec::with_capacity(parts.len().div_ceil(2));
+                let mut it = parts.into_iter();
+                while let Some(a) = it.next() {
+                    pairs.push((a, it.next()));
+                }
+                parts = crate::par::scope(|s| {
+                    let workers: Vec<_> = pairs
+                        .into_iter()
+                        .map(|(a, b)| {
+                            crate::par::spawn(s, move || match b {
+                                Some(b) => merge_sorted_columns(a, b),
+                                None => a,
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().expect("merge thread")).collect()
+                });
+            }
+            parts.pop().unwrap_or_default()
+        };
+        if !packed.windows(2).all(|w| w[0] < w[1]) {
+            let mut w = 1;
+            for r in 1..packed.len() {
+                if packed[r] != packed[w - 1] {
+                    packed[w] = packed[r];
+                    vals[w] = vals[r];
+                    w += 1;
+                }
+            }
+            packed.truncate(w);
+            vals.truncate(w);
+        }
+        let keys = if packs(arity) && packed.len() >= PACK_FROM {
+            Keys::Packed(Arc::new(packing.clone()), packed)
+        } else {
+            Keys::Flat(packing.unpack_all(&packed))
+        };
+        let carried = (!vals.is_empty()).then(|| CarriedValues { subst: Box::new([]), values: Arc::from(vals) });
+        KeySet { arity, keys, boxes: Vec::new(), carried }
     }
 
     /// The union of sorted parts of packed keys (see [`Packing::pack`]),
@@ -223,7 +321,7 @@ impl KeySet {
         } else {
             Keys::Flat(packing.unpack_all(&packed))
         };
-        KeySet { arity, keys, boxes: Vec::new() }
+        KeySet { arity, keys, boxes: Vec::new(), carried: None }
     }
 
     /// A set from addresses already strictly sorted and without duplicates
@@ -239,7 +337,7 @@ impl KeySet {
                 key_cmp(&flat[(i - 1) * arity..i * arity], &flat[i * arity..(i + 1) * arity]) == Ordering::Less
             })
         });
-        KeySet { arity, keys: settle(arity, Keys::Flat(flat)), boxes: Vec::new() }
+        KeySet { arity, keys: settle(arity, Keys::Flat(flat)), boxes: Vec::new(), carried: None }
     }
 
     /// A set from addresses in any order (sorted and deduplicated here).
@@ -248,13 +346,25 @@ impl KeySet {
             return KeySet::empty(0);
         }
         debug_assert_eq!(flat.len() % arity, 0);
-        KeySet { arity, keys: sort_dedup(arity, flat), boxes: Vec::new() }
+        KeySet { arity, keys: sort_dedup(arity, flat), boxes: Vec::new(), carried: None }
+    }
+
+    /// A set from flat addresses and their aligned values (sorted and
+    /// deduplicated together here).
+    pub(crate) fn from_flat_with_values(arity: usize, flat: Vec<ElementId>, values: Vec<f64>) -> KeySet {
+        if arity == 0 || flat.is_empty() {
+            return KeySet::empty(arity);
+        }
+        debug_assert_eq!(flat.len(), values.len() * arity);
+        let (keys, vals) = sort_dedup_values(arity, flat, values);
+        let carried = (!vals.is_empty()).then(|| CarriedValues { subst: Box::new([]), values: Arc::from(vals) });
+        KeySet { arity, keys, boxes: Vec::new(), carried }
     }
 
     /// Every combination of `sets` (elements per position, sorted), listed
     /// when the set is evaluated.
     pub(crate) fn dense(sets: Vec<Vec<ElementId>>, line: usize) -> KeySet {
-        KeySet { arity: sets.len(), keys: Keys::default(), boxes: vec![Arc::new(DenseBox { sets, line })] }
+        KeySet { arity: sets.len(), keys: Keys::default(), boxes: vec![Arc::new(DenseBox { sets, line })], carried: None }
     }
 
     /// Bytes it takes: its listed addresses as allocated (capacity, not
@@ -270,7 +380,8 @@ impl KeySet {
             .iter()
             .map(|b| b.sets.iter().map(|s| s.capacity() * std::mem::size_of::<ElementId>()).sum::<usize>())
             .sum();
-        listed + boxes
+        let carried = self.carried.as_ref().map_or(0, |c| c.values.len() * std::mem::size_of::<f64>());
+        listed + boxes + carried
     }
 
     /// The addresses listed one by one (not those of the dense boxes).
@@ -324,9 +435,62 @@ impl KeySet {
         }
     }
 
-    /// The set's packing, when it is kept packed and ids up to these at the
-    /// given positions fit it too: what is made of its addresses with those
-    /// positions replaced can be written packed the same way.
+    /// Checks whether the set is kept packed and every key has the same
+    /// element id at each of `positions` (without unpacking any key!).
+    pub(crate) fn packed_constant_at(&self, positions: &[usize]) -> Option<bool> {
+        let Keys::Packed(packing, keys) = &self.keys else { return None };
+        let Some(&first) = keys.first() else { return Some(true) };
+        let mask = positions.iter().fold(0u128, |m, &p| {
+            let (shift, bits) = packing.fields[p];
+            m | ((u128::MAX >> (128 - bits)) << shift)
+        });
+        let want = first & mask;
+        Some(keys.iter().all(|&k| (k & mask) == want))
+    }
+
+    /// When `self` is kept packed and replacing `positions` with `replaced`
+    /// grows one or more position bit-widths (while still fitting in 128 bits),
+    /// repacks every key directly by bit-shifting fields in `u128` without
+    /// unpacking to flat `Vec<ElementId>`!
+    pub(crate) fn repack_replacing(&self, replaced: &[(usize, ElementId)]) -> Option<(Arc<Packing>, Vec<u128>)> {
+        let Keys::Packed(old_p, keys) = &self.keys else { return None };
+        let mut top = old_p.tops();
+        for &(p, e) in replaced {
+            top[p] = top[p].max(e);
+        }
+        let new_p = Arc::new(Packing::fitting(&top)?);
+        let arity = self.arity;
+        // Build per-position `(old_shift, old_mask, new_shift)` for kept positions,
+        // and pre-placed `u128` mask for replaced positions.
+        let mut kept_fields: Vec<(u32, u128, u32)> = Vec::with_capacity(arity);
+        let mut placed = 0u128;
+        for p in 0..arity {
+            if let Some(&(_, e)) = replaced.iter().find(|&&(q, _)| q == p) {
+                placed |= new_p.place(p, e);
+            } else {
+                let (oshift, obits) = old_p.fields[p];
+                let omask = u128::MAX >> (128 - obits);
+                let (nshift, _) = new_p.fields[p];
+                kept_fields.push((oshift, omask, nshift));
+            }
+        }
+        let same_shifts = kept_fields.iter().all(|&(os, _, ns)| os == ns);
+        let out = if same_shifts {
+            let keep_mask = kept_fields.iter().fold(0u128, |m, &(os, om, _)| m | (om << os));
+            keys.iter().map(|&k| (k & keep_mask) | placed).collect()
+        } else {
+            keys.iter()
+                .map(|&k| {
+                    let mut v = placed;
+                    for &(os, om, ns) in &kept_fields {
+                        v |= ((k >> os) & om) << ns;
+                    }
+                    v
+                })
+                .collect()
+        };
+        Some((new_p, out))
+    }
     pub(crate) fn packing_with(&self, replaced: impl Iterator<Item = (usize, ElementId)>) -> Option<Arc<Packing>> {
         match &self.keys {
             Keys::Flat(_) => None,
@@ -347,7 +511,14 @@ impl KeySet {
             keys.sort_unstable();
             keys.dedup();
         }
-        KeySet { arity, keys: settle(arity, Keys::Packed(packing, keys)), boxes: Vec::new() }
+        KeySet { arity, keys: settle(arity, Keys::Packed(packing, keys)), boxes: Vec::new(), carried: None }
+    }
+
+    /// A set from strictly sorted packed keys (without re-checking or sorting).
+    pub(crate) fn from_sorted_packed(packing: Arc<Packing>, keys: Vec<u128>) -> KeySet {
+        let arity = packing.arity();
+        debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        KeySet { arity, keys: settle(arity, Keys::Packed(packing, keys)), boxes: Vec::new(), carried: None }
     }
 
     /// The dense boxes (see `DenseBox::for_each_block`).
@@ -416,6 +587,12 @@ impl KeySet {
         if a == 0 {
             return;
         }
+        let old_len = self.len();
+        let mut kept_vals = self
+            .carried
+            .as_ref()
+            .filter(|c| c.values.len() == old_len)
+            .map(|c| (c.subst.clone(), c.values.clone(), Vec::with_capacity(old_len)));
         match &mut self.keys {
             Keys::Flat(flat) => {
                 let mut w = 0;
@@ -424,6 +601,9 @@ impl KeySet {
                         if w != r {
                             flat.copy_within(r * a..(r + 1) * a, w * a);
                         }
+                        if let Some((_, src, dst)) = kept_vals.as_mut() {
+                            dst.push(src[r]);
+                        }
                         w += 1;
                     }
                 }
@@ -431,22 +611,50 @@ impl KeySet {
             }
             Keys::Packed(packing, keys) => {
                 let packing = packing.clone();
-                keys.retain(|k| f(&packing.key(*k)));
+                let mut r = 0;
+                keys.retain(|k| {
+                    let ok = f(&packing.key(*k));
+                    if ok {
+                        if let Some((_, src, dst)) = kept_vals.as_mut() {
+                            dst.push(src[r]);
+                        }
+                    }
+                    r += 1;
+                    ok
+                });
             }
         }
+        self.carried = kept_vals.and_then(|(subst, src, dst)| {
+            if dst.is_empty() {
+                None
+            } else if dst.len() == src.len() {
+                Some(CarriedValues { subst, values: src })
+            } else {
+                Some(CarriedValues { subst, values: Arc::from(dst) })
+            }
+        });
     }
 
     /// The set's cells whose element at each given position is among the
     /// given ones (the order is kept; boxes are narrowed).
     pub(crate) fn within(&self, tests: &[(usize, &rustc_hash::FxHashSet<ElementId>)]) -> KeySet {
         let a = self.arity;
+        let old_len = self.len();
+        let mut kept_vals = self
+            .carried
+            .as_ref()
+            .filter(|c| self.boxes.is_empty() && c.values.len() == old_len)
+            .map(|c| (c.subst.clone(), &c.values, Vec::with_capacity(old_len)));
         let keys = match &self.keys {
             Keys::Flat(flat) => {
                 let mut out = Vec::with_capacity(flat.len());
                 if a > 0 {
-                    for k in flat.chunks_exact(a) {
+                    for (idx, k) in flat.chunks_exact(a).enumerate() {
                         if tests.iter().all(|(p, set)| set.contains(&k[*p])) {
                             out.extend_from_slice(k);
+                            if let Some((_, src, dst)) = kept_vals.as_mut() {
+                                dst.push(src[idx]);
+                            }
                         }
                     }
                 }
@@ -454,14 +662,19 @@ impl KeySet {
             }
             Keys::Packed(packing, keys) => {
                 let mut kept: Vec<u128> = Vec::with_capacity(keys.len());
-                kept.extend(keys.iter().copied().filter(|k| {
-                    let k = packing.key(*k);
-                    tests.iter().all(|(p, set)| set.contains(&k[*p]))
-                }));
+                for (idx, &raw) in keys.iter().enumerate() {
+                    let k = packing.key(raw);
+                    if tests.iter().all(|(p, set)| set.contains(&k[*p])) {
+                        kept.push(raw);
+                        if let Some((_, src, dst)) = kept_vals.as_mut() {
+                            dst.push(src[idx]);
+                        }
+                    }
+                }
                 Keys::Packed(packing.clone(), trimmed(kept))
             }
         };
-        let boxes = self
+        let boxes: Vec<Arc<DenseBox>> = self
             .boxes
             .iter()
             .filter_map(|b| {
@@ -472,7 +685,16 @@ impl KeySet {
                 (!sets.iter().any(Vec::is_empty)).then(|| Arc::new(DenseBox { sets, line: b.line }))
             })
             .collect();
-        KeySet { arity: a, keys: settle(a, keys), boxes }
+        let carried = kept_vals.and_then(|(subst, src, dst)| {
+            if !boxes.is_empty() || dst.is_empty() {
+                None
+            } else if dst.len() == src.len() {
+                Some(CarriedValues { subst, values: (*src).clone() })
+            } else {
+                Some(CarriedValues { subst, values: Arc::from(dst) })
+            }
+        });
+        KeySet { arity: a, keys: settle(a, keys), boxes, carried }
     }
 
     /// The listed addresses of this set that `other` does not list.
@@ -485,12 +707,16 @@ impl KeySet {
             }
             None => Keys::Flat(flat_difference(a, &as_flat(&self.keys), &as_flat(&other.keys))),
         };
-        KeySet { arity: a, keys: settle(a, keys), boxes: Vec::new() }
+        KeySet { arity: a, keys: settle(a, keys), boxes: Vec::new(), carried: None }
     }
 
     /// Adds the listed addresses of a set that lists none of this one's
     /// (in place: see `union`).
     pub(crate) fn absorb(&mut self, disjoint: &KeySet) {
+        if disjoint.is_empty() {
+            return;
+        }
+        self.carried = None;
         let a = self.arity;
         let own = std::mem::take(&mut self.keys);
         self.keys = match common_packing(a, &own, &disjoint.keys) {
@@ -513,6 +739,12 @@ impl KeySet {
             return None;
         }
         let a = self.arity;
+        let src_carried = match (&self.carried, &other.carried) {
+            (Some(c), _) if c.values.len() == self.len() => Some((true, c)),
+            (_, Some(c)) if c.values.len() == other.len() => Some((false, c)),
+            _ => None,
+        };
+        let mut out_vals = src_carried.map(|_| Vec::new());
         let keys = match common_packing(a, &self.keys, &other.keys) {
             Some(p) => {
                 let (x, y) = (as_packed(a, &self.keys, &p), as_packed(a, &other.keys, &p));
@@ -524,6 +756,9 @@ impl KeySet {
                         Ordering::Greater => j += 1,
                         Ordering::Equal => {
                             out.push(x[i]);
+                            if let (Some((from_self, c)), Some(dst)) = (src_carried, out_vals.as_mut()) {
+                                dst.push(c.values[if from_self { i } else { j }]);
+                            }
                             i += 1;
                             j += 1;
                         }
@@ -541,6 +776,9 @@ impl KeySet {
                         Ordering::Greater => j += a,
                         Ordering::Equal => {
                             out.extend_from_slice(&x[i..i + a]);
+                            if let (Some((from_self, c)), Some(dst)) = (src_carried, out_vals.as_mut()) {
+                                dst.push(c.values[if from_self { i / a } else { j / a }]);
+                            }
                             i += a;
                             j += a;
                         }
@@ -549,7 +787,14 @@ impl KeySet {
                 Keys::Flat(out)
             }
         };
-        Some(KeySet { arity: a, keys: settle(a, keys), boxes: Vec::new() })
+        let carried = match (src_carried, out_vals) {
+            (Some((_, c)), Some(vals)) if !vals.is_empty() => {
+                let values = if vals.len() == c.values.len() { c.values.clone() } else { Arc::from(vals) };
+                Some(CarriedValues { subst: c.subst.clone(), values })
+            }
+            _ => None,
+        };
+        Some(KeySet { arity: a, keys: settle(a, keys), boxes: Vec::new(), carried })
     }
 
     /// The addresses of all the sets: the smallest are merged first, so a
@@ -591,7 +836,37 @@ impl KeySet {
         // to it.)
         let in_place = |x: usize, y: usize| x.min(y).saturating_mul(4) <= x.max(y) || x.max(y) >= IN_PLACE;
         let (x, y) = (self.keys, other.keys);
+        let (cx, cy) = (self.carried, other.carried);
         let (nx, ny) = (count(a, &x), count(a, &y));
+        if boxes.is_empty() && nx > 0 && ny > 0 {
+            if let (Some(cx), Some(cy)) = (&cx, &cy) {
+                if cx.subst == cy.subst && cx.values.len() == nx && cy.values.len() == ny {
+                    if let Some(p) = common_packing(a, &x, &y) {
+                        let (px, py) = (as_packed(a, &x, &p), as_packed(a, &y, &p));
+                        if px[..].eq(&py[..]) {
+                            let keys = into_packed(a, x, &p);
+                            return KeySet {
+                                arity: a,
+                                keys: settle(a, Keys::Packed(p, keys)),
+                                boxes,
+                                carried: Some(cx.clone()),
+                            };
+                        }
+                    } else {
+                        let (fx, fy) = (as_flat(&x), as_flat(&y));
+                        if fx[..].eq(&fy[..]) {
+                            let keys = into_flat(x);
+                            return KeySet {
+                                arity: a,
+                                keys: settle(a, Keys::Flat(keys)),
+                                boxes,
+                                carried: Some(cx.clone()),
+                            };
+                        }
+                    }
+                }
+            }
+        }
         let keys = if nx == 0 {
             y
         } else if ny == 0 {
@@ -648,7 +923,7 @@ impl KeySet {
                 }
             }
         };
-        let mut out = KeySet { arity: a, keys: settle(a, keys), boxes };
+        let mut out = KeySet { arity: a, keys: settle(a, keys), boxes, carried: None };
         // A box's cells are not listed as well.
         if !out.boxes.is_empty() {
             let boxes = out.boxes.clone();
@@ -994,6 +1269,106 @@ fn merge_sorted(a: Vec<u128>, b: Vec<u128>) -> Vec<u128> {
     out.extend_from_slice(&a[i..]);
     out.extend_from_slice(&b[j..]);
     out
+}
+
+fn merge_sorted_columns(
+    (ak, av): (Vec<u128>, Vec<f64>),
+    (bk, bv): (Vec<u128>, Vec<f64>),
+) -> (Vec<u128>, Vec<f64>) {
+    let total = ak.len() + bk.len();
+    let mut ok = Vec::with_capacity(total);
+    let mut ov = Vec::with_capacity(total);
+    let (mut i, mut j) = (0, 0);
+    while i < ak.len() && j < bk.len() {
+        if ak[i] <= bk[j] {
+            ok.push(ak[i]);
+            ov.push(av[i]);
+            i += 1;
+        } else {
+            ok.push(bk[j]);
+            ov.push(bv[j]);
+            j += 1;
+        }
+    }
+    ok.extend_from_slice(&ak[i..]);
+    ov.extend_from_slice(&av[i..]);
+    ok.extend_from_slice(&bk[j..]);
+    ov.extend_from_slice(&bv[j..]);
+    (ok, ov)
+}
+
+fn sort_dedup_values(arity: usize, mut flat: Vec<ElementId>, mut vals: Vec<f64>) -> (Keys, Vec<f64>) {
+    let n = flat.len() / arity;
+    let strictly_sorted =
+        (1..n).all(|i| key_cmp(&flat[(i - 1) * arity..i * arity], &flat[i * arity..(i + 1) * arity]) == Ordering::Less);
+    if strictly_sorted {
+        return (settle(arity, Keys::Flat(flat)), vals);
+    }
+    if arity <= 4 {
+        let mut pairs: Vec<(u128, f64)> = flat
+            .chunks_exact(arity)
+            .zip(vals.iter().copied())
+            .map(|(k, v)| (k.iter().enumerate().fold(0u128, |acc, (p, &e)| acc | (u128::from(e) << (32 * p))), v))
+            .collect();
+        pairs.sort_unstable_by_key(|p| p.0);
+        pairs.dedup_by_key(|p| p.0);
+        flat.clear();
+        vals.clear();
+        for (k, v) in pairs {
+            for p in 0..arity {
+                flat.push((k >> (32 * p)) as ElementId);
+            }
+            vals.push(v);
+        }
+        if flat.capacity() > flat.len() + flat.len() / 4 {
+            flat.shrink_to_fit();
+            vals.shrink_to_fit();
+        }
+        return (Keys::Flat(flat), vals);
+    }
+    if let Some(p) = Packing::fitting(&tops(arity, &flat)) {
+        let mut pairs: Vec<(u128, f64)> =
+            flat.chunks_exact(arity).zip(vals.iter().copied()).map(|(k, v)| (p.pack(k).0, v)).collect();
+        drop(flat);
+        pairs.sort_unstable_by_key(|x| x.0);
+        pairs.dedup_by_key(|x| x.0);
+        vals.clear();
+        let keys = if packs(arity) && pairs.len() >= PACK_FROM {
+            let mut packed = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                packed.push(k);
+                vals.push(v);
+            }
+            Keys::Packed(Arc::new(p), packed)
+        } else {
+            let mut unpacked = Vec::with_capacity(pairs.len() * arity);
+            for (k, v) in pairs {
+                p.unpack(k, &mut unpacked);
+                vals.push(v);
+            }
+            Keys::Flat(unpacked)
+        };
+        if vals.capacity() > vals.len() + vals.len() / 4 {
+            vals.shrink_to_fit();
+        }
+        return (keys, vals);
+    }
+    let mut idx: Vec<u32> = (0..n as u32).collect();
+    idx.sort_unstable_by(|&a, &b| {
+        let (a, b) = (a as usize, b as usize);
+        key_cmp(&flat[a * arity..(a + 1) * arity], &flat[b * arity..(b + 1) * arity])
+    });
+    let mut out: Vec<ElementId> = Vec::with_capacity(flat.len());
+    let mut out_vals: Vec<f64> = Vec::with_capacity(vals.len());
+    for i in idx {
+        let k = &flat[i as usize * arity..(i as usize + 1) * arity];
+        if out.len() >= arity && &out[out.len() - arity..] == k {
+            continue;
+        }
+        out.extend_from_slice(k);
+        out_vals.push(vals[i as usize]);
+    }
+    (Keys::Flat(out), out_vals)
 }
 
 /// Flat addresses in the store's order, each once: flat, or packed when

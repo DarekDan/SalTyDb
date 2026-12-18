@@ -104,8 +104,16 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
     - Account-leading sparse roll-forward (`[Acc, Period, Bm]`, 2,000 accounts × 1,000 periods, 20% active): **7,422.16 ms → 183.84 ms** (**40.4× faster**)
     - `stock_carried_forward_through_a_total_of_another_cube` (`[Material, Plant, Month, StockM]`, opening of all 36 months cold): **2,112.96 ms → 354.25 ms** (**5.96× faster**)
 
-- [ ] **13. Value-carrying columnar scans in rule kernels**
-  - **Files:** `crates/saltydb-core/src/rules/kernel.rs`
-  - **Problem:** Rule kernels collect non-zero candidate keys from `Support` scans and then re-probe `StoreCursor` (~52 ns/lookup) per cell to read stored leaf values that the scan already visited.
-  - **Fix:** Carry `(packed_key, f64)` pairs directly from single-source / direct stored region scans into kernel evaluation when applicable, bypassing redundant cursor probes.
-  - **Metrics:** _Pending_
+- [x] **13. Value-carrying columnar scans in rule kernels**
+  - **Files:** `crates/saltydb-core/src/rules/keyset.rs`, `crates/saltydb-core/src/rules/sparsity/stored.rs`, `crates/saltydb-core/src/rules/sparsity/expand.rs`, `crates/saltydb-core/src/rules/sparsity/support.rs`, `crates/saltydb-core/src/rules/compile.rs`, `crates/saltydb-core/src/rules/kernel.rs`, `crates/saltydb-core/src/rules/consolidate.rs`
+  - **Problem:** Rule kernels collect non-zero candidate keys from `Support` scans (discarding the `f64` values already decoded by `scan_task` / `for_each_number_in`), re-sort 1-to-1 measure-substituted key sets, and then re-probe `StoreView::get_number_near` (~52 ns/lookup) via a pointer-keyed `FxHashMap<usize, ReadCursor>` per cell to read stored leaf values that the scan already visited.
+  - **Fix:** Retained columnar `(keys, values)` arrays in `stored_keys_scan` and `open_keys`, carried aligned `Arc<[f64]>` payloads (`CarriedValues`) across 1-to-1 `Gen::Same` expansions (fast-pathing constant-position replacement for both flat and packed `KeySet`s without unpacking or re-sorting, and deduplicating repeated `Gen::Same` branches in `Support::Gen`), passed carried values directly into `Kernel::leaf_with_carried` at `depth == 0`, and replaced `RefCell<FxHashMap<usize, ReadCursor>>` with pre-indexed flat `Vec<ReadCursor>` slots (`CellRef::cursor` / `Compiled::cursor_slots`).
+  - **Metrics:**
+    - `planning_workloads` (960,922 stored `Units` cells across 2,000 products × 24 periods × 50 entities):
+      - `W5b` attribute-scaled units (`['Units'] * ATTRN(...)`): **97.47 ms → 67.60 ms** (**1.44× faster**, 0 store re-probes/cell)
+      - `W7a` data condition (`IF(['Units'] > 50, ['Units'], 0)`): **88.83 ms → 60.59 ms** (**1.47× faster**, 2 store re-probes/cell → 0)
+      - `W2` FX through attribute rate lookup (`['Amount'] * DB('Rates', ...)`): **80.56 ms → 65.08 ms** (**1.24× faster**)
+      - `W7b` attribute condition (`IF(ATTRS(...) @= 'A', ['Units'] * 2, ['Units'])`): **117.15 ms → 106.36 ms** (**1.10× faster**)
+    - `large_rule_consolidation` / `rule_consolidation_by_arity` (`['Revenue'] = ['Units'] * ['Price']`, 1M cells):
+      - 3D cold first read: **72.11 ms → 58.13 ms** (**1.24× faster**; `ns_expand` **25.91 ms → 4.18 ms**, **6.2× faster**)
+      - Single-thread (`SALTYDB_ONE_THREAD=1`) 6D kernel + scan (998,047 leaves): **321.35 ms → 233.21 ms** (**1.38× faster**, kernel eval **292 ns/leaf → 198 ns/leaf**)
