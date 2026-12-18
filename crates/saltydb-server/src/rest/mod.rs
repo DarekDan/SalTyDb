@@ -533,11 +533,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
                     }
                     let dims = model.cube_dimensions(c)?;
                     // Data reservations (administrators write anyway, as on the reference server).
-                    if model.reservation_mode(c.name()) != saltydb_core::reservation::Mode::Off {
+                    if let Some(checker) = model.reservation_checker(c.name(), &dims, &p.user) {
                         for cell in cells {
-                            let names: Vec<&str> =
-                                dims.iter().zip(&cell.coords).map(|(d, &e)| d.element_name(e)).collect();
-                            match model.reservation_conflict(c.name(), &p.user, &names) {
+                            match checker.conflict(&cell.coords) {
                                 Some("238") => {
                                     return Err(denied(
                                         "238",

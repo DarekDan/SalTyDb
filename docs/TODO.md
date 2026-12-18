@@ -24,11 +24,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
     - `GET Cellsets('id')/Cells?$filter=Value gt 500&$top=100` (50,000 cells): **43.84 ms → 3.41 ms** (**12.9× faster**)
     - `GET Cellsets('id')/Cells?$filter=Value ne null&$orderby=Value desc&$top=50` (50,000 cells): **80.99 ms → 4.48 ms** (**18.1× faster**)
 
-- [ ] **3. Hoist Data Reservation resolution & precompute covered `ElementId` sets per bulk cell write**
+- [x] **3. Hoist Data Reservation resolution & precompute covered `ElementId` sets per bulk cell write**
   - **Files:** `crates/saltydb-server/src/rest/mod.rs`, `crates/saltydb-core/src/reservation.rs`
   - **Problem:** `check_ops` calls `model.reservation_conflict` per cell in `Op::WriteCells` / `Op::SandboxWrite`, repeating `}CubeProperties` lookups (`reservation_mode`), `cube_dimensions` `Vec<Arc<Dimension>>` allocations, `ElementId -> &str` slice allocations, and `&str -> ElementId` hash lookups + ancestor walks per cell.
-  - **Fix:** Build a per-cube `ReservationChecker` once per write batch (returning `None` in `O(1)` when reservations are off or empty for that cube) with pre-resolved `ElementId` coverage bitsets/sets per dimension so per-cell checking is zero-allocation `ElementId` indexing.
-  - **Metrics:** _Pending_
+  - **Fix:** Added `Model::reservation_checker` returning `Option<ReservationChecker>` once per write batch (returning `None` in `O(1)` when reservations are off or empty in `Allowed` mode) with pre-resolved `ElementId` exact/subtree matchers per dimension so per-cell validation is zero-allocation `ElementId` membership checking.
+  - **Metrics:**
+    - Bulk HTTP `PATCH` of 4,800 cells as non-admin user on cube with 25 active Data Reservations (including consolidated subtrees): **39.76 ms → 4.54 ms** (**8.8× faster**; and **917.95 ms → 4.54 ms**, **202× faster** combined with Finding #1)
 
 - [ ] **4. Eliminate per-cell `Model` cloning & cube-cache bypass in TI Process `CellGet*` / `CellPut*`**
   - **Files:** `crates/saltydb-ti/src/run/effects.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`

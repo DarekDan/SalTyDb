@@ -150,4 +150,123 @@ impl Model {
             _ => None,
         }
     }
+
+    /// Pre-resolves the cube's active data reservations for `user` so a batch
+    /// of cell writes can be checked by `ElementId` without per-cell control
+    /// cube reads, dimension lookups, or string hashing. Returns `None` when
+    /// `DATARESERVATIONMODE` is `Off` (or `Allowed` with no other user's
+    /// reservations).
+    pub fn reservation_checker(&self, cube: &str, dims: &[Arc<Dimension>], user: &str) -> Option<ReservationChecker> {
+        let mode = self.reservation_mode(cube);
+        if mode == Mode::Off {
+            return None;
+        }
+        let user_key = NameKey::new(user);
+        let mut entries = Vec::new();
+        for r in self.reservations(cube) {
+            let own = NameKey::new(&r.user) == user_key;
+            if mode == Mode::Allowed && own {
+                continue;
+            }
+            if mode == Mode::RequiredShared && !own {
+                continue;
+            }
+            if r.address.len() != dims.len() {
+                continue;
+            }
+            let mut matchers = Vec::with_capacity(dims.len());
+            let mut valid = true;
+            for (a, d) in r.address.iter().zip(dims) {
+                if a.is_empty() {
+                    matchers.push(DimCover::Any);
+                    continue;
+                }
+                if let Some(h) = d.default_hierarchy() {
+                    if let Ok(id) = d.lookup_in(h, a) {
+                        if h.children(id).is_empty() {
+                            matchers.push(DimCover::Exact(id));
+                        } else {
+                            let mut set = rustc_hash::FxHashSet::default();
+                            let mut stack = vec![id];
+                            while let Some(cur) = stack.pop() {
+                                if set.insert(cur) {
+                                    for &(child, _) in h.children(cur) {
+                                        stack.push(child);
+                                    }
+                                }
+                            }
+                            matchers.push(DimCover::Subtree(set));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(id) = d.other_leaf(a) {
+                    matchers.push(DimCover::Exact(id));
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                entries.push((own, matchers));
+            }
+        }
+        if mode == Mode::Allowed && entries.is_empty() {
+            return None;
+        }
+        Some(ReservationChecker { mode, entries })
+    }
+}
+
+enum DimCover {
+    Any,
+    Exact(ElementId),
+    Subtree(rustc_hash::FxHashSet<ElementId>),
+}
+
+impl DimCover {
+    #[inline]
+    fn covers(&self, id: ElementId) -> bool {
+        match self {
+            DimCover::Any => true,
+            DimCover::Exact(e) => *e == id,
+            DimCover::Subtree(s) => s.contains(&id),
+        }
+    }
+}
+
+/// Pre-resolved data reservation checker for a batch of cell writes on one cube.
+pub struct ReservationChecker {
+    mode: Mode,
+    entries: Vec<(bool, Vec<DimCover>)>,
+}
+
+impl ReservationChecker {
+    #[inline]
+    pub fn conflict(&self, coords: &[ElementId]) -> Option<&'static str> {
+        let mut own = false;
+        let mut other = false;
+        for (is_own, matchers) in &self.entries {
+            if matchers.len() == coords.len() && matchers.iter().zip(coords).all(|(m, &c)| m.covers(c)) {
+                if *is_own {
+                    own = true;
+                } else {
+                    other = true;
+                }
+                if (self.mode == Mode::Allowed && other)
+                    || (self.mode == Mode::RequiredShared && own)
+                    || (own && other)
+                {
+                    break;
+                }
+            }
+        }
+        match self.mode {
+            Mode::Off => None,
+            Mode::Allowed => other.then_some("239"),
+            Mode::Required | Mode::RequiredShared if !own => Some("238"),
+            Mode::Required if other => Some("239"),
+            _ => None,
+        }
+    }
 }
