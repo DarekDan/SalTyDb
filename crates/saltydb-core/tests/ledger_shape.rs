@@ -8,6 +8,8 @@
 //! columns (its answer is `data/harbor_ledger.tsv`); with it, its columns
 //! come and go from run to run.
 
+use saltydb_core::compat::NAME_PREFIX;
+
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
@@ -537,7 +539,7 @@ fn a_cube_named_tuple_of_members_that_look_up_and_decide() {
     // The sum of a subset, its sign by an attribute of the line: the line
     // of the row where the tuple names none, the tuple's where it does.
     let q = format!(
-        "WITH MEMBER [Tide].[Tide].[Locks] AS Sum({{Tm1SubsetToSet([Tide].[Tide], \"Current Lock\", \"public\")}}), SOLVE_ORDER=6
+        "WITH MEMBER [Tide].[Tide].[Locks] AS Sum({{{NAME_PREFIX}SubsetToSet([Tide].[Tide], \"Current Lock\", \"public\")}}), SOLVE_ORDER=6
          MEMBER [Tide].[Tide].[Signed] AS CASE WHEN [TALLY].[TALLY].CurrentMember.Properties(\"Favour\") = \"1\" THEN [Tide].[Tide].[Locks] ELSE ([Tide].[Tide].[Locks]) * -1 END, SOLVE_ORDER=6
          MEMBER [Watch].[Watch].[Seen] AS [Harbor Ledger].([Tide].[Tide].[Signed], [Watch].[Watch].[All Watches^Yr A]), SOLVE_ORDER=7
          MEMBER [Watch].[Watch].[Seen At Parts] AS [Harbor Ledger].([Tide].[Tide].[Signed], [Watch].[Watch].[All Watches^Yr A], [Tally].[Tally].[Parts]), SOLVE_ORDER=7

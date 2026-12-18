@@ -87,6 +87,10 @@ pub struct Model {
     /// The log is being replayed: what it holds was valid when it was
     /// written, whatever the settings say now.
     pub(crate) replaying: bool,
+    /// The most changed cells one user's sandboxes hold together (the
+    /// database's `DatabaseConfig::max_sandbox_cells_per_user`, set when it
+    /// publishes a model); 0: no limit.
+    pub(crate) sandbox_cells_per_user: usize,
 }
 
 impl Model {

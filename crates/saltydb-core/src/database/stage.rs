@@ -175,6 +175,13 @@ pub(super) fn stage(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache
         | Op::AssignShard { .. }
         | Op::WriteCells { .. }
         | Op::IncrementCells { .. } => stage_objects(model, op, effects, cache_limit, now),
+        // (Worked out on the model as it is here: see `publish_ops`.)
+        Op::PublishSandbox { owner, name, at_revision } => {
+            for op in publish_ops(model, owner, name, *at_revision)?.0 {
+                stage(model, &op, effects, cache_limit, now)?;
+            }
+            Ok(())
+        }
         // (Its addresses followed onto the model as it is here.)
         Op::Addressed { .. } => match super::transaction::followed_on(model, op) {
             Some(op) => stage(model, &op, effects, cache_limit, now),
@@ -779,25 +786,98 @@ fn stage_security(model: &mut Model, op: &Op, effects: &mut Vec<Effect>, cache_l
     Ok(())
 }
 
-/// Checks a write into a sandbox against a model; the cube's name as the
-/// model has it.
+/// Checks a write into a sandbox against a model: the cube, and the cells
+/// as they are kept.
 pub(super) fn check_sandbox_write(
     model: &Model,
     owner: &str,
     name: &str,
     cube: &str,
     cells: &[CellWrite],
-) -> Result<String> {
+) -> Result<(Arc<Cube>, Writes)> {
     let c = model.cube(cube)?;
     if c.attribute_dimension().is_some() || c.name().starts_with('}') {
         return Err(Error::invalid("a sandbox holds changes to data cubes only"));
     }
     // What the base data would refuse, the sandbox refuses.
-    validate_writes(model, cube, cells, false)?;
+    let checked = validate_writes(model, cube, cells, false)?;
     if !model.sandboxes.contains_key(&(NameKey::new(owner), NameKey::new(name))) {
         return Err(Error::not_found("Sandbox", name.to_string()));
     }
-    Ok(c.name().to_string())
+    Ok(checked)
+}
+
+/// What publishing sandbox `name` of `owner` comes to on `model` (see
+/// [`Op::PublishSandbox`]): a `WriteCells` per cube of its changes that
+/// still have a place, without the cells a rule calculates, and the
+/// `DiscardSandbox` that empties it; with, per cube that had cells left
+/// out for a rule, a line that says so. Every cell is judged on `model`
+/// as it is before any of the writes: a cell the publish writes does not
+/// change whether a rule calculates another it publishes.
+///
+/// Only a rule's cells are left out: a locked cell, a cell that has become
+/// a total, a value the cell cannot take still refuse the publish whole,
+/// when the writes are staged (a lock before a rule, as for a write).
+///
+/// (A merge into another sandbox leaves the same cells out: its writes
+/// into the other sandbox are these writes.)
+pub fn publish_ops(model: &Model, owner: &str, name: &str, at_revision: Option<u64>) -> Result<(Vec<Op>, Vec<String>)> {
+    #[cfg(test)]
+    super::transaction::PUBLISHES_WORKED_OUT.with(|n| n.set(n.get() + 1));
+    let s = model
+        .sandboxes
+        .get(&(NameKey::new(owner), NameKey::new(name)))
+        .ok_or_else(|| Error::not_found("Sandbox", name.to_string()))?;
+    if at_revision.is_some_and(|at| at != s.revision()) {
+        return Err(Error::invalid(format!("sandbox '{name}' was changed while it was published")));
+    }
+    let mut ops = Vec::new();
+    let mut left_out = Vec::new();
+    for (cube, cells) in s.current_changes(model) {
+        let (kept, ruled, first) = leave_out_ruled(model, &cube, cells)?;
+        if let Some(first) = first {
+            left_out.push(format!(
+                "{ruled} cells of '{cube}' of sandbox '{name}' of '{owner}', published: a rule calculates them, the first {first}"
+            ));
+        }
+        if !kept.is_empty() {
+            ops.push(Op::WriteCells { cube, cells: kept });
+        }
+    }
+    ops.push(Op::DiscardSandbox { owner: owner.to_string(), name: name.to_string(), at_revision });
+    Ok((ops, left_out))
+}
+
+/// `cells` of `cube` without those a rule of the cube calculates on
+/// `model` (leaf cells: a total is left to the write to refuse), how many
+/// those are and where the first is. A lock on any of them refuses them
+/// all first, as it refuses a write.
+fn leave_out_ruled(
+    model: &Model,
+    cube: &str,
+    cells: Vec<CellWrite>,
+) -> Result<(Vec<CellWrite>, usize, Option<String>)> {
+    let c = model.cube(cube)?.clone();
+    let dims = model.cube_dims(&c)?;
+    if model.has_locks() {
+        check_cell_locks(model, &c, &dims, &cells)?;
+    }
+    let compiled = model.compiled_rules(&c);
+    let Some(rules) = compiled.as_deref().and_then(|r| r.as_ref().ok()) else { return Ok((cells, 0, None)) };
+    let (mut kept, mut ruled, mut first) = (Vec::with_capacity(cells.len()), 0, None);
+    for cell in cells {
+        let leaf = !matches!(Cube::classify(&dims, &cell.coords), CellKind::ConsolidatedNumeric);
+        if leaf && crate::rules::applies(model, &c, rules, &dims, &cell.coords)? {
+            ruled += 1;
+            first.get_or_insert_with(|| {
+                let names: Vec<&str> = dims.iter().zip(&cell.coords).map(|(d, &e)| d.element_name(e)).collect();
+                format!("({})", names.join(", "))
+            });
+        } else {
+            kept.push(cell);
+        }
+    }
+    Ok((kept, ruled, first))
 }
 
 /// Whether staging an operation copies what was written into a sandbox
@@ -809,6 +889,7 @@ pub(super) fn copies_sandbox_contents(op: &Op) -> bool {
         op,
         Op::SandboxWrite { .. }
             | Op::DiscardSandbox { .. }
+            | Op::PublishSandbox { .. }
             | Op::ShareSandbox { .. }
             | Op::CopySandbox { .. }
             | Op::DeleteCube { .. }
@@ -864,11 +945,16 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                 .ok_or_else(|| Error::not_found("Sandbox", name.clone()))?;
         }
         Op::SandboxWrite { owner, name, cube, cells } => {
-            let cube = check_sandbox_write(model, owner, name, cube, cells)?;
-            let s = Arc::make_mut(&mut model.sandboxes)
-                .get_mut(&(NameKey::new(owner), NameKey::new(name)))
-                .expect("checked above");
-            Arc::make_mut(s).write_staged(&cube, cells.clone());
+            let (cube, writes) = check_sandbox_write(model, owner, name, cube, cells)?;
+            let key = (NameKey::new(owner), NameKey::new(name));
+            let target = &model.sandboxes[&key];
+            let held = crate::sandbox::held_cells(model, owner);
+            let adding = target.new_cells(cube.name(), &writes, crate::sandbox::room(model, held));
+            crate::sandbox::check_share(model, owner, held, adding)?;
+            // (Taken out while it is written: the model is read meanwhile.)
+            let mut s = std::mem::take(Arc::make_mut(&mut model.sandboxes).get_mut(&key).expect("checked above"));
+            Arc::make_mut(&mut s).write(model, &cube, &writes);
+            Arc::make_mut(&mut model.sandboxes)[&key] = s;
         }
         Op::DiscardSandbox { owner, name, at_revision } => {
             let s = Arc::make_mut(&mut model.sandboxes)
@@ -908,6 +994,8 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
                     crate::sandbox::MAX_SANDBOXES_PER_USER
                 )));
             }
+            let held = crate::sandbox::held_cells(model, to_owner);
+            crate::sandbox::check_share(model, to_owner, held, source.changed_cells())?;
             Arc::make_mut(&mut model.sandboxes).insert(key, Arc::new(source.copy_for(to_owner, to_name)));
         }
         Op::CreatePrivateView { user, cube, view } => {
@@ -1854,23 +1942,6 @@ pub(super) struct LastWrite {
 /// transaction or a sandbox).
 pub(crate) fn scratch_generation() -> u64 {
     SCRATCH_GENERATION.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Applies the cells of a sandbox that still fit the cube to an overlay
-/// over it. A cell that no longer fits (its element is gone, a rule now
-/// calculates it) is left out.
-pub(crate) fn apply_valid_writes(model: &Model, base: &Cube, overlay: &Cube, cells: &[CellWrite]) {
-    let now = now_ms();
-    match validate_writes(model, base.name(), cells, false) {
-        Ok((_, writes)) => overlay.apply_writes(&writes, now),
-        Err(_) => {
-            for cell in cells {
-                if let Ok((_, writes)) = validate_writes(model, base.name(), std::slice::from_ref(cell), false) {
-                    overlay.apply_writes(&writes, now);
-                }
-            }
-        }
-    }
 }
 
 /// Validates cell writes (`add`: increments, which numeric leaf cells take).

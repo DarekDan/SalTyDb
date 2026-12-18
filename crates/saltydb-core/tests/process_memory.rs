@@ -2,6 +2,8 @@
 //! run with `--ignored --nocapture`). In a file of its own: it counts every
 //! allocation of the test binary.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::config::{DatabaseConfig, SyncMode};
 use saltydb_core::ops::Op;
 use saltydb_core::Database;
@@ -170,7 +172,7 @@ fn memory_of_data_sources() {
     let mut p = ti::Process::new("Export");
     p.prolog = "ViewCreate('Grid', 'all'); ViewExtractSkipZeroesSet('Grid', 'all', 1); n = 0; t = 0;".into();
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("Grid".into())),
             ("view".into(), SourceValue::Text("all".into())),
@@ -371,7 +373,7 @@ fn memory_of_zero_out_and_rule_extract() {
     let mut p = ti::Process::new("Export");
     p.prolog = "ViewCreate('Ruled', 'all'); n = 0; t = 0;".into();
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("Ruled".into())),
             ("view".into(), SourceValue::Text("all".into())),
@@ -793,10 +795,14 @@ fn memory_of_totals_over_every_rule_leaf() {
         ),
     }])
     .unwrap();
-    let q = saltydb_core::mdx::parse_query(
-        "SELECT {TM1SUBSETALL([Draft].[Draft])} ON 0, {TM1SUBSETALL([Season].[Season])} ON 1 FROM [Ledger] \
-         WHERE ([Unit].[Unit].[All Units], [Line].[Line].[Net], [Coin].[Coin].[Common])",
-    )
+    let q = saltydb_core::mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "SUBSETALL([Draft].[Draft])} ON 0, {",
+        name_prefix!(),
+        "SUBSETALL([Season].[Season])} ON 1 FROM [Ledger] \
+         WHERE ([Unit].[Unit].[All Units], [Line].[Line].[Net], [Coin].[Coin].[Common])"
+    ))
     .unwrap();
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
@@ -1315,4 +1321,88 @@ fn memory_of_large_writes_logged_and_spilled() {
         assert_eq!(db.model().cube("Grid").unwrap().stored_cells().0 as usize, n);
     }
     saltydb_core::database::set_spill_cells(1 << 20);
+}
+
+/// What a sandbox of a million changed cells holds, per cell: once the
+/// cells are written (in writes of 65,536, as a client sends them), and
+/// once a read through the sandbox has made its overlay (memory audit 15).
+#[test]
+#[ignore = "memory measurement"]
+fn memory_per_sandbox_cell() {
+    let _one = MEASURING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    use saltydb_core::{CellValue, CellWrite, ElementType};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = DatabaseConfig::in_dir("T", dir.path());
+    c.storage.sync_mode = SyncMode::Never;
+    let db = Database::open(c).unwrap();
+    let side = 100u32;
+    let mut ops = Vec::new();
+    for name in ["Berth", "Shift", "Crane"] {
+        ops.push(Op::CreateDimension { name: name.into() });
+        for i in 0..side {
+            ops.push(Op::AddElement {
+                dimension: name.into(),
+                hierarchy: String::new(),
+                name: format!("{name} {i}"),
+                element_type: ElementType::Numeric,
+            });
+        }
+    }
+    ops.push(Op::CreateCube { name: "Yard".into(), dimensions: vec!["Berth".into(), "Shift".into(), "Crane".into()] });
+    ops.push(Op::CreateSandbox { owner: "admin".into(), name: "Draft".into() });
+    db.execute(ops).unwrap();
+    let n = (side * side * side) as usize;
+    let start = LIVE.load(Ordering::Relaxed);
+    let mut batch = Vec::with_capacity(1 << 16);
+    let write = |batch: &mut Vec<CellWrite>| {
+        db.execute(vec![Op::SandboxWrite {
+            owner: "admin".into(),
+            name: "Draft".into(),
+            cube: "Yard".into(),
+            cells: std::mem::take(batch),
+        }])
+        .unwrap();
+    };
+    for a in 0..side {
+        for b in 0..side {
+            for c in 0..side {
+                batch.push(CellWrite { coords: vec![a, b, c], value: CellValue::Number(f64::from(a + b + c)) });
+                if batch.len() == 1 << 16 {
+                    write(&mut batch);
+                }
+            }
+        }
+    }
+    write(&mut batch);
+    let written = LIVE.load(Ordering::Relaxed) - start;
+    let model = db.model();
+    let view = model.sandbox("admin", "Draft").unwrap().view(&model);
+    let cube = view.cube("Yard").unwrap();
+    assert_eq!(view.read_cell(cube, &[3, 4, 5]).unwrap().as_number(), Some(12.0));
+    let read = LIVE.load(Ordering::Relaxed) - start;
+    println!(
+        "a sandbox of {n} cells: {:.1} B a cell written, {:.1} B a cell once read through",
+        written as f64 / n as f64,
+        read as f64 / n as f64
+    );
+    assert_eq!(model.sandbox("admin", "Draft").unwrap().changed_cells(), n);
+    // What a model change costs the sandbox: an element added (its cells
+    // checked again), and a rule that takes one of them.
+    let at = std::time::Instant::now();
+    db.execute(vec![Op::AddElement {
+        dimension: "Crane".into(),
+        hierarchy: String::new(),
+        name: "Crane new".into(),
+        element_type: ElementType::Numeric,
+    }])
+    .unwrap();
+    let added = at.elapsed();
+    let at = std::time::Instant::now();
+    db.execute(vec![Op::SetRules {
+        cube: "Yard".into(),
+        rules: Some("['Crane 0', 'Shift 0', 'Berth 0'] = N: 5;".into()),
+    }])
+    .unwrap();
+    println!("an element added: {added:?}; a rule set: {:?}", at.elapsed());
+    assert_eq!(db.model().sandbox("admin", "Draft").unwrap().changed_cells(), n - 1);
 }

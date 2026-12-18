@@ -4,7 +4,7 @@
 // the next time), so a run needs no one at the keyboard either way. The
 // three-node cluster is brought up when it is not there.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -64,13 +64,23 @@ export function removeCluster() {
 /// an unattended run cannot ask anyone to fetch.
 export function saveLogs(folder) {
   mkdirSync(folder, { recursive: true });
-  for (const n of ['a', 'b', 'c']) {
-    const logs = run('docker', ['logs', '--timestamps', `saltydb-cluster-node-${n}-1`], 120000);
-    writeFileSync(join(folder, `node-${n}.log`), `${logs.stdout ?? ''}${logs.stderr ?? ''}`);
-  }
+  for (const n of ['a', 'b', 'c']) capture('docker', ['logs', '--timestamps', `saltydb-cluster-node-${n}-1`], join(folder, `node-${n}.log`), 120000);
   const ps = run('docker', ['compose', '-f', compose, 'ps', '--all'], 60000);
   writeFileSync(join(folder, 'containers.txt'), `${ps.stdout ?? ''}${ps.stderr ?? ''}`);
   console.log(`the nodes' logs are in ${folder}`);
+}
+
+/// Writes what a program prints, both streams as they come, into `file`,
+/// however much it is: a node's log runs to many megabytes, and what is
+/// read into memory is cut off at one (the end of a run, where a failure
+/// is, went missing).
+export function capture(program, args, file, timeout = 60000) {
+  const fd = openSync(file, 'w');
+  try {
+    return spawnSync(program, args, { timeout, stdio: ['ignore', fd, fd] }).status;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /// The scripts' own options, taken out of the arguments: `--name` (there

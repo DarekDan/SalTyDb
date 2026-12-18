@@ -3,11 +3,12 @@
 //! (a function of a calculated member is called for every cell).
 
 macro_rules! functions {
-    ($($variant:ident = $name:literal,)*) => {
+    ($($variant:ident = $name:literal,)* ; $($wvariant:ident = $wname:path,)*) => {
         /// A function called as `Name(arguments)`.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Func {
             $($variant,)*
+            $($wvariant,)*
         }
 
         impl Func {
@@ -15,19 +16,21 @@ macro_rules! functions {
             fn of_lower(name: &str) -> Option<Func> {
                 Some(match name {
                     $($name => Func::$variant,)*
+                    $($wname => Func::$wvariant,)*
                     _ => return None,
                 })
             }
 
             /// Every function.
             pub fn all() -> impl Iterator<Item = Func> {
-                [$(Func::$variant,)*].into_iter()
+                [$(Func::$variant,)* $(Func::$wvariant,)*].into_iter()
             }
 
             /// Its name, in lower case.
             pub fn name(self) -> &'static str {
                 match self {
                     $(Func::$variant => $name,)*
+                    $(Func::$wvariant => $wname,)*
                 }
             }
         }
@@ -125,14 +128,6 @@ functions! {
     Subset = "subset",
     Sum = "sum",
     Tail = "tail",
-    Tm1drilldownmember = "tm1drilldownmember",
-    Tm1filterbylevel = "tm1filterbylevel",
-    Tm1filterbypattern = "tm1filterbypattern",
-    Tm1member = "tm1member",
-    Tm1sort = "tm1sort",
-    Tm1sortbyindex = "tm1sortbyindex",
-    Tm1subsetall = "tm1subsetall",
-    Tm1subsettoset = "tm1subsettoset",
     Toggledrillstate = "toggledrillstate",
     Topcount = "topcount",
     Toppercent = "toppercent",
@@ -147,6 +142,16 @@ functions! {
     Variance = "variance",
     Variancep = "variancep",
     Varp = "varp",
+    ;
+    // The reference server's extensions, whose names are in `compat`.
+    ExtDrilldownmember = crate::compat::DRILLDOWN_MEMBER,
+    ExtFilterbylevel = crate::compat::FILTER_BY_LEVEL,
+    ExtFilterbypattern = crate::compat::FILTER_BY_PATTERN,
+    ExtMember = crate::compat::MEMBER,
+    ExtSort = crate::compat::SORT,
+    ExtSortbyindex = crate::compat::SORT_BY_INDEX,
+    ExtSubsetall = crate::compat::SUBSET_ALL,
+    ExtSubsettoset = crate::compat::SUBSET_TO_SET,
 }
 
 impl Func {

@@ -9,6 +9,8 @@
 //! write the new figures: `SALTYDB_ACCEPT_COUNTERS=1 cargo test -p
 //! saltydb-core --test work_counters`.
 
+use saltydb_core::name_prefix;
+
 use std::collections::BTreeMap;
 
 use saltydb_core::config::SyncMode;
@@ -35,7 +37,22 @@ const COUNTERS: &[&str] = &[
     "kernel_rounds",
     "slices_computed",
     "closed_forms",
+    "rule_leaves_computed",
+    "rule_leaves_reused",
 ];
+
+/// Every rule leaf a consolidation works out is kept, whatever it took (by
+/// default leaves cheaper than `tuning::KEPT_LEAF_NANOS` are not: how many
+/// are kept would follow the machine), and every non-zero set is kept for
+/// the regions inside its own, whatever it took to list (by default sets
+/// listed in less than `tuning::WIDE_SET_MICROS` are not: a store group's
+/// set was found inside the product groups' one on a slow machine or build
+/// and listed again on a fast one). Each test sets them; they all set them
+/// alike.
+fn keep_every_leaf() {
+    saltydb_core::rules::tuning::KEPT_LEAF_NANOS.store(0, std::sync::atomic::Ordering::Relaxed);
+    saltydb_core::rules::tuning::WIDE_SET_MICROS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn kept_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/work_counters.json")
@@ -60,6 +77,8 @@ fn counters() -> BTreeMap<String, u64> {
         ("kernel_rounds", s.kernel_rounds),
         ("slices_computed", s.slices_computed),
         ("closed_forms", s.closed_forms),
+        ("rule_leaves_computed", s.rule_leaves_computed),
+        ("rule_leaves_reused", s.rule_leaves_reused),
     ]
     .into_iter()
     .collect();
@@ -147,6 +166,7 @@ fn grid_sum(r: &mdx::CellsetResult) -> f64 {
 /// cold for every unit at the last month, and every line at that month.
 #[test]
 fn a_balance_carried_forward() {
+    keep_every_leaf();
     const UNITS: usize = 20;
     const DESKS: usize = 40;
     const LINES: usize = 12;
@@ -229,10 +249,14 @@ fn a_balance_carried_forward() {
     // Carried at the last month: every month's net result (the first month
     // carries none in, and adds its own).
     let carried: Vec<f64> = (0..UNITS).map(|u| net[u].iter().sum()).collect();
-    let one_month = mdx::parse_query(
-        "SELECT {[Month].[Month].[m12]} ON 0, {TM1FILTERBYLEVEL({TM1SUBSETALL([Unit].[Unit])}, 0)} ON 1 \
-         FROM [Book] WHERE ([Desk].[Desk].[All Desks], [Line].[Line].[Carried])",
-    )
+    let one_month = mdx::parse_query(concat!(
+        "SELECT {[Month].[Month].[m12]} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Unit].[Unit])}, 0)} ON 1 \
+         FROM [Book] WHERE ([Desk].[Desk].[All Desks], [Line].[Line].[Carried])"
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &one_month, MdxOptions::default(), &AllowAll).unwrap();
@@ -243,11 +267,19 @@ fn a_balance_carried_forward() {
     // Cold again: every line of every unit at the last month.
     db.execute(vec![Op::SetRules { cube: "Book".into(), rules: None }]).unwrap();
     db.execute(vec![Op::SetRules { cube: "Book".into(), rules: Some(rules.into()) }]).unwrap();
-    let every_line = mdx::parse_query(
-        "SELECT {TM1FILTERBYLEVEL({TM1SUBSETALL([Line].[Line])}, 0)} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
-         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])",
-    )
+    let every_line = mdx::parse_query(concat!(
+        "SELECT {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Line].[Line])}, 0)} ON 0, \
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Unit].[Unit])}, 0)} ON 1 FROM [Book] \
+         WHERE ([Desk].[Desk].[All Desks], [Month].[Month].[m12])"
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &every_line, MdxOptions::default(), &AllowAll).unwrap();
@@ -257,9 +289,11 @@ fn a_balance_carried_forward() {
 }
 
 /// Revenue as quantity times a price of another cube, on few of the cells
-/// (sparse), read cold at the grand total and by product group.
+/// (sparse), read cold at the grand total and by product group, then by
+/// store group (its leaves kept from the groups' read).
 #[test]
 fn revenue_from_a_price_list() {
+    keep_every_leaf();
     const PRODUCTS: usize = 60;
     const STORES: usize = 50;
     let dir = tempfile::tempdir().unwrap();
@@ -341,17 +375,40 @@ fn revenue_from_a_price_list() {
         rules: Some("['Revenue'] = N: ['Qty'] * DB('Price', !Product, !Month);\n".into()),
     }])
     .unwrap();
-    let groups = mdx::parse_query(
+    let groups = mdx::parse_query(concat!(
         "SELECT {[Month].[Month].[Q0], [Month].[Month].[Q1], [Month].[Month].[Q2], [Month].[Month].[Q3]} ON 0, \
-         {TM1FILTERBYLEVEL({TM1SUBSETALL([Product].[Product])}, 1)} ON 1 FROM [Sales] \
-         WHERE ([Store].[Store].[All Stores], [Measure].[Measure].[Revenue])",
-    )
+         {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Product].[Product])}, 1)} ON 1 FROM [Sales] \
+         WHERE ([Store].[Store].[All Stores], [Measure].[Measure].[Revenue])"
+    ))
     .unwrap();
     let _ = counters();
     let r = mdx::execute(&db.model(), &groups, MdxOptions::default(), &AllowAll).unwrap();
     assert_eq!(r.cells.len(), 6 * 4);
     assert_eq!(grid_sum(&r), revenue);
     check("revenue_from_a_price_list/groups_by_quarter", counters());
+
+    // The stores' totals, a shape over the same leaves with nothing changed:
+    // each leaf is found kept, none is worked out again.
+    let stores = mdx::parse_query(concat!(
+        "SELECT {[Month].[Month].[Year]} ON 0, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([Store].[Store])}, 1)} ON 1 \
+         FROM [Sales] WHERE ([Product].[Product].[All Products], [Measure].[Measure].[Revenue])",
+    ))
+    .unwrap();
+    let _ = counters();
+    let r = mdx::execute(&db.model(), &stores, MdxOptions::default(), &AllowAll).unwrap();
+    assert_eq!(r.cells.len(), 5);
+    assert_eq!(grid_sum(&r), revenue);
+    let now = counters();
+    assert_eq!((now["rule_leaves_computed"], now["rule_leaves_reused"]), (0, qty.len() as u64));
+    check("revenue_from_a_price_list/stores_after_groups", now);
 }
 
 /// The check itself: a figure a tenth above or below the kept one fails,

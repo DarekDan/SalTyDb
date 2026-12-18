@@ -446,13 +446,13 @@ const SET_FUNCTIONS_OF_THEIR_ARGUMENTS: &[&str] = &[
     "ancestors",
     "ancestor",
     "drilldownmember",
-    "tm1drilldownmember",
-    "tm1subsetall",
-    "tm1filterbylevel",
-    "tm1filterbypattern",
-    "tm1sort",
-    "tm1sortbyindex",
-    "tm1subsettoset",
+    crate::compat::DRILLDOWN_MEMBER,
+    crate::compat::SUBSET_ALL,
+    crate::compat::FILTER_BY_LEVEL,
+    crate::compat::FILTER_BY_PATTERN,
+    crate::compat::SORT,
+    crate::compat::SORT_BY_INDEX,
+    crate::compat::SUBSET_TO_SET,
 ];
 
 /// Methods that give members, levels or sets from what they are called on
@@ -526,8 +526,8 @@ fn stops_early(e: &Expr) -> bool {
                 | Func::Subset
                 | Func::Generate
                 | Func::Drilldownmember
-                | Func::Tm1drilldownmember
-                | Func::Tm1filterbylevel,
+                | Func::ExtDrilldownmember
+                | Func::ExtFilterbylevel,
             ) => args.first().is_some_and(stops_early),
             // (Of a member: walked as far as is asked for.)
             Some(Func::Descendants) => true,

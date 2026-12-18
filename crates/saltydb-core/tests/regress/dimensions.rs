@@ -2,6 +2,8 @@
 //! what deleting or changing any of them does to cells, totals, subsets,
 //! attributes and the dimensions' users.
 
+use saltydb_core::name_prefix;
+
 use saltydb_core::{AttrValue, AttributeKind, Error, Op};
 
 use crate::*;
@@ -622,7 +624,7 @@ fn a_static_subset_loses_deleted_elements() {
     let db = small();
     db.execute(vec![subset("A", "S", None, &["c", "a", "b"])]).unwrap();
     db.execute(vec![delete("A", "", "a")]).unwrap();
-    assert_eq!(axis(&db, "SELECT {TM1SUBSETTOSET([A].[A],\"S\")} ON 0 FROM [C]", 0), "c b");
+    assert_eq!(axis(&db, concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[A],\"S\")} ON 0 FROM [C]"), 0), "c b");
 }
 
 /// A subset may name the same element twice; the order is kept.
@@ -630,7 +632,7 @@ fn a_static_subset_loses_deleted_elements() {
 fn a_static_subset_keeps_order_and_repeats() {
     let db = small();
     db.execute(vec![subset("A", "S", None, &["c", "a", "c"])]).unwrap();
-    assert_eq!(axis(&db, "SELECT {TM1SUBSETTOSET([A].[A],\"S\")} ON 0 FROM [C]", 0), "c a c");
+    assert_eq!(axis(&db, concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[A],\"S\")} ON 0 FROM [C]"), 0), "c a c");
 }
 
 /// A subset of an element that is not there is refused.
@@ -645,8 +647,14 @@ fn a_subset_of_no_element_is_refused() {
 #[test]
 fn a_dynamic_subset_follows_the_dimension() {
     let db = small();
-    db.execute(vec![subset("A", "Leaves", Some("{TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])},0)}"), &[])]).unwrap();
-    let q = "SELECT {TM1SUBSETTOSET([A].[A],\"Leaves\")} ON 0 FROM [C]";
+    db.execute(vec![subset(
+        "A",
+        "Leaves",
+        Some(concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([A].[A])},0)}")),
+        &[],
+    )])
+    .unwrap();
+    let q = concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[A],\"Leaves\")} ON 0 FROM [C]");
     assert_eq!(axis(&db, q, 0), "a b c");
     db.execute(vec![add("A", "", "d", ElementType::Numeric), delete("A", "", "b")]).unwrap();
     assert_eq!(axis(&db, q, 0), "a c d");
@@ -668,8 +676,8 @@ fn one_subset_name_in_two_hierarchies() {
         },
     ])
     .unwrap();
-    assert_eq!(axis(&db, "SELECT {TM1SUBSETTOSET([A].[A],\"S\")} ON 0 FROM [C]", 0), "b");
-    assert_eq!(axis(&db, "SELECT {TM1SUBSETTOSET([A].[Alt],\"S\")} ON 0 FROM [C]", 0), "c");
+    assert_eq!(axis(&db, concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[A],\"S\")} ON 0 FROM [C]"), 0), "b");
+    assert_eq!(axis(&db, concat!("SELECT {", name_prefix!(), "SUBSETTOSET([A].[Alt],\"S\")} ON 0 FROM [C]"), 0), "c");
 }
 
 /// A text element takes no children.

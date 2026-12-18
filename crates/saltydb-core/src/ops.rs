@@ -919,6 +919,30 @@ pub enum Op {
         #[serde(deserialize_with = "crate::stored::required")]
         at_revision: Option<u64>,
     },
+    /// Publishes a sandbox: its changed cells are written to the base data
+    /// and the sandbox is emptied, as `WriteCells` of each cube and a
+    /// `DiscardSandbox` would. A cell a rule calculates as the publish
+    /// commits (judged on the data as it is before the publish's own
+    /// cells go in) is left out, and discarded with the rest; so is a
+    /// cell of an element that is gone. `at_revision` as in
+    /// `DiscardSandbox`.
+    ///
+    /// Worked out into those writes and that discard as it commits, as on
+    /// the data under the commit's hold on the database: worked out before
+    /// the hold, and again under it where anything it depends on changed
+    /// meanwhile or cannot be known not to have (see `publish_inputs`). On
+    /// a cluster: on the model of the node that sends it, as it is sent;
+    /// each shard's leader refuses the writes of a cell a rule has come to
+    /// calculate since, as it prepares them, and the publish is worked out
+    /// again. What is logged, replayed and applied by every node is the
+    /// cells that were written. Never stored as itself (it cannot be
+    /// serialized).
+    #[serde(skip)]
+    PublishSandbox {
+        owner: String,
+        name: String,
+        at_revision: Option<u64>,
+    },
     /// Sets the users a sandbox is shared with.
     ShareSandbox {
         owner: String,

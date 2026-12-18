@@ -234,9 +234,10 @@ pub(in crate::rules) fn expand_inner(
                 let mut k = vec![0 as ElementId; arity];
                 for (idx, s) in src.iter().enumerate() {
                     let s: &[ElementId] = &s;
-                    if !checked.iter().all(|(p, bits)| {
-                        bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0)
-                    }) {
+                    if !checked
+                        .iter()
+                        .all(|(p, bits)| bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0))
+                    {
                         continue;
                     }
                     k.copy_from_slice(s);
@@ -328,11 +329,9 @@ pub(in crate::rules) fn expand_inner(
     {
         let min_free = options[0].0;
         let first_src = src.key(0);
-        let higher_fixed: Vec<usize> =
-            (min_free + 1..arity).filter(|q| !options.iter().any(|(p, _)| p == q)).collect();
+        let higher_fixed: Vec<usize> = (min_free + 1..arity).filter(|q| !options.iter().any(|(p, _)| p == q)).collect();
         let ordered_seeds = src.iter().all(|s| {
-            higher_fixed.iter().all(|&q| s[q] == first_src[q])
-                && options.iter().all(|(p, _)| s[*p] == first_src[*p])
+            higher_fixed.iter().all(|&q| s[q] == first_src[q]) && options.iter().all(|(p, _)| s[*p] == first_src[*p])
         });
         if ordered_seeds {
             // Pre-filter single-position narrowed options once before iterating seeds!

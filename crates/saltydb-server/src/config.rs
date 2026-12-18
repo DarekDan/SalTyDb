@@ -65,6 +65,8 @@ impl DatabaseConfig {
             },
             processes: self.processes.clone(),
             host: HostSettings::new(self.security.clone()),
+            // (The server sets it where users sign in: see `Registry::open`.)
+            max_sandbox_cells_per_user: 0,
         }
     }
 
@@ -675,6 +677,12 @@ pub struct ServerConfig {
     /// Memory, in MB, it keeps the sets of single rule statements in. Not
     /// set: as much as the databases hold.
     pub statement_set_cache_mb: Option<usize>,
+    /// Memory, in MB, the rule leaves consolidations worked out are kept
+    /// in for later consolidations of other shapes (every cube of every
+    /// database together; 0: none kept). Not set: as much as the databases
+    /// hold, within a quarter of `cache_memory_mb` (see
+    /// `server::rule_leaf_budget`).
+    pub rule_leaf_cache_mb: Option<usize>,
     /// Most requests one user runs at once in a database with security;
     /// the user's others wait for one of them to end. 0: no limit.
     pub max_requests_per_user: usize,
@@ -683,6 +691,10 @@ pub struct ServerConfig {
     /// their turn and running; a body that would pass it is refused. One
     /// body of `max_request_bytes` always fits. 0: no limit.
     pub user_request_bodies_memory_mb: usize,
+    /// Most changed cells one user's sandboxes in a database with security
+    /// hold together; a write into a sandbox that would pass it is refused.
+    /// 0: no limit.
+    pub max_sandbox_cells_per_user: usize,
     /// Origins (`https://tools.example.com`) whose pages may send requests
     /// that change something, beside the server's own. A browser names the
     /// page a request comes from (`Origin`); one from another site is
@@ -780,9 +792,11 @@ impl Default for ServerConfig {
             user_queries_memory_mb: 8192,
             max_requests_per_user: 64,
             user_request_bodies_memory_mb: 4096,
+            max_sandbox_cells_per_user: 20_000_000,
             cache_memory_mb: 4096,
             rule_set_cache_mb: None,
             statement_set_cache_mb: None,
+            rule_leaf_cache_mb: None,
             allowed_origins: Vec::new(),
             trusted_proxies: Vec::new(),
             cellset_retention_seconds: 1200,
@@ -805,8 +819,9 @@ pub struct LoggingConfig {
     pub level: String,
     /// Also log human-readable lines to stdout.
     pub console: bool,
-    /// Daily event log files kept; older ones are deleted when a new day's
-    /// file is begun. 0: all are kept.
+    /// Daily event log files kept, by the date in their names; older ones
+    /// are deleted at start and when a new day's file is begun
+    /// (`logs::PrunedEventLog`). 0: all are kept.
     pub keep_days: u32,
 }
 

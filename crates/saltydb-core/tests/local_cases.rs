@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use saltydb_core::compat;
 use saltydb_core::config::SyncMode;
 use saltydb_core::dimension::AttributeKind;
 use saltydb_core::rules::parser::{parse as parse_rules, ElemRef, Qualifier, RExpr, Statement};
@@ -769,17 +770,17 @@ impl QSketch {
                 let lower = name.to_ascii_lowercase();
                 for (i, a) in args.iter().enumerate() {
                     match (lower.as_str(), i, a) {
-                        ("tm1subsetall" | "tm1subsettoset", 0, Expr::Id(parts)) => {
+                        (compat::SUBSET_ALL | compat::SUBSET_TO_SET, 0, Expr::Id(parts)) => {
                             let parts: Vec<IdPart> =
                                 if parts.len() == 1 { vec![parts[0].clone(), parts[0].clone()] } else { parts.clone() };
                             self.id(&parts, cube, true, false);
-                            if let (true, Some(Expr::Str(subset))) = (lower == "tm1subsettoset", args.get(1)) {
+                            if let (true, Some(Expr::Str(subset))) = (lower == compat::SUBSET_TO_SET, args.get(1)) {
                                 let (d, h) = (parts[0].name.to_string(), parts[1].name.to_string());
                                 self.hier(&d, &h).subsets.insert(subset.clone());
                             }
                         }
                         (
-                            "descendants" | "tm1drilldownmember" | "drilldownmember" | "drilldownlevel",
+                            "descendants" | compat::DRILLDOWN_MEMBER | "drilldownmember" | "drilldownlevel",
                             0,
                             Expr::Id(parts),
                         ) if parts.len() > 1 => self.id(parts, cube, false, true),

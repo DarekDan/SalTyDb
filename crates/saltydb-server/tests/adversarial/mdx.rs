@@ -3,6 +3,9 @@
 //! malformed text. Each is answered or refused within its deadline, and
 //! the server answers as before.
 
+use saltydb_core::name_prefix;
+use saltydb_server::schema_alias;
+
 use crate::*;
 
 fn srv() -> Arc<Server> {
@@ -236,7 +239,11 @@ fn wide() -> Arc<Server> {
     }
     s.ok("POST", "Dimensions", dimension("M", "v", ""));
     s.ok("POST", "Cubes", cube("W", &["R1", "R2", "R3", "M"]));
-    s.ok("POST", "Cubes('W')/tm1.Update", json!({ "Cells": [{ "Tuple": ["e1", "e2", "e3", "v"] }], "Value": 9 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('W')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["e1", "e2", "e3", "v"] }], "Value": 9 }),
+    );
     Arc::new(s)
 }
 
@@ -258,7 +265,21 @@ fn a_billion_tuple_set_expression_is_refused_not_built() {
 #[test]
 fn non_empty_over_a_billion_tuples_finds_the_one_cell() {
     let s = wide();
-    let q = "SELECT NON EMPTY CROSSJOIN(CROSSJOIN({TM1FILTERBYLEVEL({TM1SUBSETALL([R1].[R1])}, 0)}, {TM1FILTERBYLEVEL({TM1SUBSETALL([R2].[R2])}, 0)}), {TM1FILTERBYLEVEL({TM1SUBSETALL([R3].[R3])}, 0)}) ON 0 FROM [W] WHERE ([M].[M].[v])";
+    let q = concat!(
+        "SELECT NON EMPTY CROSSJOIN(CROSSJOIN({",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([R1].[R1])}, 0)}, {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([R2].[R2])}, 0)}), {",
+        name_prefix!(),
+        "FILTERBYLEVEL({",
+        name_prefix!(),
+        "SUBSETALL([R3].[R3])}, 0)}) ON 0 FROM [W] WHERE ([M].[M].[v])"
+    );
     let a = ask(&s, q);
     if a.status == 201 {
         let cells = a.body["Cells"].as_array().unwrap();
@@ -347,9 +368,9 @@ fn descendants_of_huge_depth_and_flags() {
         "{DESCENDANTS([A].[A].[Tot], 4294967295)}",
         "{DESCENDANTS([A].[A].[Tot], -3, SELF_AND_AFTER)}",
         "{DESCENDANTS([A].[A].[Tot], [A].[A].[a], LEAVES)}",
-        "{TM1DRILLDOWNMEMBER({[A].[A].[Tot]}, ALL, RECURSIVE)}",
-        "{TM1SUBSETALL([}Cubes].[}Cubes])}",
-        "{TM1SUBSETALL([}Nope].[}Nope])}",
+        concat!("{", name_prefix!(), "DRILLDOWNMEMBER({[A].[A].[Tot]}, ALL, RECURSIVE)}"),
+        concat!("{", name_prefix!(), "SUBSETALL([}Cubes].[}Cubes])}"),
+        concat!("{", name_prefix!(), "SUBSETALL([}Nope].[}Nope])}"),
     ] {
         ask_set(&s, q);
     }
@@ -390,7 +411,7 @@ fn queries_while_the_cube_is_deleted_and_made_again() {
         for_ms(1500, |_| {
             assert_eq!(s.delete("Cubes('C')").status, 204);
             s.ok("POST", "Cubes", cube("C", &["A", "M"]));
-            s.ok("POST", "Cubes('C')/tm1.Update", update("a", "v", 1));
+            s.ok("POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "v", 1));
         });
     });
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -410,7 +431,7 @@ fn a_calculated_member_recursing_five_thousand_members_deep() {
     s.ok("POST", "Cubes", cube("Run", &["Day", "M"]));
     let updates: Vec<Value> =
         names.iter().map(|d| json!({ "Tuple@odata.bind": bind(&[("Day", d), ("M", "v")]), "Value": 1 })).collect();
-    s.ok("POST", "Cubes('Run')/tm1.UpdateCells", json!({ "Updates": updates }));
+    s.ok("POST", concat!("Cubes('Run')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let s = Arc::new(s);
     let q = format!(
         "WITH MEMBER [M].[M].[run] AS IIF([Day].[Day].CurrentMember.PrevMember IS NULL, [M].[M].[v], \

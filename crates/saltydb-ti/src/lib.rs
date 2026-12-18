@@ -8,6 +8,7 @@
 //! (`saltydb_core::ti`) and never runs one.
 
 pub mod chore;
+pub mod compat;
 mod dates;
 pub mod debug;
 pub mod functions;

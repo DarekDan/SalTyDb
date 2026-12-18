@@ -1,6 +1,8 @@
 //! Annotations through REST: their cells, errors, rights and what becomes of
 //! them when the model changes.
 
+use saltydb_server::schema_alias;
+
 use crate::*;
 
 fn note(text: &str, members: &[(&str, &str)]) -> Value {
@@ -75,7 +77,7 @@ fn notes_respect_element_cell_security_and_read_only_users() {
     admin(
         &s,
         "POST",
-        "Cubes('}CellSecurity_C')/tm1.UpdateCells",
+        concat!("Cubes('}CellSecurity_C')/", schema_alias!(), ".UpdateCells"),
         json!({
             "Updates": [
                 { "Tuple": ["a", "v", "G1"], "Value": "NONE" },
@@ -107,7 +109,7 @@ fn notes_respect_element_cell_security_and_read_only_users() {
     admin(
         &s,
         "POST",
-        "Cubes('}ClientProperties')/tm1.Update",
+        concat!("Cubes('}ClientProperties')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["u1", "ReadOnlyUser"] }], "Value": 1 }),
     );
     assert!(s.by("u1", "POST", "Annotations", note("ro", &[("A", "c"), ("M", "v")])).status >= 400);

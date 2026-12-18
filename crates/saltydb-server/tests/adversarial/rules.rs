@@ -4,6 +4,8 @@
 //! Reading such cells ends (with an error or a value) within the deadline
 //! and the server answers as before.
 
+use saltydb_server::schema_alias;
+
 use crate::*;
 
 fn srv() -> Arc<Server> {
@@ -102,7 +104,11 @@ fn a_chain_two_thousand_cells_deep() {
         rules.push_str(&format!("['m{i}'] = N: ['m{}'] + 1;\n", i - 1));
     }
     s.ok("PATCH", "Cubes('Chain')", json!({ "Rules": rules }));
-    s.ok("POST", "Cubes('Chain')/tm1.Update", json!({ "Cells": [{ "Tuple": ["a", "m0"] }], "Value": 5 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('Chain')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["a", "m0"] }], "Value": 5 }),
+    );
     let q = format!("SELECT {{[M].[M].[m{}]}} ON 0 FROM [Chain] WHERE ([A].[A].[a])", n - 1);
     let a = read(&s, &q);
     assert_eq!(a.body["Cells"][0]["Value"], json!(5 + n - 1), "{}", a.text);
@@ -175,7 +181,7 @@ fn malformed_rule_texts() {
     ] {
         set_rules(&s, "C", r);
         read_num(&s, "a", "w");
-        endured(&s, "POST", "Cubes('C')/tm1.CheckRules", Some("{}".into()));
+        endured(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".CheckRules"), Some("{}".into()));
     }
 }
 
@@ -209,7 +215,7 @@ fn stet_and_continue_everywhere() {
 fn a_rule_over_a_cube_that_is_deleted() {
     let s = srv();
     s.ok("POST", "Cubes", cube("D", &["A", "M"]));
-    s.ok("POST", "Cubes('D')/tm1.Update", update("a", "v", 9));
+    s.ok("POST", concat!("Cubes('D')/", schema_alias!(), ".Update"), update("a", "v", 9));
     set_rules(&s, "C", "['w'] = N: DB('D', !A, 'v');\n");
     assert_eq!(read_num(&s, "a", "w"), Some(9.0));
     let a = endured(&s, "DELETE", "Cubes('D')", None);
@@ -238,7 +244,7 @@ fn a_rule_over_an_element_that_is_deleted() {
 fn writing_a_cell_a_rule_computes_is_refused() {
     let s = srv();
     set_rules(&s, "C", "['w'] = N: ['v'] * 2;\n");
-    let a = s.post("Cubes('C')/tm1.Update", update("a", "w", 1));
+    let a = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update("a", "w", 1));
     assert!(a.status >= 400, "{}", a.text);
     assert_eq!(read_num(&s, "a", "w"), Some(2.0));
 }
@@ -248,7 +254,12 @@ fn tracing_a_recursive_cell_ends() {
     let s = srv();
     set_rules(&s, "C", "['w'] = N: ['w'] + ['v'];\n");
     let body = json!({ "Tuple@odata.bind": bind(&[("A", "a"), ("M", "w")]) });
-    endured(&s, "POST", "Cubes('C')/tm1.TraceCellCalculation?$expand=Components($levels=max)", Some(body.to_string()));
+    endured(
+        &s,
+        "POST",
+        concat!("Cubes('C')/", schema_alias!(), ".TraceCellCalculation?$expand=Components($levels=max)"),
+        Some(body.to_string()),
+    );
 }
 
 #[test]
@@ -323,7 +334,7 @@ fn an_attribute_rule_over_another_attribute_after_restart() {
     s.ok("POST", "Dimensions('A')/Hierarchies('A')/ElementAttributes", json!({ "Name": "Twice", "Type": "Numeric" }));
     s.ok(
         "POST",
-        "Cubes('}ElementAttributes_A')/tm1.Update",
+        concat!("Cubes('}ElementAttributes_A')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["a", "Base"] }], "Value": 21 }),
     );
     // (Attribute cubes' cells are text to their rules: S: statements.)
@@ -338,7 +349,7 @@ fn an_attribute_rule_over_another_attribute_after_restart() {
     assert_eq!(cell(&s, "a", "w"), json!(42));
     s.ok(
         "POST",
-        "Cubes('}ElementAttributes_A')/tm1.Update",
+        concat!("Cubes('}ElementAttributes_A')/", schema_alias!(), ".Update"),
         json!({ "Cells": [{ "Tuple": ["a", "Base"] }], "Value": 1 }),
     );
     assert_eq!(cell(&s, "a", "w"), json!(2), "a stale attribute value after the base changed");
@@ -359,7 +370,11 @@ fn a_rule_reading_a_million_leaf_area_sparsely() {
     s.ok("POST", "Dimensions", dimension("Y", "y1 y2 y3", ""));
     s.ok("POST", "Dimensions", dimension("M", "v w", ""));
     s.ok("POST", "Cubes", cube("Sp", &["X", "Y", "M"]));
-    s.ok("POST", "Cubes('Sp')/tm1.Update", json!({ "Cells": [{ "Tuple": ["x77", "y2", "v"] }], "Value": 3 }));
+    s.ok(
+        "POST",
+        concat!("Cubes('Sp')/", schema_alias!(), ".Update"),
+        json!({ "Cells": [{ "Tuple": ["x77", "y2", "v"] }], "Value": 3 }),
+    );
     s.ok("PATCH", "Cubes('Sp')", json!({ "Rules": "['w'] = N: ['v'] * 2 + IF(['v'] = 0, 0, 1);\n" }));
     let q = "SELECT {[Y].[Y].[y2]} ON 0 FROM [Sp] WHERE ([X].[X].[All], [M].[M].[w])";
     let a = timed(&s, 60, "a sparse rule total", move |s| values(s, q));
@@ -392,7 +407,7 @@ fn a_running_total_recursing_five_thousand_elements_deep() {
     );
     let updates: Vec<Value> =
         names.iter().map(|d| json!({ "Tuple@odata.bind": bind(&[("Day", d), ("M", "v")]), "Value": 1 })).collect();
-    s.ok("POST", "Cubes('Run')/tm1.UpdateCells", json!({ "Updates": updates }));
+    s.ok("POST", concat!("Cubes('Run')/", schema_alias!(), ".UpdateCells"), json!({ "Updates": updates }));
     let q = format!("SELECT {{[Day].[Day].[d{n}]}} ON 0 FROM [Run] WHERE ([M].[M].[run])");
     let a = read(&s, &q);
     let v = &a.body["Cells"][0]["Value"];

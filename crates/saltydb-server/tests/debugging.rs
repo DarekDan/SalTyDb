@@ -9,6 +9,10 @@
 //! Every wait is bounded: a helper polls with a deadline and says what it
 //! waited for, and every request has a time limit of its own.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -110,8 +114,11 @@ impl Server {
 
     /// Starts debugging a process: its context, paused at its first line.
     fn debug(&self, process: &str, params: Value) -> Context<'_> {
-        let (s, v) =
-            self.call("POST", &format!("Processes('{process}')/tm1.Debug{EXPAND}"), json!({ "Parameters": params }));
+        let (s, v) = self.call(
+            "POST",
+            &format!("Processes('{process}')/{SCHEMA_ALIAS}.Debug{EXPAND}"),
+            json!({ "Parameters": params }),
+        );
         assert_eq!(s, 201, "debug {process}: {v}");
         let id = v["ID"].as_str().expect("a context id").to_string();
         Context { server: self, id, last: v }
@@ -173,7 +180,7 @@ impl Context<'_> {
 
     /// Sends a command (`StepIn`, `StepOver`, `StepOut`, `Continue`).
     fn try_command(&self, command: &str) -> (u16, Value) {
-        self.server.call("POST", &format!("{}/tm1.{command}{EXPAND}", self.path()), json!({}))
+        self.server.call("POST", &format!("{}/{SCHEMA_ALIAS}.{command}{EXPAND}", self.path()), json!({}))
     }
 
     fn command(&mut self, command: &str) -> &Value {
@@ -311,7 +318,7 @@ fn model(s: &Server) {
 fn put(s: &Server, cube: &str, row: &str, value: f64) {
     s.ok(
         "POST",
-        &format!("Cubes('{cube}')/tm1.Update"),
+        &format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update"),
         json!({ "Cells": [{ "Tuple@odata.bind": [
             format!("Dimensions('Row')/Hierarchies('Row')/Elements('{row}')"),
             "Dimensions('Measure')/Hierarchies('Measure')/Elements('amount')"] }], "Value": value }),
@@ -329,7 +336,7 @@ fn cell(s: &Server, cube: &str, row: &str) -> f64 {
 
 /// How a process ends when it runs without the debugger.
 fn plain_outcome(s: &Server, process: &str) -> String {
-    let v = s.ok("POST", &format!("Processes('{process}')/tm1.ExecuteWithReturn"), json!({}));
+    let v = s.ok("POST", &format!("Processes('{process}')/{SCHEMA_ALIAS}.ExecuteWithReturn"), json!({}));
     v["ProcessExecuteStatusCode"].as_str().unwrap_or("").to_string()
 }
 
@@ -373,13 +380,16 @@ fn every_command_in_every_state() {
     let c = s.debug("Steps", json!([]));
     let p = c.path();
     assert_eq!(s.call("DELETE", &p, Value::Null).0, 400, "a paused context cannot be deleted");
-    assert_eq!(s.call("POST", &format!("{p}/tm1.Bogus"), json!({})).0, 404);
+    assert_eq!(s.call("POST", &format!("{p}/{SCHEMA_ALIAS}.Bogus"), json!({})).0, 404);
     assert_eq!(s.call("PATCH", &p, json!({ "Status": "Complete" })).0, 405);
     assert_eq!(s.call("PUT", &p, json!({})).0, 405);
     assert_eq!(s.call("GET", "ProcessDebugContexts('nothing-like-it')", Value::Null).0, 404);
-    assert_eq!(s.call("POST", "ProcessDebugContexts('nothing-like-it')/tm1.Continue", json!({})).0, 404);
-    assert_eq!(s.call("POST", "Processes('NoSuchProcess')/tm1.Debug", json!({})).0, 404);
-    let (status, v, _) = s.send("POST", &format!("{p}/tm1.StepOver"), Some(b"{not json"));
+    assert_eq!(
+        s.call("POST", concat!("ProcessDebugContexts('nothing-like-it')/", schema_alias!(), ".Continue"), json!({})).0,
+        404
+    );
+    assert_eq!(s.call("POST", concat!("Processes('NoSuchProcess')/", schema_alias!(), ".Debug"), json!({})).0, 404);
+    let (status, v, _) = s.send("POST", &format!("{p}/{SCHEMA_ALIAS}.StepOver"), Some(b"{not json"));
     assert!(status == 400 || status == 201, "{status} {v}");
     // Still paused where it was, and still driven by the next command.
     let mut c = Context { server: &s, id: c.id.clone(), last: Value::Null };
@@ -411,10 +421,17 @@ fn starting_a_session() {
     let mut c = s.debug("WithParams", json!([]));
     assert_eq!((c.var("pN"), c.var("pS")), (json!(3), json!("x")), "defaults");
     c.finish(5);
-    let (status, _) =
-        s.call("POST", "Processes('WithParams')/tm1.Debug", json!({ "Parameters": [{ "Name": "pNope", "Value": 1 }] }));
+    let (status, _) = s.call(
+        "POST",
+        concat!("Processes('WithParams')/", schema_alias!(), ".Debug"),
+        json!({ "Parameters": [{ "Name": "pNope", "Value": 1 }] }),
+    );
     assert_eq!(status, 400);
-    let (status, _) = s.call("POST", "Processes('WithParams')/tm1.Debug", json!({ "Parameters": [{ "Value": 1 }] }));
+    let (status, _) = s.call(
+        "POST",
+        concat!("Processes('WithParams')/", schema_alias!(), ".Debug"),
+        json!({ "Parameters": [{ "Value": 1 }] }),
+    );
     assert_eq!(status, 400, "a parameter without a name");
     // A process left broken (stored, then its code made invalid by PATCH):
     s.prolog("Broken", "x = 1;\n");
@@ -856,7 +873,7 @@ fn many_sessions_of_several_users_at_once() {
     admin.ok("POST", "Users", json!({ "Name": "plain", "Password": "a long enough password" }));
     let plain = root.as_user(&auth("plain", "a long enough password"));
     admin.prolog("Work", "i = 0;\nWHILE(i < 5);\n i = i + 1;\n CellIncrementN(1, 'Journal', 'r2', 'amount');\nEND;\n");
-    let (status, v) = plain.call("POST", "Processes('Work')/tm1.Debug", json!({}));
+    let (status, v) = plain.call("POST", concat!("Processes('Work')/", schema_alias!(), ".Debug"), json!({}));
     assert_eq!(status, 400, "{v}");
     assert_eq!(v["error"]["message"], "Debugging requires administrator rights.");
     let sessions_each = 5;
@@ -1071,7 +1088,7 @@ fn cancelling_a_paused_session_in_threads() {
         });
         std::thread::sleep(Duration::from_millis(200));
         let t = listed["ID"].as_u64().unwrap();
-        assert_eq!(s.call("POST", &format!("Threads({t})/tm1.CancelOperation"), json!({})).0, 204);
+        assert_eq!(s.call("POST", &format!("Threads({t})/{SCHEMA_ALIAS}.CancelOperation"), json!({})).0, 204);
         let waited = writer.join().unwrap();
         assert!(waited < Duration::from_secs(10), "{waited:?}");
     });
@@ -1104,7 +1121,7 @@ fn cancelling_a_run_that_was_continued() {
                         "run" => f.starts_with("Debug ") && t["State"] == "Run",
                         // (Waiting on its run: it runs for a moment before it
                         // does, and was once listed in that moment.)
-                        _ => f.contains("tm1.Continue") && t["State"] == "Wait",
+                        _ => f.contains(concat!(schema_alias!(), ".Continue")) && t["State"] == "Wait",
                     }
                 })
             });
@@ -1112,7 +1129,7 @@ fn cancelling_a_run_that_was_continued() {
                 assert_eq!(t["State"], "Wait", "a request waiting on its run shows waiting: {t}");
             }
             let id = t["ID"].as_u64().unwrap();
-            assert_eq!(s.call("POST", &format!("Threads({id})/tm1.CancelOperation"), json!({})).0, 204);
+            assert_eq!(s.call("POST", &format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"), json!({})).0, 204);
             let (status, v) = cont.join().unwrap();
             assert_eq!(status, 201, "{which}: {v}");
             assert_eq!(
@@ -1151,7 +1168,10 @@ fn runs_waiting_on_a_paused_session_hold_up_nothing_else() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|t| t["Function"].as_str().unwrap_or("").contains("tm1.Continue") && t["State"] == "Wait")
+                .filter(|t| {
+                    t["Function"].as_str().unwrap_or("").contains(concat!(schema_alias!(), ".Continue"))
+                        && t["State"] == "Wait"
+                })
                 .count();
             if waiting == waiters.len() {
                 break;
@@ -1232,7 +1252,7 @@ fn a_run_ended_without_a_command_keeps_its_error_log() {
         s.debug_threads().into_iter().find(|t| t["State"] == "Wait")
     });
     let t = listed["ID"].as_u64().unwrap();
-    assert_eq!(s.call("POST", &format!("Threads({t})/tm1.CancelOperation"), json!({})).0, 204);
+    assert_eq!(s.call("POST", &format!("Threads({t})/{SCHEMA_ALIAS}.CancelOperation"), json!({})).0, 204);
     wait_until("the cancelled run's error log", SETTLE, || (logs(&s) == 1).then_some(()));
     c.refresh();
     assert_eq!((c.status(), c.result()), ("Complete", "Aborted"));

@@ -352,6 +352,15 @@ before is brought up to date where possible instead of being computed again:
 In a cluster, `DB` reads cubes led by other nodes remotely (and such consolidations are not
 cached). Placing rule-dependent cubes in the same shard is part of the sharding roadmap.
 
+Values of rules that read the clock (`NOW`, `TODAY`, `TIME`) are worked out at every read and
+never kept: not the cells, not the totals, slices or candidate sets over them, and not those of
+a cube whose rules read such a cube through `DB` (directly or through other cubes' rules) or read
+an attribute such rules give. Rules that compute the name of a cube they read are treated so
+when any rules of the model call a function of the clock. Each cell reads the clock as it is
+worked out (a query's cells may differ by the milliseconds between them). Such rules cost a full
+evaluation on every read: keep the clock in a small cube read by few rules, or write the date
+into a cell with a process, where reads should be cached.
+
 Performance (release build): a consolidation over 25,000 sparse rule leaves
 (`Units * Price`) takes about 25 ms uncached and a few microseconds cached.
 

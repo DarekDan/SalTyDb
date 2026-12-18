@@ -9,6 +9,8 @@
 //! `SALTYDB_RANDOM_INPUTS` multiplies how many are tried (1 by default; a
 //! long run finds what a short one does not).
 
+use saltydb_core::compat::NAME_PREFIX;
+
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
@@ -165,12 +167,12 @@ fn queries_changed_at_random() {
     let corpus = [
         format!("SELECT {{{R}.Members}} ON 0, {{[Month].[Month].[Q1].Children}} ON 1 FROM [Sales] WHERE ([Measure].[Measure].[Units])"),
         format!("SELECT NON EMPTY {{{R}.[Total].Children}} * {{[Month].[Month].Members}} ON ROWS, {{[Measure].[Measure].[Units], [Measure].[Measure].[Price]}} ON COLUMNS FROM [Sales]"),
-        format!("WITH MEMBER [Measure].[Measure].[Value] AS [Measure].[Measure].[Units] * [Measure].[Measure].[Price], FORMAT_STRING = '#,##0.00' SELECT {{[Measure].[Measure].[Value]}} ON 0, {{TM1SUBSETALL({R})}} ON 1 FROM [Sales] WHERE ([Month].[Month].[Jan])"),
+        format!("WITH MEMBER [Measure].[Measure].[Value] AS [Measure].[Measure].[Units] * [Measure].[Measure].[Price], FORMAT_STRING = '#,##0.00' SELECT {{[Measure].[Measure].[Value]}} ON 0, {{{NAME_PREFIX}SUBSETALL({R})}} ON 1 FROM [Sales] WHERE ([Month].[Month].[Jan])"),
         format!("SELECT {{FILTER({{{R}.Members}}, {R}.CurrentMember.Name <> \"north\" AND [Measure].[Measure].[Units] > 1)}} ON 0 FROM [Sales]"),
         format!("SELECT {{ORDER({{DESCENDANTS({R}.[Total], 2, SELF_AND_BEFORE)}}, [Measure].[Measure].[Units], BDESC)}} ON 0, {{HEAD([Month].[Month].Members, 2)}} ON 1 FROM [Sales]"),
         format!("WITH SET [Top] AS TOPCOUNT({{{R}.Members}}, 2, [Measure].[Measure].[Units]) MEMBER {R}.[Rest] AS AGGREGATE(EXCEPT({{{R}.Members}}, [Top])) SELECT {{[Top], {R}.[Rest]}} ON 0 FROM [Sales]"),
         format!("SELECT {{GENERATE({{{R}.[Total].Children}}, {{{R}.CurrentMember, {R}.CurrentMember.Parent}})}} ON 0, {{CASE WHEN 1 > 0 THEN {{[Month].[Month].[Jan]}} ELSE {{[Month].[Month].[Feb]}} END}} ON 1 FROM [Sales]"),
-        format!("SELECT {{TM1FILTERBYPATTERN({{{R}.Members}}, \"*o*\")}} ON 0, {{STRTOSET(\"{{[Month].[Month].[Jan]}}\")}} ON 1 FROM [Sales] WHERE ([Measure].[Measure].[Comment])"),
+        format!("SELECT {{{NAME_PREFIX}FILTERBYPATTERN({{{R}.Members}}, \"*o*\")}} ON 0, {{STRTOSET(\"{{[Month].[Month].[Jan]}}\")}} ON 1 FROM [Sales] WHERE ([Measure].[Measure].[Comment])"),
         format!("SELECT {{IIF(COUNT({{{R}.Members}}) > 3, {R}.[Total], {R}.[North]).Children}} ON 0 FROM [Sales] WHERE (LOOKUPCUBE(\"Rates\", \"([Region].[Region].[North], [Month].[Month].[Jan])\") > 1)"),
     ];
     let dir = tempfile::tempdir().unwrap();

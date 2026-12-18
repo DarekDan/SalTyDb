@@ -9,6 +9,10 @@
 //! A test that finds a defect not fixed yet is ignored with the reason
 //! `DEFECT: ...`.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use saltydb_server::testkit::http::{self, Answered};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -231,7 +235,10 @@ pub fn alive(s: &Server) {
     assert_eq!(s.get("Threads").status, 200, "the server no longer lists its threads");
     if names(&a.body).iter().any(|n| n == "Health") {
         let n = HEALTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let r = s.post("Cubes('Health')/tm1.Update", json!({ "Cells": [{ "Tuple": ["h", "q"] }], "Value": n }));
+        let r = s.post(
+            concat!("Cubes('Health')/", schema_alias!(), ".Update"),
+            json!({ "Cells": [{ "Tuple": ["h", "q"] }], "Value": n }),
+        );
         assert_eq!(r.status, 204, "a cell no longer takes a write: {}", r.text);
         let v = values(s, "SELECT {[Hp].[Hp].[h]} ON 0 FROM [Health] WHERE ([Hq].[Hq].[q])");
         assert_eq!(v, vec![json!(n)], "a cell written is not read back");
@@ -309,7 +316,7 @@ pub fn small_server() -> Server {
 
 #[track_caller]
 pub fn put(s: &Server, a: &str, m: &str, v: impl Into<Value>) {
-    let r = s.post("Cubes('C')/tm1.Update", update(a, m, v));
+    let r = s.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update(a, m, v));
     assert_eq!(r.status, 204, "{}", r.text);
 }
 
@@ -354,7 +361,7 @@ pub fn process(s: &Server, name: &str, prolog: &str) {
 
 /// Runs a process: its answer.
 pub fn run(s: &Server, name: &str) -> Answer {
-    s.post(&format!("Processes('{name}')/tm1.ExecuteWithReturn?$expand=ErrorLogFile"), json!({}))
+    s.post(&format!("Processes('{name}')/{SCHEMA_ALIAS}.ExecuteWithReturn?$expand=ErrorLogFile"), json!({}))
 }
 
 /// The status of a process run ("CompletedSuccessfully", "Aborted", ...).
@@ -406,7 +413,7 @@ pub fn cancel_thread(s: &Server, needle: &str, secs: u64) -> bool {
             .find(|t| t["Function"].as_str().unwrap_or("").contains(needle))
         {
             let id = t["ID"].as_u64().unwrap();
-            return s.post(&format!("Threads({id})/tm1.CancelOperation"), json!({})).status == 204;
+            return s.post(&format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"), json!({})).status == 204;
         }
         std::thread::sleep(Duration::from_millis(20));
     }

@@ -54,7 +54,9 @@ A transaction that spans consensus groups (model changes and cell writes, or cel
 shards) commits in three steps:
 1. **Prepare**: each shard group logs the transaction's writes to its cubes (by element names,
    with the type and hierarchy each element had where the transaction wrote it) and keeps them
-   without applying them.
+   without applying them. The shard's leader first refuses what a write of the cells is refused
+   for (a cell a rule calculates, a lock, a total, a value the cell cannot take), on its model and
+   data as it takes the prepare; the replicas, and the commit, do not ask again.
 2. **Decide**: the catalog group logs the model changes together with the commit decision in one
    entry. That entry is the commit point.
 3. **Commit**: each shard group logs a commit record that applies the prepared writes, in that
@@ -420,5 +422,6 @@ solid-state disks overwriting a file in place does not reach the blocks it was i
 
 Server events (startup, recovery, checkpoints, HTTP requests, errors) are written to
 `<Logging.Directory>/saltydb-events.ndjson.<date>`: newline-delimited JSON, one event per
-line, rotated daily. This format streams well and is ingested directly by common log
+line, rotated daily (UTC). Files older than `Logging.KeepDays` by the date in their names are
+deleted at start and as each day begins. This format streams well and is ingested directly by common log
 pipelines. Human-readable lines are also printed to stdout when `Logging.Console` is `true`.

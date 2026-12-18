@@ -688,17 +688,58 @@ the base data.
 | `GET Sandboxes`, `Sandboxes('s')` | The caller's sandboxes and those shared with them: `Name`, `IsLoaded`, `IsActive`, `IsQueued`, `IncludeInSandboxDimension`; on `$select` also `Owner`, `SharedWith`, `ChangedCells` |
 | `POST Sandboxes` | `{"Name"}` creates an empty sandbox of the caller; a duplicate name is `400` |
 | `DELETE Sandboxes('s')` | Deletes it (its owner only) |
-| `POST Sandboxes('s')/tm1.Publish` | Writes the changed cells to the base data in one transaction and empties the sandbox. If the base refuses a cell, nothing is published |
+| `POST Sandboxes('s')/tm1.Publish` | Writes the changed cells to the base data in one transaction and empties the sandbox. A changed cell that a rule calculates at that moment is left out and discarded with the rest (see below). If the base refuses any other cell (a locked cube or element, a cell that has become a total, a value the cell cannot take), or the caller may not write one of the changed cells (those a rule calculates included), nothing is published and the sandbox stays as it is |
 | `POST Sandboxes('s')/tm1.DiscardChanges` | Empties the sandbox |
-| `POST Sandboxes('s')/tm1.Merge` | `{"Target@odata.bind": "Sandboxes('t')"}` writes the changes into another sandbox; this one keeps them |
+| `POST Sandboxes('s')/tm1.Merge` | `{"Target@odata.bind": "Sandboxes('t')"}` writes the changes into another sandbox; this one keeps them. A changed cell that a rule calculates at that moment is not written into the other sandbox, as publishing leaves it out |
 | `POST Sandboxes('s')/saltydb.Share` | `{"Users": ["u1", ...]}`: the users who read and write the sandbox with its owner (an empty list ends the sharing). They see it in `Sandboxes` and name it as the owner does |
 | `POST Sandboxes('s')/saltydb.CopyTo` | `{"User": "u", "Name": "n"?}`: a copy of the sandbox for another user (or for oneself under another name); the copy goes its own way |
 
-A user's own sandbox takes precedence over a shared one of the same name. A changed cell
-whose element was deleted since is dropped: the sandbox does not show it and does not publish
-it. A changed cell that a rule calculates since is not shown either, and publishing fails as
-a whole (nothing is written) while the sandbox holds one. Deleting a cube drops its changes
-from every sandbox; deleting a user drops their sandboxes.
+A user's own sandbox takes precedence over a shared one of the same name. A sandbox keeps each
+changed cell once, packed (about 36 bytes a cell of a cube of three dimensions), and the reads
+through it share them. A changed cell that no longer fits its cube once a model change is
+made (its element was deleted or became a consolidation, a rule now calculates it whatever
+the data) is dropped from the sandbox for good: it is not shown or published, and it does not
+come back when the rule or the consolidation is taken away again. A cell that a rule
+calculates only while a condition holds (a statement with `STET`, or with `CONTINUE` where no
+statement after it calculates the cell whatever the data) stays: while the rule calculates it
+a read shows the rule's value, the sandbox refuses a new write of the cell, and publishing
+leaves it out (below). A cell whose element is locked stays in the sandbox and is not shown
+while the lock lasts; publishing it is refused while the lock lasts. Deleting a cube drops its
+changes from every sandbox; deleting a user drops their sandboxes.
+
+**Publishing leaves out the cells a rule calculates.** The other changed cells are written,
+and the sandbox is emptied, those cells with the rest; the base then shows the rule's value at
+them, as the sandbox did. Nothing of a cell left out is written: once the rule lets go of it,
+the cell shows what the base held before. A text cell that a text rule (`S:`) calculates is
+left out the same way. Which cells a rule calculates is decided as the publish commits, on
+the base data as it is just before the publish's own cells go in: a cell the publish writes
+does not decide it for another cell it publishes. (It is worked out first while other writers
+go on, and kept once they are held off only where nothing it depends on has changed meanwhile:
+the cubes the rules read, the rules, the dimensions, the sandbox; otherwise, and for rules that
+read the clock, it is worked out again then. A publish on its own, as `Publish` sends it, is
+worked out only so: a sandbox that is gone or changed since, a lock, a total or a value a cell
+cannot take refuses it then, before other writers are held off.) (A sandbox that
+changes a condition and a cell the condition governs publishes that cell if the rule left it
+alone before the publish, and the rule's value shows over it afterwards; it leaves the cell out
+if the rule calculated it before the publish, and the cell keeps the base's value, where
+the sandbox, its condition cleared there, showed the value written.) The reply
+is `204` either way; how many cells of each cube were left out, with the first of them, goes
+to the server's log (`INFO`). A merge leaves out the same cells, decided as it writes into
+the other sandbox. On a cluster the cells are worked out on the node that takes the request, on its copy
+of the data as it sends the publish on, and the decision is exact at the prepare: the leader of
+each shard checks the writes as it takes them, as it checks any write, and a cell that a rule
+has come to calculate by then refuses them; nothing is written, and the publish is worked out
+again and leaves the cell out (up to 16 times). A cell whose rule lets go of it in that moment
+stays left out.
+
+The changed cells one user's sandboxes in a database hold together are limited by
+`Server.MaxSandboxCellsPerUser` (20,000,000 by default, about 0.7 GB; see
+[configuration](configuration.md#server)): a write into a sandbox, a merge into it or a copy for
+the user that would pass it is refused (`500`, code 88) and changes nothing. The cells of a
+sandbox count for its owner, whoever writes them into it; a cell written twice counts once.
+Publishing (the cells left out for a rule included), discarding or deleting a sandbox gives
+its cells back at once, as does a model change that drops cells. Databases without security
+(`Mode` `None`) have no such limit.
 
 On a cluster a sandbox is known to every node (it is part of the catalog). A query through a
 sandbox may be sent to any node: it runs where the cube's cells are, with the sandbox as the

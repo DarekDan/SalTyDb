@@ -384,13 +384,14 @@ fn update_cellset_as(
         }
         let cells = cs.cells.read();
         let db = &*db;
-        let spread_src: Option<Box<dyn saltydb_core::spread::SpreadSource + '_>> = set.map(|(other, target_model, _)| {
-            let src: Box<dyn saltydb_core::spread::SpreadSource + '_> = match other {
-                None => crate::rest::spread_source(db, target_model),
-                Some(o) => Box::new(saltydb_core::DatabaseSource { db: o, model: target_model }),
-            };
-            src
-        });
+        let spread_src: Option<Box<dyn saltydb_core::spread::SpreadSource + '_>> =
+            set.map(|(other, target_model, _)| {
+                let src: Box<dyn saltydb_core::spread::SpreadSource + '_> = match other {
+                    None => crate::rest::spread_source(db, target_model),
+                    Some(o) => Box::new(saltydb_core::DatabaseSource { db: o, model: target_model }),
+                };
+                src
+            });
         let principal = crate::rest::principal();
         let picklist_filter = picklists.then(|| {
             let (_, target_model, _) = set.expect("picklists implies target");

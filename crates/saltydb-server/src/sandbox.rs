@@ -7,10 +7,15 @@
 //!
 //! - `POST Sandboxes {"Name"}`, `GET`, `DELETE`
 //! - `Publish`: the changes are written to the base data, in one
-//!   transaction, and the sandbox is emptied
+//!   transaction, and the sandbox is emptied. A cell a rule calculates as
+//!   the publish commits is left out and emptied with the rest (the reply
+//!   is still `204`; the server's log says what was left out); anything
+//!   else the base refuses (a lock, a total, a value the cell cannot take,
+//!   the caller's rights) refuses the publish whole
 //! - `DiscardChanges`: the sandbox is emptied
 //! - `Merge {"Target@odata.bind": "Sandboxes('other')"}`: the changes are
-//!   written into another sandbox (this one keeps them)
+//!   written into another sandbox (this one keeps them), but for the cells
+//!   a rule calculates, as a publish leaves them out
 //! - `saltydb.Share {"Users": [...]}`: the users who read and write the
 //!   sandbox with its owner
 //! - `saltydb.CopyTo {"User": "u", "Name": "n"?}`: a copy for another user
@@ -160,30 +165,20 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
             let v = json_body(body)?;
             let verb = crate::compat::unqualify(&action.name).unwrap_or_else(|| action.name.to_ascii_lowercase());
             match verb.as_str() {
-                // One transaction: every change reaches the base data, or none.
-                // The sandbox as it is read here is what is published and
-                // discarded: written to meanwhile (another tab, a process),
-                // it is read again, with what was written. (A copy: what is
-                // written into the sandbox goes into it in place.)
+                // One transaction: every change reaches the base data, or none,
+                // but for the cells a rule calculates as it commits, which are
+                // left out and discarded with the rest (see `Op::PublishSandbox`).
+                // The sandbox as it is at the revision read here is what is
+                // published and discarded (what the user's rights are looked
+                // at in): written to meanwhile (another tab, a process), it is
+                // published again, with what was written.
                 "publish" => {
-                    let (mut model, mut s) = (model.clone(), Sandbox::clone(&s));
+                    let mut at = s.revision();
                     for attempt in 0.. {
-                        let mut ops: Vec<Op> = current_changes(&model, &s)
-                            .into_iter()
-                            .map(|(cube, cells)| Op::WriteCells { cube, cells })
-                            .collect();
-                        ops.push(Op::DiscardSandbox {
-                            owner: owner.clone(),
-                            name: name.clone(),
-                            at_revision: Some(s.revision()),
-                        });
-                        let Err(e) = db.execute(ops) else { break };
-                        let now = db.model();
-                        match now.sandbox(&owner, &name) {
-                            Some(changed) if changed.revision() != s.revision() && attempt < 16 => {
-                                s = Sandbox::clone(changed);
-                                model = now;
-                            }
+                        let op = Op::PublishSandbox { owner: owner.clone(), name: name.clone(), at_revision: Some(at) };
+                        let Err(e) = db.execute(vec![op]) else { break };
+                        match db.model().sandbox(&owner, &name) {
+                            Some(changed) if changed.revision() != at && attempt < 16 => at = changed.revision(),
                             _ => return Err(e.into()),
                         }
                     }
@@ -203,17 +198,40 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
                     let t = model
                         .sandbox(&user, &target)
                         .ok_or_else(|| Reply::from(Error::not_found("Sandbox", target.clone())))?;
-                    let ops: Vec<Op> = current_changes(&model, &s)
-                        .into_iter()
-                        .map(|(cube, cells)| Op::SandboxWrite {
-                            owner: t.owner.clone(),
-                            name: t.name.clone(),
-                            cube,
-                            cells,
-                        })
-                        .collect();
-                    if !ops.is_empty() {
-                        db.execute(ops)?;
+                    // The writes a publish would make, into the other sandbox:
+                    // cells a rule calculates are left out, as reads through
+                    // the sandbox show them. (Decided on the model read here:
+                    // a cell a rule came to calculate meanwhile refuses the
+                    // write, which is made again on the model as it is then.)
+                    let (target, mut model) = ((t.owner.clone(), t.name.clone()), model.clone());
+                    for attempt in 0.. {
+                        let (resolved, left_out) = saltydb_core::database::publish_ops(&model, &owner, &name, None)?;
+                        let ops: Vec<Op> = resolved
+                            .into_iter()
+                            .filter_map(|op| match op {
+                                Op::WriteCells { cube, cells } => Some(Op::SandboxWrite {
+                                    owner: target.0.clone(),
+                                    name: target.1.clone(),
+                                    cube,
+                                    cells,
+                                }),
+                                _ => None,
+                            })
+                            .collect();
+                        let done = match ops.is_empty() {
+                            true => Ok(()),
+                            false => db.execute(ops),
+                        };
+                        match done {
+                            Ok(_) => {
+                                saltydb_core::database::report_left_out(left_out);
+                                break;
+                            }
+                            Err(Error::RuleApplies(_) | Error::StringCellUpdate(_)) if attempt < 16 => {
+                                model = db.model()
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                 }
                 "saltydb.share" if mine => {
@@ -252,21 +270,26 @@ pub fn dispatch(db: &mut dyn Backend, call: &Call<'_>) -> R<Reply> {
     }
 }
 
-/// A sandbox's changed cells without those whose cube or elements are gone.
-fn current_changes(model: &saltydb_core::Model, s: &Sandbox) -> Vec<(String, Vec<saltydb_core::CellWrite>)> {
-    s.changes()
-        .into_iter()
-        .filter_map(|(cube, cells)| {
-            let dims = model.cube(&cube).and_then(|c| model.cube_dimensions(c)).ok()?;
-            let cells: Vec<_> = cells
-                .into_iter()
-                .filter(|w| {
-                    w.coords.len() == dims.len() && w.coords.iter().zip(&dims).all(|(e, d)| d.element(*e).is_some())
-                })
-                .collect();
-            (!cells.is_empty()).then_some((cube, cells))
-        })
-        .collect()
+/// `ops` with each publish as what its rights are looked at in (see
+/// `rest::check_ops`): the discard of the sandbox, and writes of all its
+/// changes (those a rule calculates, which it leaves out, included), as
+/// they are. (Published at a revision, they are the changes the publish
+/// writes, or it fails.) `None` without a publish.
+pub(crate) fn checked_as(model: &saltydb_core::Model, ops: &[Op]) -> Option<Vec<Op>> {
+    if !ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. })) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ops.len() + 1);
+    for op in ops {
+        let Op::PublishSandbox { owner, name, at_revision } = op else {
+            out.push(op.clone());
+            continue;
+        };
+        out.push(Op::DiscardSandbox { owner: owner.clone(), name: name.clone(), at_revision: *at_revision });
+        let changes = model.sandbox(owner, name).map(|s| s.current_changes(model)).unwrap_or_default();
+        out.extend(changes.into_iter().map(|(cube, cells)| Op::WriteCells { cube, cells }));
+    }
+    Some(out)
 }
 
 fn all_names() -> Vec<String> {

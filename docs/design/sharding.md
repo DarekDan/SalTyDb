@@ -318,6 +318,11 @@ Nodes of different versions do not talk to each other: a cluster is upgraded all
   replicas converge; the shard record is tagged with the catalog position at apply time,
   which is where recovery replays it.
 * Leaders prepare transactions (placement of new cubes, validation) before proposing them.
+  A shard's leader checks a write of its cubes against their rules on the data the rules
+  read: where those rules read a cube that another node leads (through `DB`, directly or
+  through other cubes' rules, or attributes rules give), those reads are sent to that node, as
+  a query's are; this node's copy of such a cube may be empty or behind. Rules that read only
+  cubes this node serves, and cubes without rules, are checked here alone.
   Callers follow `NotLeader` hints and wait out elections; writes without a quorum fail after
   15 seconds.
 * Snapshots: catalog image (dimensions and cube definitions) or a shard's cells, built once the group's
@@ -384,7 +389,15 @@ own cells, so it runs where the cube's cells are: a query sent to another node i
 the leader of the cube's shard together with the sandbox's name and the revision the asking
 node saw, and the leader waits until it has applied that revision. A single cell read through
 a sandbox on a node without the cube's cells is sent to the leader the same way. Publishing writes the
-changed cells and empties the sandbox in one transaction across the catalog and the shards.
+changed cells and empties the sandbox in one transaction across the catalog and the shards. The
+node that takes the publish works it out first, on its model, into the cell writes and the
+discard it comes to (the cells a rule calculates left out: `Op::PublishSandbox`); those are
+what the groups take and every node applies, so no node decides the rules' cells again. The
+decision is exact at the prepare: the leader of each shard checks the writes as it takes the
+prepare, as it checks a write of the shard (a cell a rule has come to calculate since the
+publish was worked out refuses them, the transaction is aborted everywhere, and the publish is
+worked out again, up to 16 times), and the replicas and the commit apply what the leader took
+without asking again.
 
 On a single node a write into a sandbox does not change the model: it holds the database's gate
 shared and the sandbox's own lock, is logged to the catalog log and goes into the sandbox in

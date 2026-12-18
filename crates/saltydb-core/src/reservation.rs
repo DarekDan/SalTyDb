@@ -253,9 +253,7 @@ impl ReservationChecker {
                 } else {
                     other = true;
                 }
-                if (self.mode == Mode::Allowed && other)
-                    || (self.mode == Mode::RequiredShared && own)
-                    || (own && other)
+                if (self.mode == Mode::Allowed && other) || (self.mode == Mode::RequiredShared && own) || (own && other)
                 {
                     break;
                 }

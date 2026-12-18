@@ -22,6 +22,11 @@
 //! workload is found by the tests and not by the next release build. Its
 //! timings mean nothing.
 
+use saltydb_core::name_prefix;
+
+use saltydb_core::compat::NAME_PREFIX;
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -145,9 +150,9 @@ fn grids(dir: &std::path::Path) {
         rules: Some("['Revenue'] = N: ['Units'] * ['Price'];\n".into()),
     }])
     .expect("rules");
-    let rows = "{TM1FILTERBYLEVEL({TM1SUBSETALL([A].[A])}, 0)}";
-    let cols = "{HEAD({TM1FILTERBYLEVEL({TM1SUBSETALL([B].[B])}, 0)}, 50)}";
-    let groups = |d: &str| format!("{{TM1FILTERBYLEVEL({{TM1SUBSETALL([{d}].[{d}])}}, 1)}}");
+    let rows = concat!("{", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([A].[A])}, 0)}");
+    let cols = concat!("{HEAD({", name_prefix!(), "FILTERBYLEVEL({", name_prefix!(), "SUBSETALL([B].[B])}, 0)}, 50)}");
+    let groups = |d: &str| format!("{{{NAME_PREFIX}FILTERBYLEVEL({{{NAME_PREFIX}SUBSETALL([{d}].[{d}])}}, 1)}}");
     let mut round = 0.0;
     let mut grid = |what: &str, columns: &str, rows: &str, measure: &str| {
         let q = mdx::parse_query(&format!("SELECT {columns} ON 0, {rows} ON 1 FROM [Big] WHERE ([M].[M].[{measure}])"))
@@ -265,24 +270,24 @@ fn sets(dir: &std::path::Path) {
     for (what, q) in [
         (
             "a pattern over 200,000 names, its first five on an axis",
-            "WITH SET [Sevens] AS {TM1FILTERBYPATTERN({TM1SUBSETALL([Items].[Items])}, \"*7*\")} SELECT {[Kind].[Kind].[Amount]} ON 0, {HEAD([Sevens], 5)} ON 1 FROM [Stock]",
+            concat!("WITH SET [Sevens] AS {", name_prefix!(), "FILTERBYPATTERN({", name_prefix!(), "SUBSETALL([Items].[Items])}, \"*7*\")} SELECT {[Kind].[Kind].[Amount]} ON 0, {HEAD([Sevens], 5)} ON 1 FROM [Stock]"),
         ),
-        ("200,000 rows NON EMPTY", "SELECT {[Kind].[Kind].[Amount]} ON 0, NON EMPTY {TM1SUBSETALL([Items].[Items])} ON 1 FROM [Stock]"),
+        ("200,000 rows NON EMPTY", concat!("SELECT {[Kind].[Kind].[Amount]} ON 0, NON EMPTY {", name_prefix!(), "SUBSETALL([Items].[Items])} ON 1 FROM [Stock]")),
         (
             "a filter on a value over 200,000 members",
-            "SELECT {[Kind].[Kind].[Amount]} ON 0, {HEAD(FILTER({TM1SUBSETALL([Items].[Items])}, [Kind].[Kind].[Amount] > 100000), 100)} ON 1 FROM [Stock]",
+            concat!("SELECT {[Kind].[Kind].[Amount]} ON 0, {HEAD(FILTER({", name_prefix!(), "SUBSETALL([Items].[Items])}, [Kind].[Kind].[Amount] > 100000), 100)} ON 1 FROM [Stock]"),
         ),
         (
             "the 50 largest of 200,000 members",
-            "SELECT {[Kind].[Kind].[Amount]} ON 0, {TOPCOUNT({TM1SUBSETALL([Items].[Items])}, 50, [Kind].[Kind].[Amount])} ON 1 FROM [Stock]",
+            concat!("SELECT {[Kind].[Kind].[Amount]} ON 0, {TOPCOUNT({", name_prefix!(), "SUBSETALL([Items].[Items])}, 50, [Kind].[Kind].[Amount])} ON 1 FROM [Stock]"),
         ),
         (
             "1,000 cells, each a sum over a set of 50 written out in a calculated member",
-            "WITH MEMBER [Kind].[Kind].[Fifty] AS SUM({HEAD({TM1FILTERBYPATTERN({TM1SUBSETALL([Items].[Items])}, \"item7*\")}, 50)}, [Kind].[Kind].[Amount]) SELECT {[Kind].[Kind].[Fifty]} ON 0, {HEAD({TM1SUBSETALL([Items].[Items])}, 1000)} ON 1 FROM [Stock]",
+            concat!("WITH MEMBER [Kind].[Kind].[Fifty] AS SUM({HEAD({", name_prefix!(), "FILTERBYPATTERN({", name_prefix!(), "SUBSETALL([Items].[Items])}, \"item7*\")}, 50)}, [Kind].[Kind].[Amount]) SELECT {[Kind].[Kind].[Fifty]} ON 0, {HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 1000)} ON 1 FROM [Stock]"),
         ),
         (
             "20,000 cells of a calculated member of two measures",
-            "WITH MEMBER [Kind].[Kind].[Both] AS [Kind].[Kind].[Amount] * 2 + [Kind].[Kind].[Other] SELECT {[Kind].[Kind].[Both]} ON 0, {HEAD({TM1SUBSETALL([Items].[Items])}, 20000)} ON 1 FROM [Stock]",
+            concat!("WITH MEMBER [Kind].[Kind].[Both] AS [Kind].[Kind].[Amount] * 2 + [Kind].[Kind].[Other] SELECT {[Kind].[Kind].[Both]} ON 0, {HEAD({", name_prefix!(), "SUBSETALL([Items].[Items])}, 20000)} ON 1 FROM [Stock]"),
         ),
     ] {
         let q = mdx::parse_query(q).expect("query");
@@ -381,7 +386,7 @@ fn rest(dir: &std::path::Path) {
     let update = serde_json::json!({ "Cells": [{ "Tuple@odata.bind": [one, "Dimensions('C')/Hierarchies('C')/Elements('C9')"] }], "Value": 5 }).to_string();
     let took = best(1, || {
         for _ in 0..sized(2000, 20) {
-            let r = ureq::post(&format!("{base}/Cubes('Wide')/tm1.Update"))
+            let r = ureq::post(&format!("{base}/Cubes('Wide')/{SCHEMA_ALIAS}.Update"))
                 .header("Content-Type", "application/json")
                 .send(&update)
                 .expect("write");

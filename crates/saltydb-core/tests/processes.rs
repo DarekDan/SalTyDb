@@ -2,6 +2,8 @@
 //! nesting, data sources and functions. The reference server's behavior for
 //! these cases is captured in tests/blackbox/15_processes.json (server crate).
 
+use saltydb_core::name_prefix;
+
 use std::sync::Arc;
 
 use saltydb_core::config::SyncMode;
@@ -486,7 +488,7 @@ fn view_sources_follow_the_extract_settings() {
             ),
         );
         p.data_source = DataSource {
-            kind: "TM1CubeView".into(),
+            kind: concat!(name_prefix!(), "CubeView").into(),
             properties: vec![
                 ("dataSourceNameForServer".into(), SourceValue::Text("C".into())),
                 ("view".into(), SourceValue::Text("all".into())),
@@ -549,7 +551,7 @@ fn migrated_process_functions() {
     assert_eq!(cell(&db, "a2", "v"), CellValue::Number(75.0));
     let mut p = prolog("copy", "ViewCreate('C', 'leaves'); ViewExtractSkipZeroesSet('C', 'leaves', 1); ViewExtractSkipCalcsSet('C', 'leaves', 1);");
     p.data_source = DataSource {
-        kind: "TM1CubeView".into(),
+        kind: concat!(name_prefix!(), "CubeView").into(),
         properties: vec![
             ("dataSourceNameForServer".into(), SourceValue::Text("C".into())),
             ("view".into(), SourceValue::Text("leaves".into())),

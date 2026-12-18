@@ -15,7 +15,11 @@ What runs:
 
 - The ignored measurement tests of the suites in `suites.json`, one test per
   process, built in release mode into `target/perf`. Large sizes are trimmed
-  through environment variables, so a full run takes minutes.
+  through environment variables, so a full run takes minutes. These builds
+  align every function and loop to 64 bytes (`ALIGNED` in `run.mjs`), so a
+  change elsewhere that moves code doesn't move the timings; released
+  programs are built without it. A baseline taken before this was added
+  needs `--accept` again.
 - Queries on a model of your own, listed in `local.json` (copy
   `local.example.json`; it is not committed). Each query runs cold, then
   warm, in a fresh process (`profile_query`). Point it at a copy of a data

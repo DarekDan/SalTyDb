@@ -11,6 +11,8 @@
 //! Sizes as for the engine's (`SALTYDB_CONC_SCALE`, `SALTYDB_CONC_USERS`,
 //! `SALTYDB_CONC_SECONDS`, `SALTYDB_CONC_CONTROL_DBS`).
 
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 /// The server binary's allocator.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -172,7 +174,7 @@ impl Client {
                 json!({ "Tuple@odata.bind": tuple })
             })
             .collect();
-        let path = format!("Cubes('{cube}')/tm1.Update{}", if sandbox { "?!sandbox=Plan" } else { "" });
+        let path = format!("Cubes('{cube}')/{SCHEMA_ALIAS}.Update{}", if sandbox { "?!sandbox=Plan" } else { "" });
         let (s, v) = self.call(cookie, "POST", &path, Some(&json!({ "Cells": tuples, "Value": value })));
         assert_eq!(s, 204, "{path}: {v}");
     }
@@ -282,7 +284,7 @@ fn client_thread(
         }
         Role::Process => {
             let me = &people[pu];
-            let path = format!("Processes('Plan{}')/tm1.ExecuteWithReturn", me.name);
+            let path = format!("Processes('Plan{}')/{SCHEMA_ALIAS}.ExecuteWithReturn", me.name);
             while Instant::now() < until {
                 let (st, v) = client.call(planner_session, "POST", &path, Some(&json!({})));
                 assert_eq!((st, &v["ProcessExecuteStatusCode"]), (201, &json!("CompletedSuccessfully")), "{v}");

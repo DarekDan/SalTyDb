@@ -17,6 +17,14 @@ pub(super) fn replay_record(
     let mut effects: Vec<Effect> = Vec::new();
     let lsn = record.lsn;
     let failed = |e: Error| Error::Log(format!("replay of LSN {lsn} failed: {e}"));
+    // (Sandboxes are checked against a model it changes, as when it was
+    // published: see `sandbox::recheck_all`.)
+    let changes_model = record.ops.iter().any(|op| {
+        !matches!(
+            op,
+            Op::WriteCells { .. } | Op::IncrementCells { .. } | Op::SandboxWrite { .. } | Op::SpilledCells { .. }
+        )
+    });
     for op in record.ops {
         if let Op::SpilledCells { file, .. } = &op {
             // The cells of the file, a frame at a time, where the record
@@ -66,6 +74,9 @@ pub(super) fn replay_record(
     Effect::apply_all(effects, ts, shards);
     *model = staged;
     model.generation += 1;
+    if changes_model {
+        crate::sandbox::recheck_all(model);
+    }
     Ok(())
 }
 

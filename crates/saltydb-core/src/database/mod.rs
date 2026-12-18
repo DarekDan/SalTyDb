@@ -394,6 +394,8 @@ pub struct Database {
     /// change staged ahead of the gate with a copy of a sandbox's contents
     /// is staged again under it if this moved (see `Transaction::commit`).
     sandbox_writes: AtomicU64,
+    /// Turns of the writers into sandboxes, by owner (see `sandbox_turns`).
+    sandbox_turns: [parking_lot::Mutex<()>; 16],
     /// Catalog log (model changes and cross-shard cell transactions).
     wal: Wal,
     shards: Shards,
@@ -708,7 +710,12 @@ impl Database {
         // depend on is there; writes into sandboxes after it are not).
         let mut past_the_end = 0u64;
         model.set_engine(&config.engine);
+        model.sandbox_cells_per_user = config.max_sandbox_cells_per_user;
         model.replaying = true;
+        // The image's sandboxes hold cells that fit its model.
+        for s in model.sandboxes.values() {
+            s.fits(&model);
+        }
         let mut spills: Vec<(u64, PathBuf)> = Vec::new();
         loop {
             let next = catalog.next_record()?;
@@ -800,6 +807,7 @@ impl Database {
             ),
             gate: RwLock::new(()),
             sandbox_writes: AtomicU64::new(0),
+            sandbox_turns: Default::default(),
             lock: Mutex::new(lock),
             wal,
             shards,
@@ -1010,7 +1018,7 @@ impl Database {
             _ => false,
         });
         if let Some(role) = self.config.sharding.role.clone() {
-            return self.execute_clustered(ops, cells_only, role.catalog);
+            return self.execute_on_cluster(ops, cells_only, role.catalog);
         }
         if ops.iter().all(|op| matches!(op, Op::SandboxWrite { .. })) {
             return self.execute_sandbox_writes(ops);
@@ -1096,6 +1104,8 @@ impl Database {
             return Err(Error::invalid("a transaction cannot mix model changes and cell writes on a cluster yet"));
         }
         let model = self.model();
+        // (Here, before it is proposed: see `sandbox::check_shares`.)
+        crate::sandbox::check_shares(&model, &ops)?;
         let mut ops = self.place_new_cubes(&model, ops);
         let sorts = sort_ops(&model, &ops);
         ops.extend(sorts);
@@ -1120,7 +1130,7 @@ impl Database {
         for op in ops {
             match op {
                 Op::WriteCells { cube, cells } | Op::IncrementCells { cube, cells } => {
-                    let (c, _) = validate_writes(&model, cube, cells, op.adds())?;
+                    let c = self.validate_shard_write(&model, cube, cells, op.adds())?;
                     let c = match c.attribute_dimension() {
                         None => self.admit_write(shard, cube, holder, deadline, &mut model, &mut accepted)?,
                         Some(_) => c,
@@ -1140,6 +1150,8 @@ impl Database {
                             self.admit_write(shard, &w.cube, holder, deadline, &mut model, &mut accepted)?;
                         }
                     }
+                    // (Once no other owner holds them: see `validate_prepared`.)
+                    self.validate_prepared(&model, shard, writes)?;
                 }
                 op if twophase::is_tx_op(op) => {
                     self.prepare_tx_op(op)?;
@@ -1546,6 +1558,9 @@ impl Database {
     /// from it (the gate is held: the last record logged is in it).
     pub(super) fn publish(&self, mut model: Model) {
         model.set_engine(&self.config.engine);
+        model.sandbox_cells_per_user = self.config.max_sandbox_cells_per_user;
+        // (Under the gate: no sandbox is written meanwhile.)
+        crate::sandbox::recheck_all(&model);
         let model = Arc::new(model);
         model.publish_attribute_rules();
         let mut held = match self.model.try_write() {
@@ -1782,11 +1797,15 @@ impl Database {
         };
         let mut cubes = Vec::with_capacity(ops.len());
         let mut sandboxes: Vec<((NameKey, NameKey), Arc<crate::sandbox::Sandbox>)> = Vec::new();
+        let mut owners: Vec<NameKey> = Vec::new();
         for op in &ops {
             let Op::SandboxWrite { owner, name, cube, cells } = op else {
                 unreachable!("only writes into sandboxes come here")
             };
             cubes.push(stage::check_sandbox_write(&model, owner, name, cube, cells)?);
+            if !owners.contains(&NameKey::new(owner)) {
+                owners.push(NameKey::new(owner));
+            }
             let key = (NameKey::new(owner), NameKey::new(name));
             if !sandboxes.iter().any(|(k, _)| *k == key) {
                 let s = model.sandboxes.get(&key).expect("checked above").clone();
@@ -1795,14 +1814,34 @@ impl Database {
         }
         // (In name order, as the cubes' locks are taken.)
         sandboxes.sort_by(|a, b| a.0.cmp(&b.0));
+        // Each owner's share (`Server.MaxSandboxCellsPerUser`): counted and
+        // taken by one writer of the owner's sandboxes at a time.
+        let _turns = self.sandbox_turns(&model, &owners);
+        if model.sandbox_cells_per_user > 0 {
+            for owner in &owners {
+                let mut held = None;
+                let mut adding = 0usize;
+                for (op, (cube, cells)) in ops.iter().zip(&cubes) {
+                    let Op::SandboxWrite { owner: o, name, .. } = op else { unreachable!() };
+                    if NameKey::new(o) != *owner {
+                        continue;
+                    }
+                    let held = *held.get_or_insert_with(|| crate::sandbox::held_cells(&model, o));
+                    let s =
+                        &sandboxes.iter().find(|(k, _)| *k == (NameKey::new(o), NameKey::new(name))).expect("held").1;
+                    adding += s.new_cells(cube.name(), cells, crate::sandbox::room(&model, held + adding));
+                    crate::sandbox::check_share(&model, o, held, adding)?;
+                }
+            }
+        }
         let mut writers: Vec<_> = sandboxes.iter().map(|(_, s)| s.writer()).collect();
         // (Aside: no cell write of a cube depends on it.)
         let lsn = self.wal.append_encoded_aside(&encoded)?;
-        for (op, cube) in ops.into_iter().zip(cubes) {
-            let Op::SandboxWrite { owner, name, cells, .. } = op else { unreachable!() };
+        for (op, (cube, cells)) in ops.into_iter().zip(cubes) {
+            let Op::SandboxWrite { owner, name, .. } = op else { unreachable!() };
             let key = (NameKey::new(&owner), NameKey::new(&name));
             let at = sandboxes.iter().position(|(k, _)| *k == key).expect("held above");
-            writers[at].write(&cube, cells);
+            writers[at].write(&model, &cube, &cells);
         }
         self.sandbox_writes.fetch_add(1, Ordering::AcqRel);
         drop(writers);
@@ -1812,6 +1851,25 @@ impl Database {
         Ok(lsn)
     }
 
+    /// The turns of the owners' writers into sandboxes (one owner's share
+    /// of changed cells is counted and taken by one writer at a time), in
+    /// order; none without a limit.
+    fn sandbox_turns(&self, model: &Model, owners: &[NameKey]) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        if model.sandbox_cells_per_user == 0 {
+            return Vec::new();
+        }
+        let mut at: Vec<usize> = owners
+            .iter()
+            .map(|o| {
+                use std::hash::BuildHasher;
+                rustc_hash::FxBuildHasher.hash_one(o) as usize % self.sandbox_turns.len()
+            })
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at.into_iter().map(|i| self.sandbox_turns[i].lock()).collect()
+    }
+
     /// See the field: read before a sandbox's contents are copied.
     pub(super) fn sandbox_writes(&self) -> u64 {
         self.sandbox_writes.load(Ordering::Acquire)
@@ -1819,7 +1877,7 @@ impl Database {
 
     fn execute_model(&self, ops: Vec<Op>) -> Result<u64> {
         let mut txn = self.begin();
-        txn.execute(ops)?;
+        txn.execute_to_commit(ops)?;
         txn.commit()
     }
 
@@ -2011,6 +2069,7 @@ impl Database {
             heir: None,
             refuse: None,
             refused: false,
+            unstaged: false,
         }
     }
 
@@ -2428,6 +2487,10 @@ fn spawn_maintenance(db: Weak<Database>) {
 
 mod stage;
 pub use stage::*;
+
+mod publish;
+use publish::publish_resolved;
+pub use publish::report_left_out;
 
 #[cfg(test)]
 mod broken_tests;

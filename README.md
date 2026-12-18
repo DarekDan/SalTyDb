@@ -19,6 +19,39 @@ logic, its reports and its integrations. Underneath is a new engine: rules are e
 feeders, readers never wait for writers, every change is durable before it is acknowledged, and a
 database can span a cluster.
 
+## Download
+
+Prebuilt servers for Windows and Linux (x64) are on the
+[Releases page](https://github.com/SalmTy/SalTyDb/releases/latest): no Rust toolchain and no
+Docker needed. Each archive holds the server, an example configuration and the documentation,
+with its SHA-256 in a `.sha256` file beside it.
+
+```powershell
+# Windows
+Get-FileHash saltydb-<version>-windows-x64.zip -Algorithm SHA256   # compare with the .sha256 file
+Expand-Archive saltydb-<version>-windows-x64.zip -DestinationPath .
+cd saltydb-<version>-windows-x64
+.\bin\saltydb.exe --config config\saltydb.example.json
+```
+
+```bash
+# Linux
+sha256sum -c saltydb-<version>-linux-x64.tar.gz.sha256
+tar -xzf saltydb-<version>-linux-x64.tar.gz
+cd saltydb-<version>-linux-x64
+bin/saltydb --config config/saltydb.example.json
+```
+
+The example configuration serves on `http://127.0.0.1:8080`.
+
+The Windows server is not yet code-signed, so SmartScreen may name an unknown publisher the first
+time it runs; unblock the archive (its Properties, or `Unblock-File`) before unpacking. Setting up
+a server for use, as a service, with TLS and backups, is in
+[installation](docs/installation.md). `tools/release.ps1` builds releases; it is not needed to
+install one.
+
+### Building from source
+
 ```bash
 cargo build --release
 target/release/saltydb --config config/saltydb.example.json
@@ -56,23 +89,23 @@ written was put back):
 
 | Activity | Reference server | SalTyDB | |
 | --- | --- | --- | --- |
-| Start to the first answer | 25 s | 2.9 s | **9× faster** |
-| Writing 1,000 cells in one request | 0.35–0.43 s | 12–20 ms | **22–32× faster** |
-| Writing 10,000 cells in one request | 3.6–4.5 s | 97–135 ms | **26–41× faster** |
-| Sales, ledger and KPI totals read after those 10,000 cells changed | 3.8–4.2 s | 0.46–0.73 s | **6–8× faster** |
-| A process looping a million times | 0.40–0.43 s | 0.10 s | **4× faster** |
-| A process doing 200,000 string operations | 0.20 s | 0.09 s | **2× faster** |
-| A process reading cells one at a time | 0.85 s | 0.53 s | **1.6× faster** |
-| A process reading and writing cells one at a time | 0.53 s | 0.25–0.31 s | **1.7–2.2× faster** |
-| The same totals read in a sandbox after a write in it | 4.3–4.5 s | 1.0 s | **4× faster** |
-| Creating a dimension of 20,000 elements | 1.5 s | 85–98 ms | **15–17× faster** |
-| The totals read after an element was added to a dimension in use | 3.9–4.1 s | 0.70–0.85 s | **5× faster** |
-| The totals read after a cube's rules were saved | 4.0–4.1 s | 0.65–0.69 s | **6× faster** |
-| Eight sessions reading those totals, nobody writing | 10 reads/s | 2,150 reads/s | **210× more** |
-| The same eight beside a session writing a cell 50 times: median read | 1.1–1.2 s | 9 ms | **120–140× faster** |
+| Start to the first answer | 20 s | 2.8 s | **7× faster** |
+| Writing 1,000 cells in one request | 0.36–0.39 s | 25–29 ms | **13–16× faster** |
+| Writing 10,000 cells in one request | 3.7–3.9 s | 93–97 ms | **40× faster** |
+| Sales, ledger and KPI totals read after those 10,000 cells changed | 4.4–4.6 s | 0.60–0.93 s | **5–7× faster** |
+| A process looping a million times | 0.41–0.43 s | 0.11 s | **4× faster** |
+| A process doing 200,000 string operations | 0.20 s | 0.09 s | **2.1–2.3× faster** |
+| A process reading cells one at a time | 0.90–0.93 s | 0.67–0.68 s | **1.3–1.4× faster** |
+| A process reading and writing cells one at a time | 0.57–0.62 s | 0.27–0.29 s | **2.1× faster** |
+| The same totals read in a sandbox after a write in it | 4.8 s | 1.2 s | **4× faster** |
+| Creating a dimension of 20,000 elements | 1.6–1.7 s | 87–95 ms | **17–19× faster** |
+| The totals read after an element was added to a dimension in use | 4.5–4.6 s | 0.71–0.87 s | **5–6× faster** |
+| The totals read after a cube's rules were saved again unchanged (SalTyDB sees the same rules and keeps its totals) | 4.3 s | 3.6–4.3 ms | **1,000–1,200× faster** |
+| Eight sessions reading those totals, nobody writing | 9–11 reads/s | 1,940–1,980 reads/s | **180–220× more** |
+| The same eight beside a session writing a cell 50 times: median read | 1.2–1.6 s | 10–11 ms | **130–150× faster** |
 
-Measured 2026-12-03, each figure once or twice. The reference server's start time is the one its
-own log gives for its last start.
+Measured 2026-12-17, each figure twice (the readers three times). The reference server's start
+time is the one its own log gives for its last start.
 
 On a second, generated stress model (measured 2026-11; ragged hierarchies 7 levels deep, elements under 12 parents,
 weights from 1e-12 to 1e9, billions of rule-derived cells, a cube where every cell is calculated):
@@ -109,8 +142,8 @@ Why it is faster:
 
 Every figure above comes from tests in this repository or from the measurement tools beside it;
 timings are wall-clock on a 6-core laptop and vary by 25–30% from run to run. The performance
-baseline (`tools/perf`) re-runs 73 measurement tests, tracks 1,924 figures and fails a change
-that does more than 10% more work on any of its 650 work counters.
+baseline (`tools/perf`) re-runs 74 measurement tests, tracks 1,837 figures and fails a change
+that does more than 10% more work on any of its 561 work counters.
 
 ## TM1 and SalTyDB
 
@@ -181,7 +214,7 @@ A planning database holds the numbers a business closes its books on. SalTyDB is
 
 | | |
 | --- | --- |
-| **2536 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 90,000 lines of integration tests beside the unit tests in the code |
+| **2597 tests** | across the storage engine, the calculation engine, MDX, processes and the server, about 90,000 lines of integration tests beside the unit tests in the code |
 | **4,880 REST contract steps** | 49 blackbox scenarios replayed request by request against a fresh server, each with an exact expected status and body; 41 of them (4,604 steps) have expectations recorded from the reference server, not from SalTyDB |
 | **16 comparison models** | whole synthetic models built the same on the reference server and here, their answers compared one by one: a planning model, a generated stress model, a supply chain, a loan book of cohorts, a hotel's nights and bookings, a subscription business, an electricity network settled meter by meter, an insurer's claims reserved by development triangles, three built around the rules of a ledger and its cash-flow metrics, and five around asset, lease, reconciliation and tax rules. Each audit pass adds a new one |
 | **Crash and recovery** | torn log tails, failed writes after the cells went in, checkpoints interrupted half way, damaged files, recovery from the log and from checkpoints, verified backups taken under concurrent writes |

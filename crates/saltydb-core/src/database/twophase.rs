@@ -33,6 +33,16 @@ pub(super) const KEEP_DECISIONS: usize = 100_000;
 /// takes to prepare its shards.
 const DECIDED_WITHIN_NS: u128 = 3_600_000_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by a two-phase commit of this thread once the node that
+    /// sends it has checked its writes, before the shards are asked to
+    /// prepare them (the tests: a rule's condition or a lock changed in
+    /// that moment).
+    pub(super) static BEFORE_PREPARE: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// When a transaction began, from its id (see `new_txid`).
 fn began_ns(txid: &str) -> Option<u128> {
     let mut parts = txid.rsplitn(3, '-');
@@ -146,50 +156,17 @@ pub(super) fn is_data(op: &Op) -> bool {
 /// the value, are dropped the same way on every replica, and so are writes
 /// that do not say what their names meant (one list a dimension, one place
 /// a cell). Whether a rule gives a cell its value or a lock holds it is not
-/// asked: the transaction was taken when it was prepared, and a replica
-/// that has rules or a lock set since before it applies the commit keeps
-/// the cells as the others do (see `validate_writes_as`).
+/// asked: the shard's leader asked it as it took the prepare (see
+/// [`Database::validate_prepared`]), and a replica that has rules or a lock
+/// set since before it applies the commit keeps the cells as the others do
+/// (see `validate_writes_as`).
 pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<Effect>) -> Result<()> {
     for w in &p.writes {
-        let Ok(c) = model.cube(&w.cube).cloned() else { continue };
-        let Ok(dims) = model.cube_dimensions(&c) else { continue };
-        if w.meant.len() != dims.len() || w.coords.len() != w.cells.len() {
-            continue;
-        }
-        // Per dimension, each element meant (by its id where the writes
-        // were staged, and by its name) and its element here (`None`: none
-        // of that name, type and hierarchy).
-        let meant: Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> = w
-            .meant
-            .iter()
-            .zip(&dims)
-            .map(|(named, d)| {
-                named
-                    .iter()
-                    .map(|e| {
-                        let h = e.hierarchy.as_deref().map(NameKey::new);
-                        (e.id, d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
-                    })
-                    .collect()
-            })
+        let Some((c, found)) = followed_here(model, w) else { continue };
+        let cells: Vec<CellWrite> = found
+            .into_iter()
+            .filter(|cell| validate_writes_as(model, c.name(), std::slice::from_ref(cell), w.add, true).is_ok())
             .collect();
-        let mut cells = Vec::with_capacity(w.cells.len());
-        'cells: for ((names, value), at) in w.cells.iter().zip(&w.coords) {
-            if names.len() != dims.len() || at.len() != dims.len() {
-                continue;
-            }
-            let mut coords = Vec::with_capacity(names.len());
-            for (k, id) in at.iter().enumerate() {
-                match meant[k].get(id).copied().flatten() {
-                    Some(id) => coords.push(id),
-                    None => continue 'cells,
-                }
-            }
-            let cell = CellWrite { coords, value: value.clone() };
-            if validate_writes_as(model, c.name(), std::slice::from_ref(&cell), w.add, true).is_ok() {
-                cells.push(cell);
-            }
-        }
         if cells.is_empty() {
             continue;
         }
@@ -197,6 +174,50 @@ pub(super) fn stage_commit(model: &mut Model, p: &PreparedTx, effects: &mut Vec<
         effects.push(if w.add { Effect::Increments { cube, writes } } else { Effect::Writes { cube, writes } });
     }
     Ok(())
+}
+
+/// The cells of `w` at the elements of `model` their names stood for
+/// where the writes were staged (see [`stage_commit`]): those of an element
+/// that no longer exists so are left out. `None`: the cube is gone, or
+/// the writes do not say what their names meant.
+fn followed_here(model: &Model, w: &NamedCells) -> Option<(Arc<Cube>, Vec<CellWrite>)> {
+    let c = model.cube(&w.cube).ok()?.clone();
+    let dims = model.cube_dimensions(&c).ok()?;
+    if w.meant.len() != dims.len() || w.coords.len() != w.cells.len() {
+        return None;
+    }
+    // Per dimension, each element meant (by its id where the writes were
+    // staged, and by its name) and its element here (`None`: none of that
+    // name, type and hierarchy).
+    let meant: Vec<rustc_hash::FxHashMap<ElementId, Option<ElementId>>> = w
+        .meant
+        .iter()
+        .zip(&dims)
+        .map(|(named, d)| {
+            named
+                .iter()
+                .map(|e| {
+                    let h = e.hierarchy.as_deref().map(NameKey::new);
+                    (e.id, d.element_like(e.id, &e.name, e.element_type, h.as_ref()))
+                })
+                .collect()
+        })
+        .collect();
+    let mut cells = Vec::with_capacity(w.cells.len());
+    'cells: for ((names, value), at) in w.cells.iter().zip(&w.coords) {
+        if names.len() != dims.len() || at.len() != dims.len() {
+            continue;
+        }
+        let mut coords = Vec::with_capacity(names.len());
+        for (k, id) in at.iter().enumerate() {
+            match meant[k].get(id).copied().flatten() {
+                Some(id) => coords.push(id),
+                None => continue 'cells,
+            }
+        }
+        cells.push(CellWrite { coords, value: value.clone() });
+    }
+    Some((c, cells))
 }
 
 /// Cell writes of a cube by element names, from ids of `model`, with what
@@ -273,6 +294,11 @@ impl Database {
         let mut shards: BTreeMap<u32, Vec<NamedCells>> = BTreeMap::new();
         for op in &cells {
             let Some((cube, cells)) = op.cell_writes() else { continue };
+            // What a write refuses (a cell a rule calculates, a lock, a
+            // total), refused here first, on this node's model, before any
+            // shard is asked; each shard's leader asks it again as it takes
+            // the prepare (see `validate_prepared`), where it is decided.
+            self.routed(|| validate_writes(model, cube, cells, op.adds()))?;
             let shard = model.cube(cube)?.shard();
             shards.entry(shard).or_default().push(named(model, cube, cells, op.adds())?);
         }
@@ -324,6 +350,10 @@ impl Database {
     }
 
     fn run_two_phase(&self, catalog: Vec<Op>, shards: BTreeMap<u32, Vec<NamedCells>>) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(meanwhile) = BEFORE_PREPARE.with(|h| h.borrow_mut().take()) {
+            meanwhile(self);
+        }
         let remote = self.remote.read().clone().ok_or_else(|| Error::invalid("cluster peers are not connected"))?;
         let txid = new_txid(self.name());
         // The shards prepare at the same time: each is an entry of its own
@@ -519,6 +549,51 @@ impl Database {
         }
     }
 
+    /// Refuses a prepare's writes to the cubes of `shard` where a write of
+    /// them would be refused here (a cell a rule calculates, a text cell of
+    /// a text rule, a lock, a total, a value the cell cannot take): asked by
+    /// the shard's leader as it takes the prepare, on the model and data it
+    /// has then, so the transaction is aborted on every shard and nothing of
+    /// it is written. (The node that sends the transaction checks its
+    /// writes too, on its own model: a cell a rule came to calculate after
+    /// that check was written under the rule, and showed once the rule let
+    /// go of it.) Not asked as the prepare or its commit is applied: what
+    /// the leader took, every replica applies alike. A cube the transaction
+    /// makes, not there yet, is not asked.
+    pub(super) fn validate_prepared(&self, model: &Model, shard: u32, writes: &[NamedCells]) -> Result<()> {
+        for w in writes {
+            if model.cube(&w.cube).map_or(true, |c| c.shard() != shard) {
+                continue;
+            }
+            let Some((c, cells)) = followed_here(model, w) else { continue };
+            if !cells.is_empty() {
+                // (Rules that read the cubes of other nodes read them there.)
+                self.routed(|| validate_writes(model, c.name(), &cells, w.add))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The check of a shard's writes to a cube at the shard's leader
+    /// (`prepare_shard`): with the reads of its rules sent where the cubes
+    /// they read are served, when they read a cube another node leads, and
+    /// here alone otherwise, as a database on its own checks a write. (Asked
+    /// here alone, a condition on another node's cube was read from this
+    /// node's copy of it, empty or behind: a write of a cell the rule
+    /// calculates there was taken, and one of a cell it leaves free
+    /// refused.)
+    pub(super) fn validate_shard_write(
+        &self,
+        model: &Model,
+        cube: &str,
+        cells: &[CellWrite],
+        add: bool,
+    ) -> Result<Arc<Cube>> {
+        let elsewhere = model.cube(cube).is_ok_and(|c| crate::rules::rules_read_elsewhere(self, model, c));
+        let check = || validate_writes(model, cube, cells, add);
+        Ok(if elsewhere { self.routed(check) } else { check() }?.0)
+    }
+
     /// Leader-side check of a transaction op: `CommitTx` / `AbortTx` wait
     /// until the matching decision has reached this node's catalog.
     pub(super) fn prepare_tx_op(&self, op: &Op) -> Result<()> {
@@ -552,6 +627,8 @@ impl Database {
         let ts = timestamp_us / 1000;
         let current = self.model();
         let mut model = (*current).clone();
+        // (Counted where it was proposed: see `apply_catalog_entry`.)
+        model.sandbox_cells_per_user = 0;
         let mut effects = Vec::new();
         let log = self.shards.log(shard)?;
         let catalog_lsn = self.wal.last_lsn();

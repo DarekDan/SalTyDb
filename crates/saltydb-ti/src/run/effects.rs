@@ -785,8 +785,7 @@ impl<'db> Run<'db, '_> {
                 Val::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
                 v => std::borrow::Cow::Owned(v.text()),
             };
-            let id =
-                d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
+            let id = d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
             coords.push(id.ok_or_else(|| self.bad_key(d, &ename))?);
         }
         Ok((cube, dims_rc, coords))
@@ -1069,8 +1068,9 @@ impl<'db> Run<'db, '_> {
                             dimension: d.clone(),
                             hierarchy: d.clone(),
                             subset: SubsetRef::Expression(format!(
-                                "{{TM1SUBSETALL([{0}].[{0}])}}",
-                                d.replace(']', "]]")
+                                "{{{1}SUBSETALL([{0}].[{0}])}}",
+                                d.replace(']', "]]"),
+                                saltydb_core::compat::NAME_PREFIX
                             )),
                         },
                         selected: None,

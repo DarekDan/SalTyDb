@@ -158,6 +158,11 @@ pub fn set_cache_budget(bytes: usize) {
     crate::slice::set_cache_budget(bytes);
 }
 
+/// The tick the cache clock is at.
+pub(crate) fn cache_tick() -> u64 {
+    CACHE_TICK.load(Ordering::Relaxed)
+}
+
 /// Moves the cache clock on (once per round of the budget's keeper) and
 /// gives the tick it is at now.
 pub fn tick_caches() -> u64 {
@@ -185,7 +190,7 @@ struct Cells {
     /// of them).
     overlay: Arc<Overlay>,
     /// A sandbox overlay's base as it was when the overlay was made (see
-    /// [`Cube::frozen_private_copy`]): what it reads under its writes
+    /// [`Cube::frozen_cells`]): what it reads under its writes
     /// instead of the base's cells as they are at each read.
     frozen: Option<Arc<CellStore>>,
     /// The cells as they were at a registered snapshot's version, made once
@@ -1790,7 +1795,13 @@ impl Cube {
         }
     }
 
+    // (Nothing is kept by a stamp that cannot be cached by: see
+    // `rules::cacheable`. Each is new, so none was found by one; each was
+    // a state of its own all the same, and pushed those kept out.)
     pub(crate) fn rule_cache_get(&self, generation: u64, stamp: u64, coords: &[ElementId]) -> Option<f64> {
+        if !crate::rules::cacheable(stamp) {
+            return None;
+        }
         let hit = self.rule_cache.read(coords, |c| c.get((generation, stamp), coords)).flatten();
         if hit.is_some() {
             self.used();
@@ -1800,6 +1811,9 @@ impl Cube {
 
     /// What the rule cache holds of each of several cells.
     pub(crate) fn rule_cache_get_many(&self, generation: u64, stamp: u64, cells: &[&[ElementId]]) -> Vec<Option<f64>> {
+        if !crate::rules::cacheable(stamp) {
+            return vec![None; cells.len()];
+        }
         // (Every stripe read once, shared with other readers.)
         let kept = self.rule_cache.reader();
         let out: Vec<Option<f64>> = cells.iter().map(|c| kept.get(c, |m| m.get((generation, stamp), c))).collect();
@@ -1816,6 +1830,9 @@ impl Cube {
         stamp: u64,
         cells: impl Iterator<Item = (&'a [ElementId], f64)>,
     ) {
+        if !crate::rules::cacheable(stamp) {
+            return;
+        }
         // (A stripe's lock taken once for all its cells, in batches: other
         // readers of the stripe wait no longer than one batch.)
         let limit = crate::striped::share(self.cache_limit);
@@ -1868,6 +1885,9 @@ impl Cube {
     }
 
     pub(crate) fn rule_cache_put(&self, generation: u64, stamp: u64, coords: &[ElementId], value: f64) {
+        if !crate::rules::cacheable(stamp) {
+            return;
+        }
         let limit = crate::striped::share(self.cache_limit);
         self.rule_cache.write(coords, |c| c.put((generation, stamp), coords, value, limit));
         self.used();
@@ -1914,7 +1934,7 @@ impl Cube {
 
     /// What each kind of the cube's caches holds, in bytes (measurements).
     #[doc(hidden)]
-    pub fn kept_parts(&self) -> [(&'static str, usize); 7] {
+    pub fn kept_parts(&self) -> [(&'static str, usize); 8] {
         // (Worked out from the maps' capacities and the cube's arity, each
         // key a cell's coordinates: no entry is visited. A flat 90 bytes an
         // entry said 1.2 to 3.2 times what the caches held.)
@@ -1928,6 +1948,7 @@ impl Cube {
             ("kept rule totals", self.rule_latest.bytes(|l| l.bytes(arity))),
             ("slices", self.slices.lock().bytes(arity)),
             ("kernel cells", crate::rules::kept_cells_bytes(&self.kernel_cells.lock(), arity)),
+            ("rule leaves", crate::rules::kept_leaves_bytes(self.instance)),
         ]
     }
 
@@ -1944,6 +1965,7 @@ impl Cube {
         self.rule_latest.clear();
         *self.slices.lock() = crate::slice::SliceCache::default();
         *self.kernel_cells.lock() = None;
+        crate::rules::drop_kept_leaves(self.instance);
         self.kept_cost_ns.store(0, Ordering::Relaxed);
     }
 
@@ -1971,37 +1993,28 @@ impl Cube {
         c
     }
 
-    /// A sandbox's overlay over `base`, and the base version it reads: a
-    /// private copy over the base's cells as they are now (the store
-    /// frozen: its runs shared, its recent writes copied). A sandbox's
-    /// readers hold its overlay for a whole query: over the base as it is
-    /// at each read, a query saw base writes land halfway through it
-    /// (totals of one state, leaves of the next). A newer base gets a new
-    /// overlay.
-    pub(crate) fn frozen_private_copy(base: &Arc<Cube>) -> (Cube, u64) {
-        let c = Cube::private_copy(base);
-        let (frozen, version) = {
-            // (The version is published under the cells' lock: it is the
-            // version of the cells copied.)
-            let b = base.store.read();
-            (Arc::new(b.store.clone()), base.data_version())
-        };
-        c.store.write().frozen = Some(frozen);
-        (c, version)
+    /// The base's cells as they are now, frozen (its runs shared, its recent
+    /// writes copied), and the version they are of: what a sandbox's
+    /// overlay reads under its cells. A sandbox's readers hold its overlay
+    /// for a whole query: over the base as it is at each read, a query saw
+    /// base writes land halfway through it (totals of one state, leaves of
+    /// the next). A newer base gets a new overlay.
+    pub(crate) fn frozen_cells(base: &Arc<Cube>) -> (Arc<CellStore>, u64) {
+        // (The version is published under the cells' lock: it is the
+        // version of the cells copied.)
+        let b = base.store.read();
+        (Arc::new(b.store.clone()), base.data_version())
     }
 
-    /// Another private copy over the same base (frozen as this one's is)
-    /// holding this one's writes so far, shared until either is written:
-    /// a sandbox's overlay brought up to date for new readers while readers
-    /// of this one go on reading it as it was.
-    pub(crate) fn private_fork(&self) -> Cube {
-        let base = self.base.as_ref().expect("a private copy");
+    /// A sandbox's overlay: a private copy of `base` that reads `cells`
+    /// over `frozen` (see [`Self::frozen_cells`]). The cells are the
+    /// sandbox's own, shared, not copied.
+    pub(crate) fn sandbox_overlay(base: &Arc<Cube>, frozen: Arc<CellStore>, cells: Arc<Overlay>) -> Cube {
         let c = Cube::private_copy(base);
         {
-            let from = self.store.read();
             let mut to = c.store.write();
-            to.overlay = from.overlay.clone();
-            to.frozen = from.frozen.clone();
+            to.overlay = cells;
+            to.frozen = Some(frozen);
         }
         c
     }
@@ -2138,7 +2151,7 @@ impl Cube {
 
 /// Where the versions of private copies of cubes start (see
 /// [`Cube::next_version`]): above any number of writes a cube sees.
-const PRIVATE_VERSIONS_FROM: u64 = 1 << 62;
+pub(crate) const PRIVATE_VERSIONS_FROM: u64 = 1 << 62;
 /// Versions a private copy is given at a time (a process writes its copy
 /// cell by cell: one counter for all would be fought over).
 const PRIVATE_VERSIONS_AT_ONCE: u64 = 1 << 16;

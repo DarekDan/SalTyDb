@@ -147,7 +147,19 @@ pub(in crate::rules) fn updated_set(
         return Ok(None);
     }
     let out = if added.is_empty() {
-        keys
+        // Non-zero keys stay valid across in-place non-zero value edits,
+        // so drop any carried stored values from the earlier data version.
+        if keys.carried().is_some() {
+            NZ_CACHE.write().give_up(slot, &keys);
+            let mut k = match Arc::try_unwrap(keys) {
+                Ok(k) => k,
+                Err(shared) => (*shared).clone(),
+            };
+            k.clear_carried();
+            Arc::new(k)
+        } else {
+            keys
+        }
     } else {
         DELTA.with(|d| {
             *d.borrow_mut() = Some(Delta { added, sets: FxHashMap::default(), failed: false, dependency: false })
@@ -159,9 +171,20 @@ pub(in crate::rules) fn updated_set(
         match more {
             Some(more) if !failed => {
                 if more.is_empty() {
-                    keys
+                    if keys.carried().is_some() {
+                        NZ_CACHE.write().give_up(slot, &keys);
+                        let mut k = match Arc::try_unwrap(keys) {
+                            Ok(k) => k,
+                            Err(shared) => (*shared).clone(),
+                        };
+                        k.clear_carried();
+                        Arc::new(k)
+                    } else {
+                        keys
+                    }
                 } else {
-                    let more = Arc::try_unwrap(more).unwrap_or_else(|shared| (*shared).clone());
+                    let mut more = Arc::try_unwrap(more).unwrap_or_else(|shared| (*shared).clone());
+                    more.clear_carried();
                     // (Taken over where no reader holds it: the older set is
                     // then not copied to add a few cells to it. The cache
                     // kept it for the version before, so it was copied at
@@ -169,13 +192,14 @@ pub(in crate::rules) fn updated_set(
                     // a query of that version that asks for it later works
                     // it out again.)
                     NZ_CACHE.write().give_up(slot, &keys);
-                    let keys = match Arc::try_unwrap(keys) {
+                    let mut keys = match Arc::try_unwrap(keys) {
                         Ok(keys) => {
                             stats::bump(|s| s.nonzero_updates_in_place += 1);
                             keys
                         }
                         Err(shared) => (*shared).clone(),
                     };
+                    keys.clear_carried();
                     Arc::new(keys.union(more))
                 }
             }
@@ -371,6 +395,7 @@ pub(crate) fn forget_cubes(cubes: &FxHashSet<usize>) {
     STATEMENT_SETS.write().forget(cubes);
     OPEN_SCANS.lock().retain(|k, _| !cubes.contains(&k.0));
     super::eval::CONSOLIDATED_KEPT.each_mut(|m| m.retain(|k, _| !cubes.contains(&k.cube)));
+    crate::rules::leaves::forget(cubes);
 }
 
 /// Statement sets kept before they are let go.

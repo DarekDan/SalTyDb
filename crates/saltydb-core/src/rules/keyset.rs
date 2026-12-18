@@ -206,6 +206,10 @@ impl KeySet {
         self
     }
 
+    pub(crate) fn clear_carried(&mut self) {
+        self.carried = None;
+    }
+
     pub(crate) fn set_carried_subst(&mut self, subst: Box<[(usize, ElementId)]>) {
         if let Some(c) = self.carried.as_mut() {
             if c.subst.is_empty() {
@@ -364,7 +368,12 @@ impl KeySet {
     /// Every combination of `sets` (elements per position, sorted), listed
     /// when the set is evaluated.
     pub(crate) fn dense(sets: Vec<Vec<ElementId>>, line: usize) -> KeySet {
-        KeySet { arity: sets.len(), keys: Keys::default(), boxes: vec![Arc::new(DenseBox { sets, line })], carried: None }
+        KeySet {
+            arity: sets.len(),
+            keys: Keys::default(),
+            boxes: vec![Arc::new(DenseBox { sets, line })],
+            carried: None,
+        }
     }
 
     /// Bytes it takes: its listed addresses as allocated (capacity, not
@@ -1271,10 +1280,7 @@ fn merge_sorted(a: Vec<u128>, b: Vec<u128>) -> Vec<u128> {
     out
 }
 
-fn merge_sorted_columns(
-    (ak, av): (Vec<u128>, Vec<f64>),
-    (bk, bv): (Vec<u128>, Vec<f64>),
-) -> (Vec<u128>, Vec<f64>) {
+fn merge_sorted_columns((ak, av): (Vec<u128>, Vec<f64>), (bk, bv): (Vec<u128>, Vec<f64>)) -> (Vec<u128>, Vec<f64>) {
     let total = ak.len() + bk.len();
     let mut ok = Vec::with_capacity(total);
     let mut ov = Vec::with_capacity(total);

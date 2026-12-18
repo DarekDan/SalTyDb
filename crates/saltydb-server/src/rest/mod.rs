@@ -494,6 +494,9 @@ pub(crate) fn check_ops(model: &Model, p: &saltydb_core::security::Principal, op
     use saltydb_core::security::{Principal, ADMIN, CLIENT_GROUPS, GROUPS};
     let is_admin = |user: &str| Principal::for_user(model, user).is_some_and(|u| u.admin);
     let admins_only = || denied("63", "ObjectSecurityNoAdminRights");
+    // A publish: as the writes and the discard it needs rights for.
+    let published = crate::sandbox::checked_as(model, ops);
+    let ops = published.as_deref().unwrap_or(ops);
     for op in ops {
         // A write into a sandbox: the sandbox the user's or shared with the
         // user, then what a write to the cube needs, looked at in the cells
@@ -852,7 +855,7 @@ impl From<Error> for Reply {
             Error::TypeMismatch(m) => Reply::error(400, "143", sentence(m)),
             Error::WrongArity { .. } => Reply::error(400, "500", e.to_string()),
             Error::Invalid(m) => Reply::error(400, "278", sentence(m)),
-            Error::MemoryLimit(_) => Reply::error(500, "88", e.to_string()),
+            Error::MemoryLimit(_) | Error::SandboxFull(_) => Reply::error(500, "88", e.to_string()),
             Error::Cancelled => Reply::error(500, "174", e.to_string()),
             Error::LockTimeout(_) | Error::Deadlock(_) => Reply::error(409, "278", e.to_string()),
             // The cluster cannot serve the request now (no leader, a node

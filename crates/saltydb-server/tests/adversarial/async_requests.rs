@@ -8,6 +8,10 @@
 //! and the bytes of each answer are looked at, and what an HTTP client
 //! would not send can be sent.
 
+use saltydb_server::schema_alias;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use crate::*;
 use saltydb_core::config::SyncMode;
 use std::io::{Read, Write};
@@ -15,7 +19,7 @@ use std::net::TcpStream;
 
 const ASYNC: (&str, &str) = ("Prefer", "respond-async");
 const JSON: (&str, &str) = ("Accept", "application/json");
-const UPDATE: &str = "Cubes('C')/tm1.Update";
+const UPDATE: &str = concat!("Cubes('C')/", schema_alias!(), ".Update");
 const ADMIN_PASSWORD: &str = "admin-pw";
 
 /// An answer as it came over the wire.
@@ -306,7 +310,7 @@ fn gate_code(dir: &tempfile::TempDir, value: i64) -> String {
 fn gate(s: &Server, name: &str, value: i64) -> Gate {
     let dir = tempfile::tempdir().unwrap();
     process(s, name, &gate_code(&dir, value));
-    Gate { dir, run: format!("Processes('{name}')/tm1.ExecuteWithReturn") }
+    Gate { dir, run: format!("Processes('{name}')/{SCHEMA_ALIAS}.ExecuteWithReturn") }
 }
 
 fn body_of(v: Value) -> String {
@@ -1309,7 +1313,8 @@ fn a_client_nobody_knows_learns_nothing_of_results() {
     let owner = [("Cookie", cookie.as_str())];
     assert!(finish(&s, &at, &owner).text().contains("ada"));
     let wrong = basic("Admin", "not-the-password");
-    for credentials in [vec![], vec![("Authorization", wrong.as_str())], vec![("Cookie", "TM1SessionId=forged")]] {
+    for credentials in [vec![], vec![("Authorization", wrong.as_str())], vec![("Cookie", "SalTyDBSessionToken=forged")]]
+    {
         for path in [at.as_str(), "_async('0123456789abcdef0123456789abcdef')"] {
             for method in ["GET", "DELETE", "HEAD"] {
                 let r = call(&s, method, path, &credentials, None);
@@ -1347,7 +1352,7 @@ fn sessions_and_the_results_of_their_user() {
     let cookie = cookie_of(&started);
     let session = [("Cookie", cookie.as_str())];
     assert_eq!(embedded(&finish(&s, &at, &session)).status, 200);
-    let closed = call(&s, "POST", "ActiveSession/tm1.Close", &session, Some("{}"));
+    let closed = call(&s, "POST", concat!("ActiveSession/", schema_alias!(), ".Close"), &session, Some("{}"));
     assert!(closed.status < 300, "{} {}", closed.status, closed.text());
     assert_eq!(call(&s, "GET", &at, &session, None).status, 401, "a closed session reads a result");
     assert_eq!(call(&s, "DELETE", &at, &session, None).status, 401);
@@ -1374,9 +1379,10 @@ fn a_session_closed_while_its_request_runs() {
     let signed_in = call(&s, "GET", "Cubes", &owner, None);
     let cookie = cookie_of(&signed_in);
     let session = [("Cookie", cookie.as_str())];
-    let at = begin(&s, "POST", "Processes('Gate')/tm1.ExecuteWithReturn", &session, Some("{}"));
+    let at =
+        begin(&s, "POST", concat!("Processes('Gate')/", schema_alias!(), ".ExecuteWithReturn"), &session, Some("{}"));
     assert_eq!(call(&s, "GET", &at, &session, None).status, 202);
-    assert!(call(&s, "POST", "ActiveSession/tm1.Close", &session, Some("{}")).status < 300);
+    assert!(call(&s, "POST", concat!("ActiveSession/", schema_alias!(), ".Close"), &session, Some("{}")).status < 300);
     assert_eq!(call(&s, "GET", &at, &session, None).status, 401);
     std::fs::write(dir.path().join("open"), b"open").unwrap();
     let done = finish(&s, &at, &[owner[0], JSON]);
@@ -1404,9 +1410,9 @@ fn closing_the_session_answered_later() {
         // (What closing a session answers at once, on a session of ada's.)
         let ada = basic("ada", "pw-of-ada");
         let c = cookie_of(&call(&s, "GET", "Cubes", &[("Authorization", &ada)], None));
-        call(&s, "POST", "ActiveSession/tm1.Close", &[("Cookie", &c)], Some("{}"))
+        call(&s, "POST", concat!("ActiveSession/", schema_alias!(), ".Close"), &[("Cookie", &c)], Some("{}"))
     };
-    let at = begin(&s, "POST", "ActiveSession/tm1.Close", &session, Some("{}"));
+    let at = begin(&s, "POST", concat!("ActiveSession/", schema_alias!(), ".Close"), &session, Some("{}"));
     let done = embedded(&finish(&s, &at, &owner));
     assert_eq!(done.status, now_twin.status, "{}", done.text());
     assert_eq!(call(&s, "GET", "Cubes", &session, None).status, 401, "the session is still open");
@@ -1489,10 +1495,10 @@ fn results_hold_the_answers_given_at_once() {
         ("POST", UPDATE, Some(&good)),
         ("POST", UPDATE, Some(r#"{"Cells":[{"Tuple":["nope","v"]}],"Value":1}"#)),
         ("POST", UPDATE, Some(r#"{"Cells":[{"Tuple":["Tot","v"]}],"Value":"text"}"#)),
-        ("POST", "Cubes('Nope')/tm1.Update", Some(&good)),
+        ("POST", concat!("Cubes('Nope')/", schema_alias!(), ".Update"), Some(&good)),
         ("POST", "ExecuteMDX", Some(r#"{"MDX":"SELECT FROM"}"#)),
         ("POST", "ExecuteMDX", Some(r#"{"MDX":"SELECT {[A].[A].[zz]} ON 0 FROM [C]"}"#)),
-        ("POST", "Processes('Nope')/tm1.ExecuteWithReturn", Some("{}")),
+        ("POST", concat!("Processes('Nope')/", schema_alias!(), ".ExecuteWithReturn"), Some("{}")),
         ("PUT", "Cubes('C')", Some("{}")),
         ("PATCH", "Cubes('Nope')", Some("{}")),
         ("DELETE", "Dimensions('Nope')", None),
@@ -1768,7 +1774,7 @@ fn failing_process_runs_later_as_at_once() {
             // (Code that does not compile may be refused when it is saved.)
             continue;
         }
-        for action in ["tm1.ExecuteWithReturn", "tm1.Execute"] {
+        for action in [concat!(schema_alias!(), ".ExecuteWithReturn"), concat!(schema_alias!(), ".Execute")] {
             let path = format!("Processes('{name}')/{action}");
             put(&s, "a", "v", 1);
             let now = call(&s, "POST", &path, &[], Some("{}"));
@@ -1798,7 +1804,7 @@ fn a_cancelled_request_has_a_result() {
     let s = small_configured(|c| c.server.max_async_jobs = 1);
     put(&s, "a", "v", 1);
     process(&s, "Spin", "CellPutN(99, 'C', 'a', 'v');\nWHILE(1 = 1);\nEND;\n");
-    let at = begin(&s, "POST", "Processes('Spin')/tm1.ExecuteWithReturn", &[], Some("{}"));
+    let at = begin(&s, "POST", concat!("Processes('Spin')/", schema_alias!(), ".ExecuteWithReturn"), &[], Some("{}"));
     assert!(cancel_thread(&s, "Spin", 20), "the run never showed up to be cancelled");
     let done = finish(&s, &at, &[]);
     let inner = embedded(&done);
@@ -2115,7 +2121,7 @@ fn a_client_gone_before_the_202() {
     // (Whatever was started ends: the last request answered at once sees
     // a value that one of them wrote, or none.)
     let deadline = Instant::now() + Duration::from_secs(20);
-    while s.get("Threads").text.contains("tm1.Update") {
+    while s.get("Threads").text.contains(concat!(schema_alias!(), ".Update")) {
         assert!(Instant::now() < deadline, "writes of clients gone still run: {}", s.threads());
         std::thread::sleep(Duration::from_millis(10));
     }

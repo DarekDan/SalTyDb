@@ -3,6 +3,8 @@
 //! changes to the objects a process is using, malformed code. Each run
 //! ends within its deadline and the server answers as before.
 
+use saltydb_server::schema_alias;
+
 use crate::*;
 
 fn srv() -> Arc<Server> {
@@ -398,7 +400,7 @@ fn a_process_saving_data_while_writers_write() {
     let writer = std::thread::spawn(move || {
         let mut n = 0u64;
         while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-            let a = s2.post("Cubes('C')/tm1.Update", update("c", "w", (n + 1) as f64));
+            let a = s2.post(concat!("Cubes('C')/", schema_alias!(), ".Update"), update("c", "w", (n + 1) as f64));
             assert_eq!(a.status, 204, "{}", a.text);
             n += 1;
         }
@@ -429,7 +431,9 @@ fn a_chore_of_a_process_that_never_ends_is_cancelled() {
     );
     if a.status == 201 {
         let s2 = s.clone();
-        let h = std::thread::spawn(move || s2.post("Chores('SpinChore')/tm1.Execute", json!({})));
+        let h = std::thread::spawn(move || {
+            s2.post(concat!("Chores('SpinChore')/", schema_alias!(), ".Execute"), json!({}))
+        });
         assert!(cancel_thread(&s, "Spin", 20), "the chore's run never showed up");
         within(30, "the chore stops", move || h.join().unwrap());
     }
@@ -442,7 +446,9 @@ fn a_run_inside_a_sandbox_that_is_deleted_meanwhile() {
     s.ok("POST", "Sandboxes", json!({ "Name": "Box", "IncludeInSandboxDimension": false }));
     process(&s, "Slow", "i = 0;\nWHILE(i < 3000000);\n i = i + 1;\nEND;\nCellPutN(8, 'C', 'b', 'v');\n");
     let s2 = s.clone();
-    let h = std::thread::spawn(move || s2.post("Processes('Slow')/tm1.ExecuteWithReturn?!sandbox=Box", json!({})));
+    let h = std::thread::spawn(move || {
+        s2.post(concat!("Processes('Slow')/", schema_alias!(), ".ExecuteWithReturn?!sandbox=Box"), json!({}))
+    });
     std::thread::sleep(Duration::from_millis(100));
     let d = s.delete("Sandboxes('Box')");
     survived(&s, &d, "a sandbox deleted under a run");

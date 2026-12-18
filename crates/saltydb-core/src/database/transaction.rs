@@ -88,6 +88,10 @@ pub struct Transaction<'a> {
     /// and whether one was asked for.
     pub(super) refuse: Option<fn(&Op) -> bool>,
     pub(super) refused: bool,
+    /// Whether its operations were taken without being staged on its model
+    /// (see [`Self::execute_to_commit`]): what staging them refuses is
+    /// refused by the commit, before it takes the gate.
+    pub(super) unstaged: bool,
 }
 
 impl<'a> Transaction<'a> {
@@ -341,6 +345,17 @@ impl Transaction<'_> {
         self.last = None;
         let cache_limit = self.db.config.engine.consolidation_cache_entries.max(1);
         let ops = self.db.place_new_cubes(&self.model, ops);
+        // On a cluster, a publish is worked out here, on the transaction's
+        // model, into the writes and the discard it comes to (see
+        // `Database::publish_resolved`).
+        let ops = match self.db.config.sharding.role.is_some() {
+            true => {
+                let (ops, left_out) = self.db.routed(|| super::publish_resolved(&self.model, ops))?;
+                super::report_left_out(left_out);
+                ops
+            }
+            false => ops,
+        };
         let plain_clears = !self.keep_effects
             && (!self.staged_model || self.ops.iter().all(|o| o.leaves_cells() || o.cell_writes().is_some()))
             && !ops.is_empty()
@@ -391,100 +406,7 @@ impl Transaction<'_> {
             self.ops.extend(ops);
             return Ok(());
         }
-        // Sandbox writes leave base cells untouched and mutate only the
-        // transaction's copy of the target sandbox: stage them in place on
-        // `self.model` without deep-cloning the catalog per cell write, and
-        // coalesce consecutive writes to the same (owner, sandbox, cube).
-        if !self.keep_effects && !ops.is_empty() && ops.iter().all(|o| matches!(o, Op::SandboxWrite { .. })) {
-            for op in &ops {
-                let Op::SandboxWrite { owner, name, cube, cells } = op else { unreachable!() };
-                check_sandbox_write(&self.model, owner, name, cube, cells)?;
-            }
-            let mut none = Vec::new();
-            let mut cached = self.read_model.lock();
-            if cached.as_ref().is_some_and(|m| Arc::strong_count(m) > 1) {
-                *cached = None;
-            }
-            let mut held_sb = Vec::new();
-            let mut cached_shared_sandboxes = false;
-            if let Some(m) = cached.as_mut() {
-                if let Some(inner) = Arc::get_mut(m) {
-                    cached_shared_sandboxes = Arc::ptr_eq(&inner.sandboxes, &self.model.sandboxes);
-                    for op in &ops {
-                        if let Op::SandboxWrite { owner, name, .. } = op {
-                            let k = (NameKey::new(owner), NameKey::new(name));
-                            if let Some(sb) = inner.sandboxes.get(&k) {
-                                sb.clear_seen();
-                            }
-                            if !cached_shared_sandboxes {
-                                if let Some(sb) = Arc::make_mut(&mut inner.sandboxes).shift_remove(&k) {
-                                    held_sb.push(k);
-                                    drop(sb);
-                                }
-                            }
-                        }
-                    }
-                    if cached_shared_sandboxes {
-                        // Drop cached's Arc reference to `sandboxes` so `self.model.sandboxes`
-                        // has strong_count == 1 and mutates in-place without cloning the map!
-                        inner.sandboxes = Arc::default();
-                    }
-                }
-            }
-            for op in &ops {
-                if let Op::SandboxWrite { owner, name, .. } = op {
-                    let k = (NameKey::new(owner), NameKey::new(name));
-                    if let Some(sb) = self.model.sandboxes.get(&k) {
-                        sb.clear_seen();
-                    }
-                }
-            }
-            for op in &ops {
-                stage(&mut self.model, op, &mut none, cache_limit, self.now)?;
-            }
-            debug_assert!(none.is_empty(), "sandbox writes produce no base cell effects");
-            self.staged_model = true;
-            if let Some(m) = cached.as_mut() {
-                if let Some(inner) = Arc::get_mut(m) {
-                    if cached_shared_sandboxes {
-                        inner.sandboxes = self.model.sandboxes.clone();
-                    } else {
-                        for k in held_sb {
-                            if let Some(sb) = self.model.sandboxes.get(&k) {
-                                Arc::make_mut(&mut inner.sandboxes).insert(k, sb.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            drop(cached);
-            for op in ops {
-                match (self.ops.last_mut(), op) {
-                    (
-                        Some(Op::SandboxWrite { owner: lo, name: ln, cube: lc, cells: into }),
-                        Op::SandboxWrite { owner, name, cube, cells },
-                    ) if *lo == owner && *ln == name && *lc == cube => {
-                        into.extend(cells);
-                    }
-                    (_, op) => self.ops.push(op),
-                }
-            }
-            return Ok(());
-        }
-        // Own the cubes written before staging, so their private copies
-        // start from a state no other writer changes afterwards.
-        for op in &ops {
-            // Increments are relative: they need no ownership.
-            let written = match op {
-                Op::ClearCube { cube } => Some(cube.as_str()),
-                _ => op.cell_writes().filter(|_| !op.adds()).map(|(cube, _)| cube),
-            };
-            if let Some(cube) = written {
-                if let Ok(c) = self.model.cube(cube).cloned() {
-                    self.own(&c)?;
-                }
-            }
-        }
+        self.own_written(&ops)?;
         let mut effects = Vec::new();
         // Cell writes leave the model unchanged: validate them in place.
         let cells_only = ops.iter().all(|o| o.cell_writes().is_some_and(|(cube, _)| !is_attribute_object(cube)));
@@ -551,12 +473,73 @@ impl Transaction<'_> {
                 self.effects = so_far;
                 self.keep_effects = true;
             }
-            let mut scratch = self.model.clone();
-            for op in &ops {
-                stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
+            if ops.iter().all(|o| matches!(o, Op::SandboxWrite { .. })) {
+                // Writes into sandboxes only: checked whole first, then
+                // staged on the model in place (none is staged if one
+                // fails). On a copy of the model every write copied the
+                // cells the sandbox held of the cube (a sandbox of a
+                // million cells: 12 ms a write of one cell); in place they
+                // are copied once, at the transaction's first write.
+                // Validate before touching `read_model`, then preserve
+                // `read_model` when uniquely owned so mixed `CellGet*` /
+                // `CellPut*` TI loops do not re-clone `Model` per cell.
+                for op in &ops {
+                    let Op::SandboxWrite { owner, name, cube, cells } = op else { unreachable!("checked above") };
+                    stage::check_sandbox_write(&self.model, owner, name, cube, cells)?;
+                }
+                crate::sandbox::check_shares(&self.model, &ops)?;
+                let mut cached = self.read_model.lock();
+                if cached.as_ref().is_some_and(|m| Arc::strong_count(m) > 1) {
+                    *cached = None;
+                }
+                let mut held_sb = Vec::new();
+                let mut cached_shared_sandboxes = false;
+                if let Some(m) = cached.as_mut() {
+                    if let Some(inner) = Arc::get_mut(m) {
+                        cached_shared_sandboxes = Arc::ptr_eq(&inner.sandboxes, &self.model.sandboxes);
+                        for op in &ops {
+                            if let Op::SandboxWrite { owner, name, .. } = op {
+                                let k = (NameKey::new(owner), NameKey::new(name));
+                                if let Some(sb) = inner.sandboxes.get(&k) {
+                                    sb.clear_seen();
+                                }
+                                if !cached_shared_sandboxes {
+                                    if let Some(sb) = Arc::make_mut(&mut inner.sandboxes).shift_remove(&k) {
+                                        held_sb.push(k);
+                                        drop(sb);
+                                    }
+                                }
+                            }
+                        }
+                        if cached_shared_sandboxes {
+                            inner.sandboxes = Arc::default();
+                        }
+                    }
+                }
+                for op in &ops {
+                    stage(&mut self.model, op, &mut effects, cache_limit, self.now)?;
+                }
+                if let Some(m) = cached.as_mut() {
+                    if let Some(inner) = Arc::get_mut(m) {
+                        if cached_shared_sandboxes {
+                            inner.sandboxes = self.model.sandboxes.clone();
+                        } else {
+                            for k in held_sb {
+                                if let Some(sb) = self.model.sandboxes.get(&k) {
+                                    Arc::make_mut(&mut inner.sandboxes).insert(k, sb.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut scratch = self.model.clone();
+                for op in &ops {
+                    stage(&mut scratch, op, &mut effects, cache_limit, self.now)?;
+                }
+                self.model = scratch;
+                *self.read_model.lock() = None;
             }
-            self.model = scratch;
-            *self.read_model.lock() = None;
         }
         Effect::gather_purges(&mut effects);
         self.apply_private(&effects);
@@ -621,9 +604,72 @@ impl Transaction<'_> {
                 {
                     into.extend(cells)
                 }
+                (
+                    Some(Op::SandboxWrite { owner: lo, name: ln, cube: lc, cells: into }),
+                    Op::SandboxWrite { owner, name, cube, cells },
+                ) if *lo == owner && *ln == name && *lc == cube => into.extend(cells),
                 (_, op) => self.ops.push(op),
             }
         }
+        Ok(())
+    }
+
+    /// Owns the cubes `ops` write, before they are staged, so their
+    /// private copies start from a state no other writer changes
+    /// afterwards.
+    fn own_written(&mut self, ops: &[Op]) -> Result<()> {
+        for op in ops {
+            // Increments are relative: they need no ownership.
+            let written = match op {
+                Op::ClearCube { cube } => Some(cube.as_str()),
+                _ => op.cell_writes().filter(|_| !op.adds()).map(|(cube, _)| cube),
+            };
+            if let Some(cube) = written {
+                if let Ok(c) = self.model.cube(cube).cloned() {
+                    self.own(&c)?;
+                }
+            }
+            // A publish writes the cubes of the sandbox's changes. (A cube
+            // the sandbox comes to change before the commit is not owned:
+            // a publish at a revision is then refused, and made again.)
+            if let Op::PublishSandbox { owner, name, .. } = op {
+                let cubes = self.model.sandbox(owner, name).map(|s| s.cubes()).unwrap_or_default();
+                for cube in cubes {
+                    if let Ok(c) = self.model.cube(&cube).cloned() {
+                        self.own(&c)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::execute`] of the operations of a transaction that commits
+    /// next with nothing else (`Database::execute`). Publishes of
+    /// sandboxes alone, on a database on its own, are not staged here: the
+    /// commit works them out on the model as it is then, before it takes
+    /// the gate and where anything they depend on changed under it, and
+    /// what they come to here was never used. (Each was worked out here
+    /// once more for nothing: whether a rule calculates each of its cells
+    /// was asked once more than the commit asks it.) The cubes
+    /// they write are owned here as before, and what staging them refuses
+    /// (a sandbox that is gone or changed since its revision, a lock, a
+    /// total, a value a cell cannot take) the commit refuses with the same
+    /// error before it takes the gate.
+    pub(super) fn execute_to_commit(&mut self, ops: Vec<Op>) -> Result<()> {
+        let alone = self.db.config.sharding.role.is_none()
+            && self.ops.is_empty()
+            && self.refuse.is_none()
+            && !ops.is_empty()
+            && ops.iter().all(|o| matches!(o, Op::PublishSandbox { .. }));
+        if !alone {
+            return self.execute(ops);
+        }
+        self.own_written(&ops)?;
+        self.keep_effects = true;
+        self.staged_model = true;
+        self.unstaged = true;
+        self.ops = ops;
         Ok(())
     }
 
@@ -1042,7 +1088,11 @@ impl Transaction<'_> {
         // delete would have purged it had the transaction committed first.
         // (Worked out only when the operations are staged again.)
         let mut then: Option<Vec<Then>> = None;
+        // What the publishes among the operations left out for a rule, said
+        // once the commit is done (as the last staging decided it).
+        let left_out = std::cell::RefCell::new(Vec::new());
         let restage = |current: &Model, ops: &[Op], then: Option<&[Then]>, now: u64| -> Result<Restaged> {
+            left_out.borrow_mut().clear();
             let mut model = current.clone();
             let mut effects = Vec::new();
             let mut followed = Vec::new();
@@ -1057,13 +1107,25 @@ impl Transaction<'_> {
                         ))
                     }
                 };
+                // A publish, worked out here (as it commits: see below)
+                // into the writes and the discard it comes to, which are
+                // what is logged.
+                if let Op::PublishSandbox { owner, name, at_revision } = op {
+                    let (resolved, lines) = super::stage::publish_ops(&model, owner, name, *at_revision)?;
+                    for op in &resolved {
+                        stage(&mut model, op, &mut effects, cache_limit, now)?;
+                    }
+                    left_out.borrow_mut().extend(lines);
+                    followed.push((i, resolved));
+                    continue;
+                }
                 match dims.map_or(Followed::Same, |dims| follow(op, dims, &model)) {
                     Followed::Same => stage(&mut model, op, &mut effects, cache_limit, now)?,
                     Followed::Changed(op) => {
                         stage(&mut model, &op, &mut effects, cache_limit, now)?;
-                        followed.push((i, Some(*op)));
+                        followed.push((i, vec![*op]));
                     }
-                    Followed::Gone => followed.push((i, None)),
+                    Followed::Gone => followed.push((i, Vec::new())),
                 }
             }
             Ok((model, effects, followed))
@@ -1079,17 +1141,35 @@ impl Transaction<'_> {
         // when they were staged are staged again if a sandbox was written
         // since (the count is read before the copy is made).
         let copies = self.ops.iter().any(super::stage::copies_sandbox_contents);
+        // A publish leaves out the cells a rule calculates as it commits,
+        // on the data the commit lands on (where no cell is written and no
+        // sandbox changes: under the gate). It is worked out before the
+        // gate, with what that depends on (`publish_inputs`, taken first),
+        // and that is kept under the gate where none of it has changed
+        // since; otherwise, or where that cannot be known (rules that read
+        // the clock, a model change in the transaction), it is worked out
+        // again under the gate. (Worked out under the gate alone, a publish
+        // of 200,000 cells held off every writer of the database for as
+        // long as it took.)
+        let publishes = self.ops.iter().any(|o| matches!(o, Op::PublishSandbox { .. }));
         let (gate, current, (mut model, effects, followed)) = loop {
-            let mut ahead: Option<(u64, u64, Restaged)> = None;
+            let mut ahead: Option<(u64, u64, Restaged, Option<Vec<u64>>)> = None;
             {
                 let writes = db.sandbox_writes();
                 let current = db.model();
                 let stale = copies && writes != self.sandbox_writes;
-                if !(current.generation == self.base_generation && self.keep_effects) || stale {
+                if !(current.generation == self.base_generation && self.keep_effects) || stale || publishes {
                     let moved = current.generation != self.base_generation;
                     let then =
                         moved.then(|| then.get_or_insert_with(|| self.staged_dimensions(cache_limit)).as_slice());
-                    ahead = Some((current.generation, writes, restage(&current, &self.ops, then, self.now)?));
+                    let inputs = publishes.then(|| super::publish::publish_inputs(&current, &self.ops)).flatten();
+                    match restage(&current, &self.ops, then, self.now) {
+                        Ok(restaged) => ahead = Some((current.generation, writes, restaged, inputs)),
+                        // (Decided under the gate, on the data as it is
+                        // then: a lock may have gone meanwhile.)
+                        Err(_) if publishes && !self.unstaged => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             #[cfg(test)]
@@ -1102,11 +1182,25 @@ impl Transaction<'_> {
             // (Under the gate, no sandbox is written.)
             let writes = db.sandbox_writes();
             let fresh = |staged_at: u64| !copies || staged_at == writes;
+            // (A publish's inputs as they are now, under the gate, against
+            // those it was worked out with.)
+            let unchanged = |inputs: &Option<Vec<u64>>| {
+                !publishes || inputs.is_some() && *inputs == super::publish::publish_inputs(&current, &self.ops)
+            };
             let restaged = match ahead {
-                Some((generation, at, restaged)) if generation == current.generation && fresh(at) => restaged,
+                Some((generation, at, restaged, inputs))
+                    if generation == current.generation && fresh(at) && unchanged(&inputs) =>
+                {
+                    #[cfg(test)]
+                    if publishes {
+                        PUBLISHES_KEPT.with(|n| n.set(n.get() + 1));
+                    }
+                    restaged
+                }
                 None if current.generation == self.base_generation
                     && self.keep_effects
-                    && fresh(self.sandbox_writes) =>
+                    && fresh(self.sandbox_writes)
+                    && !publishes =>
                 {
                     (std::mem::take(&mut self.model), std::mem::take(&mut self.effects), Vec::new())
                 }
@@ -1129,14 +1223,10 @@ impl Transaction<'_> {
             };
             break (gate, current, restaged);
         };
-        // Logged as staged: with the addresses followed to their elements.
-        for (i, op) in followed.into_iter().rev() {
-            match op {
-                Some(op) => self.ops[i] = op,
-                None => {
-                    self.ops.remove(i);
-                }
-            }
+        // Logged as staged: with the addresses followed to their elements,
+        // and a publish as the writes and the discard it came to.
+        for (i, ops) in followed.into_iter().rev() {
+            self.ops.splice(i..=i, ops);
         }
         // Written here, under the gate; made durable after the gate is
         // released, so the writers held off by a model change wait for its
@@ -1180,6 +1270,7 @@ impl Transaction<'_> {
         db.notify_catalog();
         db.wal.wait_durable(lsn)?;
         audit_model_changes(db, &self.ops, now);
+        super::report_left_out(left_out.take());
         Ok(lsn)
     }
 }
@@ -1211,6 +1302,11 @@ pub(super) static RESTAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 #[cfg(test)]
 thread_local! {
+    /// Run once by a publish of this thread on a cluster once it has been
+    /// worked out, before it is sent (the tests: a rule's condition changed
+    /// in that moment).
+    pub(super) static PUBLISH_RESOLVED: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
+        const { std::cell::RefCell::new(None) };
     /// Run once by a commit of this thread just before it takes the gate
     /// alone (the tests: a model change committed in that moment).
     pub(super) static BEFORE_GATE: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
@@ -1219,6 +1315,12 @@ thread_local! {
     /// a file of spilled cells (the tests: which locks it holds then).
     pub(super) static SPILLED: std::cell::RefCell<Option<Box<dyn FnOnce(&Database)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Publishes of this thread whose writes, worked out before the gate,
+    /// were kept under it (see `publish_inputs`).
+    pub(super) static PUBLISHES_KEPT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Times this thread worked out what a publish comes to
+    /// (`stage::publish_ops`).
+    pub(crate) static PUBLISHES_WORKED_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Times this thread worked out what a transaction's addresses meant
     /// while it held the gate alone.
     pub(super) static STAGED_UNDER_GATE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1227,7 +1329,9 @@ thread_local! {
 /// A model staged again, what it does to the cells, and the operations
 /// whose cell addresses were followed to other ids (by their place among
 /// the operations; `None`: left out, every element it addressed is gone).
-type Restaged = (Model, Vec<Effect>, Vec<(usize, Option<Op>)>);
+/// The model staged again, its effects, and the operations logged in place
+/// of some (by position: none where an operation is gone).
+type Restaged = (Model, Vec<Effect>, Vec<(usize, Vec<Op>)>);
 
 /// What an operation's cell addresses meant when it was staged.
 enum Then {

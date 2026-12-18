@@ -326,46 +326,60 @@ fn write_member_prefix(
     Ok(!first)
 }
 
+/// Max direct-mapped member prefix slots (power of two; keeps peak streaming
+/// memory < 64 KB on huge axes while giving O(1) lookup with zero hashing).
+const MEMBER_CACHE_SLOTS: usize = 256;
+
 /// The members of a tuple written as `tuple_members` gives them, caching
-/// the serialized JSON prefix of each unique `AxisMember` on the axis.
+/// the serialized JSON prefix of unique `AxisMember`s that repeat across
+/// crossjoined tuples in a bounded direct-mapped slot table.
 fn write_tuple_members_cached(
-    w: &mut dyn std::io::Write,
+    w: &mut Vec<u8>,
     axis: &saltydb_core::mdx::AxisResult,
     at: usize,
     wanted: &[bool; 9],
-    cache: &mut Vec<Option<(bool, Box<[u8]>)>>,
+    cache: &mut Vec<(usize, bool, Box<[u8]>)>,
 ) -> std::io::Result<()> {
     let tuple = axis.tuples.at(at);
-    if cache.len() != axis.tuples.members().len() {
-        cache.clear();
-        cache.resize(axis.tuples.members().len(), None);
+    let cache_worth_it = axis.tuples.len() > axis.tuples.members().len();
+    if cache_worth_it && cache.is_empty() {
+        cache.resize_with(MEMBER_CACHE_SLOTS, || (usize::MAX, false, Box::new([])));
     }
-    w.write_all(b"[")?;
+    w.push(b'[');
     for (n, (m_idx, mem)) in tuple.iter_indexed().enumerate() {
         if n > 0 {
-            w.write_all(b",")?;
+            w.push(b',');
         }
-        if cache[m_idx].is_none() {
-            let mut prefix = Vec::with_capacity(128);
-            let non_empty = write_member_prefix(&mut prefix, mem.member, wanted)?;
-            cache[m_idx] = Some((non_empty, prefix.into_boxed_slice()));
-        }
-        let (has_prefix, prefix) = cache[m_idx].as_ref().expect("populated above");
-        w.write_all(b"{")?;
-        w.write_all(prefix)?;
-        let mut has_fields = *has_prefix;
+        w.push(b'{');
+        let has_prefix = if cache_worth_it {
+            let slot = &mut cache[m_idx & (MEMBER_CACHE_SLOTS - 1)];
+            if slot.0 == m_idx {
+                w.extend_from_slice(&slot.2);
+                slot.1
+            } else {
+                let mut prefix = Vec::with_capacity(128);
+                let non_empty = write_member_prefix(&mut prefix, mem.member, wanted)?;
+                w.extend_from_slice(&prefix);
+                *slot = (m_idx, non_empty, prefix.into_boxed_slice());
+                non_empty
+            }
+        } else {
+            write_member_prefix(w, mem.member, wanted)?
+        };
+        let mut has_fields = has_prefix;
         if wanted[7] {
-            w.write_all(if has_fields { b",\"DisplayInfo\":" } else { b"\"DisplayInfo\":" })?;
-            w.write_all(itoa::Buffer::new().format(mem.display_info).as_bytes())?;
+            w.extend_from_slice(if has_fields { b",\"DisplayInfo\":" } else { b"\"DisplayInfo\":" });
+            w.extend_from_slice(itoa::Buffer::new().format(mem.display_info).as_bytes());
             has_fields = true;
         }
         if wanted[8] {
-            w.write_all(if has_fields { b",\"DisplayInfoAbove\":" } else { b"\"DisplayInfoAbove\":" })?;
-            w.write_all(itoa::Buffer::new().format(mem.display_info_above).as_bytes())?;
+            w.extend_from_slice(if has_fields { b",\"DisplayInfoAbove\":" } else { b"\"DisplayInfoAbove\":" });
+            w.extend_from_slice(itoa::Buffer::new().format(mem.display_info_above).as_bytes());
         }
-        w.write_all(b"}")?;
+        w.push(b'}');
     }
-    w.write_all(b"]")
+    w.push(b']');
+    Ok(())
 }
 
 /// The properties of a member a `$select` names, in the order they are
@@ -526,7 +540,7 @@ pub(super) fn write_items(
         Some(Node::Edge(..)) => edge_props(opts),
         _ => None,
     };
-    let mut member_cache: Vec<Option<(bool, Box<[u8]>)>> = Vec::new();
+    let mut member_cache: Vec<(usize, bool, Box<[u8]>)> = Vec::new();
     let mut cached_axis: usize = 0;
     let mut tuple_buf: Vec<u8> = if tuples.is_some() { Vec::with_capacity(1 << 15) } else { Vec::new() };
     for (i, n) in shown.enumerate() {

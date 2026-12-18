@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn pattern_letters_as_the_reference_server_writes_them() {
         let at = 21550.75;
-        for (pattern, tm1) in [
+        for (pattern, expected) in [
             ("y|yy|yyy|yyyy", "2019|19|2019|2019"),
             ("M|MM|MMM|MMMM", "1|01|Jan|January"),
             ("E|EEE|EEEE", "Tue|Tue|Tuesday"),
@@ -450,14 +450,14 @@ mod tests {
             ("q|qq|qqq|qqqq", "1|01|Q1|1st quarter"),
             ("D|DDD|w|u|k|K|S|SSS|G", "1|001|1|2019|18|6|0|000|AD"),
         ] {
-            assert_eq!(format_date(at, pattern), tm1, "{pattern}");
+            assert_eq!(format_date(at, pattern), expected, "{pattern}");
         }
         assert_eq!(format_date(at + 200.0, "Q|QQ|QQQ|QQQQ"), "3|03|Q3|3rd quarter");
         // Weeks around the ends of years, as the reference server writes them (US weeks).
-        for (days, tm1) in
+        for (days, expected) in
             [(364.0, "1 365 2019"), (733.0, "2 3 2021"), (368.0, "1 4 2020"), (731.0, "1 1 2021"), (-1.0, "1 365 2018")]
         {
-            assert_eq!(format_date(at + days, "w D yyyy"), tm1, "{days}");
+            assert_eq!(format_date(at + days, "w D yyyy"), expected, "{days}");
         }
         // ISO weeks elsewhere: 2021-01-03 is a Sunday of week 53 of 2020,
         // 2019-12-31 a Tuesday of week 1 of 2020, 2019-01-01 in week 1.

@@ -127,7 +127,7 @@ pub const COMMAND_ENVIRONMENT: &[&str] = &["PATH", "LANG", "TMPDIR"];
 pub struct Env {
     /// Relative file names (data sources, `ASCIIOutput`) resolve here.
     pub file_root: PathBuf,
-    /// The user the process runs for (`TM1User()`).
+    /// The user the process runs for (`compat::CLIENT_USER`).
     pub user: String,
     /// Deepest `ExecuteProcess` nesting.
     pub max_depth: usize,

@@ -25,6 +25,8 @@
 //! The thread counts double up to the machine's own threads (and those):
 //! a machine of many cores shows what one of a few cannot.
 
+use saltydb_core::name_prefix;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -751,7 +753,12 @@ fn an_element_added_with_its_cell_is_never_seen_without_it() {
         });
         for _ in 0..4 {
             sc.spawn(move || {
-                let q = mdx::parse_query("SELECT {TM1SUBSETALL([K].[K])} ON 0 FROM [A] WHERE ([M].[M].[x])").unwrap();
+                let q = mdx::parse_query(concat!(
+                    "SELECT {",
+                    name_prefix!(),
+                    "SUBSETALL([K].[K])} ON 0 FROM [A] WHERE ([M].[M].[x])"
+                ))
+                .unwrap();
                 let mut seen = 0;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) || seen == 0 {
                     let r = mdx::execute(&db.model(), &q, MdxOptions::default(), &saltydb_core::mdx::AllowAll).unwrap();
@@ -1078,4 +1085,95 @@ fn a_total_over_cells_moved_together_never_changes() {
     assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 100, "the readers read");
     let after: Vec<f64> = std::iter::once(&world).chain(&territories).map(run).collect();
     close(&after, &before);
+}
+
+/// A publish of a sandbox of 200,000 cells beside a writer of another cube
+/// (cube Big of 500 by 400 cells, a rule over all of it whose condition
+/// reads cube Flags, holding none): how long the publish takes alone and
+/// beside the writer, and the longest the other writer's write of one cell
+/// waits meanwhile. Medians of five rounds.
+#[test]
+#[ignore = "performance measurement"]
+fn a_publish_beside_a_writer_of_another_cube() {
+    let element = |d: &str, n: String| Op::AddElement {
+        dimension: d.into(),
+        hierarchy: String::new(),
+        name: n,
+        element_type: saltydb_core::ElementType::Numeric,
+    };
+    let (mut alone, mut totals, mut waits) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = saltydb_core::DatabaseConfig::in_dir("Pub", dir.path());
+        c.storage.sync_mode = saltydb_core::config::SyncMode::Never;
+        let db = Arc::new(Database::open(c).unwrap());
+        let mut ops = Vec::new();
+        for (d, n) in [("X", 500), ("Y", 400), ("F", 1)] {
+            ops.push(Op::CreateDimension { name: d.into() });
+            ops.extend((0..n).map(|i| element(d, format!("{d}{i}"))));
+        }
+        for (cube, dims) in [("Big", ["X", "Y"]), ("Flags", ["Y", "F"]), ("Side", ["Y", "F"])] {
+            ops.push(Op::CreateCube { name: cube.into(), dimensions: dims.map(String::from).to_vec() });
+        }
+        ops.push(Op::CreateSandbox { owner: "ann".into(), name: "S".into() });
+        db.execute(ops).unwrap();
+        let rules = "[] = N: IF(DB('Flags', !Y, 'F0') > 0, 1, STET);";
+        db.execute(vec![Op::SetRules { cube: "Big".into(), rules: Some(rules.into()) }]).unwrap();
+        let model = db.model();
+        let big = model.cube("Big").unwrap();
+        let first = model.resolve(big, &["X0".into(), "Y0".into()]).unwrap();
+        let cells: Vec<CellWrite> = (0..500u32)
+            .flat_map(|x| (0..400u32).map(move |y| (x, y)))
+            .map(|(x, y)| CellWrite { coords: vec![first[0] + x, first[1] + y], value: CellValue::Number(1.0) })
+            .collect();
+        drop(model);
+        let fill = |v: f64| {
+            let cells = cells.iter().map(|c| CellWrite { coords: c.coords.clone(), value: CellValue::Number(v) });
+            let cells = cells.collect();
+            db.execute(vec![Op::SandboxWrite { owner: "ann".into(), name: "S".into(), cube: "Big".into(), cells }])
+                .unwrap();
+        };
+        let publish = || {
+            let began = Instant::now();
+            db.execute(vec![Op::PublishSandbox { owner: "ann".into(), name: "S".into(), at_revision: None }]).unwrap();
+            began.elapsed()
+        };
+        fill(1.0);
+        alone.push(publish().as_secs_f64() * 1000.0);
+        fill(2.0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (total, wait) = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let mut longest = std::time::Duration::ZERO;
+                let mut i = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let began = Instant::now();
+                    db.write_cell("Side", &[format!("Y{}", i % 400).as_str().into(), "F0".into()], f64::from(i))
+                        .unwrap();
+                    longest = longest.max(began.elapsed());
+                    i += 1;
+                }
+                longest
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let total = publish();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (total, writer.join().unwrap())
+        });
+        assert_eq!(db.model().sandbox("ann", "S").unwrap().changed_cells(), 0);
+        totals.push(total.as_secs_f64() * 1000.0);
+        waits.push(wait.as_secs_f64() * 1000.0);
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    println!(
+        "publish of 200,000 cells: {:.0} ms alone (rounds {alone:.0?}), {:.0} ms beside the writer (rounds {totals:.0?}); \
+         the other writer's longest wait {:.1} ms (rounds {waits:.1?})",
+        median(&mut alone.clone()),
+        median(&mut totals.clone()),
+        median(&mut waits.clone())
+    );
 }

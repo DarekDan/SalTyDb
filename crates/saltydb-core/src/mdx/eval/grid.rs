@@ -955,9 +955,8 @@ impl<'a> Evaluator<'a> {
                 None => Cell::Read(others + leaf_rows[0] * read_strides[calc_axis]),
                 Some(c) => {
                     let prog = prog_table[c as usize].as_ref().expect("compiled");
-                    let v = run_block(prog, &|leaf| {
-                        as_value(&read[others + leaf_rows[leaf] * read_strides[calc_axis]])
-                    });
+                    let v =
+                        run_block(prog, &|leaf| as_value(&read[others + leaf_rows[leaf] * read_strides[calc_axis]]));
                     Cell::Calculated(if matches!(v, V::Num(x) if x == 0.0) { V::Empty } else { v }, c)
                 }
             }
@@ -1024,8 +1023,7 @@ impl<'a> Evaluator<'a> {
         let mut any_custom_fmt = false;
         for (c, prog) in prog_table.iter().enumerate() {
             if prog.is_some() {
-                let f: Arc<str> =
-                    self.calcs[c].format.as_deref().map_or_else(|| plain_format.clone(), Arc::from);
+                let f: Arc<str> = self.calcs[c].format.as_deref().map_or_else(|| plain_format.clone(), Arc::from);
                 let id = match formats_vec.iter().position(|k| Arc::ptr_eq(k, &f) || **k == *f) {
                     Some(at) => at as u16,
                     None if formats_vec.len() < u16::MAX as usize => {
@@ -1187,8 +1185,7 @@ impl<'a> Evaluator<'a> {
         let parts: Vec<Result<PartOut>> = if threads > 1 {
             let mut of_at = at_col.chunks_mut(per);
             let mut of_len = len_col.chunks_mut(per);
-            let mut of_fmt: Option<std::slice::ChunksMut<'_, u16>> =
-                any_custom_fmt.then(|| fmt_col.chunks_mut(per));
+            let mut of_fmt: Option<std::slice::ChunksMut<'_, u16>> = any_custom_fmt.then(|| fmt_col.chunks_mut(per));
             crate::par::scope(|s| {
                 let running: Vec<_> = values
                     .chunks_mut(per)

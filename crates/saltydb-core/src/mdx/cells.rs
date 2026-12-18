@@ -200,13 +200,7 @@ impl Cells {
         strings: impl IntoIterator<Item = (usize, String)>,
         picklists: impl IntoIterator<Item = (usize, Vec<String>)>,
     ) -> Cells {
-        let mut out = Cells {
-            formats,
-            format,
-            places: Places::Indexed { at, len },
-            coords,
-            ..Cells::default()
-        };
+        let mut out = Cells { formats, format, places: Places::Indexed { at, len }, coords, ..Cells::default() };
         for (i, s) in strings {
             values[i] = f64::from_bits(out.keep_string(&s));
         }

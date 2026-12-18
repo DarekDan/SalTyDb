@@ -70,6 +70,19 @@ if (args.length) {
   process.exit(2);
 }
 
+/**
+ * Code alignment for measurement builds only: with one code generation unit
+ * a crate, a change anywhere moves the functions and loops after it, and
+ * the same code ran a few ms faster or slower from build to build (the
+ * million-cell cellsets: +4.5 ms with no change to them). Aligning every
+ * function to 64 bytes and every loop to 64 takes that out of the
+ * comparison. Released programs are built without it. Joined with the
+ * target's own flags (.cargo/config.toml), which a RUSTFLAGS would replace.
+ * (Set before the suites are built below: declared after them, it was not
+ * yet set when the first was.)
+ */
+const ALIGNED = 'target.\'cfg(all())\'.rustflags=["-C","llvm-args=-align-all-functions=6","-C","llvm-args=-align-loops=64"]';
+
 const cargo = findCargo();
 const targetDir = process.env.CARGO_TARGET_DIR || path.join(root, 'target', 'perf');
 const suites = JSON.parse(fs.readFileSync(path.join(here, 'suites.json'), 'utf8')).suites;
@@ -263,11 +276,11 @@ function findCargo() {
   return fs.existsSync(home) ? home : 'cargo';
 }
 
-/** Builds a suite's test binary (release) and gives its path. */
+/** Builds a suite's test binary (release, aligned) and gives its path. */
 function binary(suite) {
   const out = execFileSync(
     cargo,
-    ['test', '--offline', '--release', '-p', suite.package, '--test', suite.test, '--no-run', '--message-format=json'],
+    ['test', '--offline', '--release', '--config', ALIGNED, '-p', suite.package, '--test', suite.test, '--no-run', '--message-format=json'],
     { cwd: root, env: { ...process.env, CARGO_TARGET_DIR: targetDir }, encoding: 'utf8', maxBuffer: 256 << 20, stdio: ['ignore', 'pipe', quiet ? 'ignore' : 'inherit'] },
   );
   for (const line of out.split('\n')) {

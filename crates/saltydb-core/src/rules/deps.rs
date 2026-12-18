@@ -15,6 +15,9 @@ pub(super) struct Reach {
     /// Whether the rules of the cube or of one of these hold a condition
     /// that reads cells (see `Compiled::cell_conditions`).
     pub(super) cell_conditions: bool,
+    /// Whether the rules of the cube or of one of these read the clock
+    /// (see `Compiled::clock`).
+    pub(super) clock: bool,
     pub(super) dims: Option<Vec<String>>,
 }
 
@@ -27,6 +30,9 @@ thread_local! {
     pub(super) static REACH: std::cell::RefCell<FxHashMap<RulesKey, Option<Arc<Reach>>>> = std::cell::RefCell::new(FxHashMap::default());
     /// `rules_structure` per model generation.
     pub(super) static STRUCTURES: std::cell::RefCell<FxHashMap<RulesKey, u64>> = std::cell::RefCell::new(FxHashMap::default());
+    /// Whether rules of the model may read the clock, for rules that may
+    /// read any cube (see `any_clock`), per model generation.
+    static ANY_CLOCK: std::cell::RefCell<FxHashMap<RulesKey, bool>> = std::cell::RefCell::new(FxHashMap::default());
 }
 
 /// Entries kept in `REACH` and `STRUCTURES` (older generations pile up).
@@ -315,9 +321,10 @@ pub fn cache_report(model: &Model) -> String {
         });
         let (leaves, values, _) = cube.slice_cache().lock().held();
         let totals = cube.rule_cache_len();
-        if kept + leaves + values + totals > 0 {
+        let rule_leaves = super::kept_leaves(cube);
+        if kept + leaves + values + totals + rule_leaves > 0 {
             out.push_str(&format!(
-                "; {}: kernel cells {kept}, slice leaves {leaves}, slice totals {values}, rule totals {totals}",
+                "; {}: kernel cells {kept}, slice leaves {leaves}, slice totals {values}, rule totals {totals}, rule leaves {rule_leaves}",
                 cube.name()
             ));
         }
@@ -341,6 +348,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
     let found = (|| {
         let mut cubes: Vec<String> = Vec::new();
         let mut cell_conditions = compiled.cell_conditions;
+        let mut clock = compiled.clock;
         let mut dims: Option<Vec<String>> = compiled.dims_read.clone();
         let mut todo: Vec<String> = compiled.deps.clone()?;
         let mut seen: FxHashSet<NameKey> = FxHashSet::default();
@@ -365,6 +373,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             if let Some(Ok(other)) = rules.as_deref() {
                 todo.extend(other.deps.clone()?);
                 cell_conditions |= other.cell_conditions;
+                clock |= other.clock;
                 attributes(&other.dims_read, &mut todo)?;
                 dims = match (dims, &other.dims_read) {
                     (Some(mut d), Some(more)) => {
@@ -376,7 +385,7 @@ pub(super) fn reach(model: &Model, cube: &Cube, compiled: &Compiled) -> Option<A
             }
             cubes.push(name);
         }
-        Some(Arc::new(Reach { cubes, cell_conditions, dims }))
+        Some(Arc::new(Reach { cubes, cell_conditions, clock, dims }))
     })();
     REACH.with(|m| {
         let mut m = m.borrow_mut();
@@ -439,15 +448,73 @@ pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -
 /// compute cube names.
 pub(super) fn dependency_versions(model: &Model, cube: &Cube, compiled: &Compiled) -> Vec<u64> {
     match reach(model, cube, compiled) {
-        Some(reach) => reach.cubes.iter().map(|d| model.cube(d).map_or(u64::MAX, |c| c.read_version())).collect(),
+        Some(reach) => reach.cubes.iter().map(|d| model.cube(d).map_or(MISSING_CUBE, |c| c.read_version())).collect(),
         None => model.cubes().map(|c| c.read_version()).collect(),
     }
+}
+
+/// The version of a cube the rules read that is not there: never one a cube
+/// has, and below those of private versions (a transaction's, a sandbox's),
+/// which what is kept to be brought up to date is never kept by. (It was
+/// `u64::MAX`, among those: rules naming a missing cube kept no total of
+/// their cube, and every one was worked out again after a write.)
+const MISSING_CUBE: u64 = crate::cube::PRIVATE_VERSIONS_FROM - 1;
+
+/// Whether rules that may read any cube (a cube name worked out) may read
+/// the clock: whether any rules of the model may, by their text: a
+/// function of the clock called anywhere in it, in a comment or a quoted
+/// name too. (By the text, not compiled: rules of every cube were compiled
+/// for it otherwise.)
+fn any_clock(model: &Model, cube: &Cube) -> bool {
+    let key = rules_key(model, cube);
+    if let Some(hit) = ANY_CLOCK.with(|m| m.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let found = model.rules.values().any(|r| names_the_clock(&r.text));
+    ANY_CLOCK.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= REACH_ENTRIES {
+            m.clear();
+        }
+        m.insert(key, found);
+    });
+    found
+}
+
+/// Whether a text calls `NOW`, `TODAY` or `TIME` (in any case, a word
+/// of its own followed by `(`) anywhere.
+fn names_the_clock(text: &str) -> bool {
+    let b = text.as_bytes();
+    let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for word in [&b"NOW"[..], b"TODAY", b"TIME"] {
+        let mut at = 0;
+        while at + word.len() <= b.len() {
+            let found = b[at..at + word.len()].eq_ignore_ascii_case(word)
+                && (at == 0 || !part(b[at - 1]))
+                && b[at + word.len()..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'(');
+            if found {
+                return true;
+            }
+            at += 1;
+        }
+    }
+    false
 }
 
 /// Changes whenever data the rules can read changes.
 pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) -> u64 {
     // Data of cubes led elsewhere can change unseen: do not cache.
     if routed(|r| r.is_some_and(|r| reaches_remote(r, model, cube, compiled))) {
+        return UNCACHEABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Nor what the clock gives, which changes with nothing written: every
+    // cache of what the rules work out (totals, slices, leaves, the kernels'
+    // cells, sets of cells, figures, totals brought up to date) is kept by
+    // this stamp and keeps nothing by one of these. (A total of `NOW` came
+    // back as it was 50 ms later, until the next write.)
+    // (What the rules reach found once for both.)
+    let reach = reach(model, cube, compiled);
+    if reach.as_ref().map_or_else(|| any_clock(model, cube), |r| r.clock) {
         return UNCACHEABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // The versions mixed, each through every bit, and kept below the stamps
@@ -462,11 +529,11 @@ pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) 
     // cubes' numbers were each listed into a vector, a lookup by name a
     // cube for either.)
     let start = mix_version(0x5174_d0b5, cube.read_version());
-    let mixed = match reach(model, cube, compiled) {
+    let mixed = match reach {
         Some(reach) => {
             let found = |d: &String| model.cube(d).ok();
             let versions =
-                reach.cubes.iter().map(|d| found(d).map_or((u64::MAX, 0), |c| (c.read_version(), c.instance())));
+                reach.cubes.iter().map(|d| found(d).map_or((MISSING_CUBE, 0), |c| (c.read_version(), c.instance())));
             let mut read: smallvec::SmallVec<[(u64, u64); 16]> = versions.collect();
             let mixed = read.iter().fold(start, |m, (v, _)| mix_version(m, *v));
             read.drain(..).fold(mixed, |m, (_, i)| mix_version(m, i))
@@ -489,4 +556,48 @@ pub(super) fn mix_version(stamp: u64, version: u64) -> u64 {
         x ^ (x >> 31)
     }
     avalanche(stamp.rotate_left(17) ^ avalanche(version.wrapping_add(0x9E37_79B9_7F4A_7C15)))
+}
+
+/// Changes whenever whether a rule of `cube` calculates a cell may change
+/// with the model's generation unchanged ([`applies`] asked of the same
+/// cell): a write to the cube or to a cube its rules lead to (through
+/// `DB`, attributes rules give, other cubes' rules), and what the rules
+/// read of dimensions. A model change (rules, dimensions, attributes,
+/// locks) changes the generation, which the caller compares too. `None`
+/// where it cannot be known so: rules that read the clock or compute the
+/// name of a cube they read, or read the cubes of other nodes. Rules that
+/// do not compile, and a cube without rules: a constant (no rule
+/// calculates its cells).
+pub(crate) fn applies_stamp(model: &Model, cube: &Cube) -> Option<u64> {
+    let compiled = model.compiled_rules(cube);
+    let Some(rules) = compiled.as_deref().and_then(|r| r.as_ref().ok()) else { return Some(0) };
+    if reach(model, cube, rules)?.clock {
+        return None;
+    }
+    let stamp = dependency_stamp(model, cube, rules);
+    cacheable(stamp).then(|| mix_version(rules_structure(model, cube, rules), stamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_the_clock;
+
+    /// A function of the clock is called in a text, in any case and with
+    /// space before its `(`; a name that only begins or ends like one, or
+    /// one not called, is not.
+    #[test]
+    fn calls_of_the_clock_are_found_by_the_text() {
+        for text in ["['x'] = N: NOW();", "['x'] = S: today (1);", "['x'] = S: Time\n();", "time()"] {
+            assert!(names_the_clock(text), "{text}");
+        }
+        for text in [
+            "['x'] = N: DB('Time', !Time, 'now');",
+            "['x'] = N: TIMST(1, 'h');",
+            "['x'] = N: XNOW();",
+            "['TIME'] = N: 1;",
+            "",
+        ] {
+            assert!(!names_the_clock(text), "{text}");
+        }
+    }
 }

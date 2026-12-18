@@ -8,6 +8,12 @@
 //! file to go away (see [`Gate`]); nothing here waits by the clock except
 //! for the retention of results, which is time itself.
 
+use saltydb_server::sandbox_header;
+use saltydb_server::schema_alias;
+use saltydb_server::type_namespace;
+
+use saltydb_server::compat::SCHEMA_ALIAS;
+
 use super::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -244,7 +250,7 @@ impl Gate {
     }
 }
 
-const RUN_GATE: &str = "Processes('Gate')/tm1.ExecuteWithReturn";
+const RUN_GATE: &str = concat!("Processes('Gate')/", schema_alias!(), ".ExecuteWithReturn");
 
 /// Creates (or replaces) a process as `who`.
 #[track_caller]
@@ -272,7 +278,7 @@ fn statuses(batch: &Value) -> Vec<i64> {
 }
 
 fn write(id: &str, group: Option<&str>, a: &str, v: i64) -> Value {
-    let mut r = json!({ "id": id, "method": "POST", "url": "Cubes('C')/tm1.Update",
+    let mut r = json!({ "id": id, "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update"),
         "headers": { "Content-Type": "application/json" }, "body": update(a, "v", v) });
     if let Some(g) = group {
         r["atomicityGroup"] = json!(g);
@@ -355,9 +361,9 @@ fn an_embedded_result_states_the_length_of_its_body() {
     let batch = json!({ "requests": [write("1", None, "a", 1), { "id": "2", "method": "GET", "url": "Cubes('C')?$select=Name" }] });
     let jobs = [
         (later(&s, "POST", "$batch", &[], &batch), 200),
-        (later(&s, "POST", "Cubes('C')/tm1.Update", &[], &update("b", "v", 2)), 204),
+        (later(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[], &update("b", "v", 2)), 204),
         (later(&s, "GET", "Dimensions('Nope')", &[], &Value::Null), 404),
-        (later(&s, "POST", "Cubes('C')/tm1.Update", &[], &update("Tot", "v", 2)), 400),
+        (later(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[], &update("Tot", "v", 2)), 400),
     ];
     for (job, status) in jobs {
         let a = result(&s, &job, &[]);
@@ -452,7 +458,7 @@ fn a_large_atomic_batch_run_as_a_job_is_seen_whole_or_not_at_all() {
     s.ok("POST", "Cubes", cube("Stock", &["Depot", "Kind"]));
     let requests: Vec<Value> = (0..n)
         .map(|i| {
-            json!({ "id": i.to_string(), "atomicityGroup": "g", "method": "POST", "url": "Cubes('Stock')/tm1.Update",
+            json!({ "id": i.to_string(), "atomicityGroup": "g", "method": "POST", "url": concat!("Cubes('Stock')/", schema_alias!(), ".Update"),
                 "headers": { "Content-Type": "application/json" },
                 "body": { "Cells": [{ "Tuple": [format!("d{i}"), "qty"] }], "Value": 1 } })
         })
@@ -524,7 +530,7 @@ fn references_that_lead_nowhere_in_a_batch_run_as_a_job() {
         { "id": "b", "method": "GET", "url": "$none/Hierarchies" },
         { "id": "c", "method": "GET", "url": "$z" },
         { "id": "in", "method": "POST", "url": "$batch", "headers": h, "body": { "requests": [write("1", None, "b", 8)] } },
-        { "id": "w", "method": "POST", "url": "Cubes('C')/tm1.Update", "headers": h, "body": update("a", "v", 6) },
+        { "id": "w", "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update"), "headers": h, "body": update("a", "v", 6) },
         { "id": "z", "method": "GET", "url": "Cubes('C')?$select=Name" } ] });
     let started = call(&s, "POST", "$batch", &[LATER], &batch);
     let a = match started.status {
@@ -585,7 +591,7 @@ fn a_session_closed_by_its_user_while_its_job_runs() {
     let job = later(&s, "POST", RUN_GATE, &session, &json!({}));
     gate.entered();
     assert_eq!(call(&s, "GET", &job, &session, &Value::Null).status, 202);
-    let closed = call(&s, "POST", "ActiveSession/tm1.Close", &session, &json!({}));
+    let closed = call(&s, "POST", concat!("ActiveSession/", schema_alias!(), ".Close"), &session, &json!({}));
     assert!(closed.status < 300, "{} {}", closed.status, closed.text);
     assert_eq!(call(&s, "GET", &job, &session, &Value::Null).status, 401, "a closed session still reads");
     gate.open();
@@ -613,7 +619,7 @@ fn a_session_closed_by_an_administrator_while_its_job_runs() {
     let listed = call(&s, "GET", &format!("Sessions({number})?$expand=Threads"), &admin, &Value::Null);
     assert_eq!(listed.status, 200, "{}", listed.text);
     assert!(listed.text.contains("Gate"), "the job is not among its session's threads: {}", listed.text);
-    let closed = call(&s, "POST", &format!("Sessions({number})/tm1.Close"), &admin, &json!({}));
+    let closed = call(&s, "POST", &format!("Sessions({number})/{SCHEMA_ALIAS}.Close"), &admin, &json!({}));
     assert!(closed.status < 300, "{} {}", closed.status, closed.text);
     assert_eq!(call(&s, "GET", &job, &session, &Value::Null).status, 401);
     gate.open();
@@ -721,10 +727,10 @@ fn a_job_is_cancelled_by_an_administrator_and_by_no_other_user() {
     assert_eq!(thread[0]["Name"], "bo", "{thread:?}");
     let id = thread[0]["ID"].as_u64().unwrap();
     assert!(running(&s, &ada, "Gate").is_empty(), "another user sees the job's thread");
-    let theirs = call(&s, "POST", &format!("Threads({id})/tm1.CancelOperation"), &ada, &json!({}));
+    let theirs = call(&s, "POST", &format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"), &ada, &json!({}));
     assert!((400..500).contains(&theirs.status), "{} {}", theirs.status, theirs.text);
     assert_eq!(call(&s, "GET", &job, &[("Authorization", &bo)], &Value::Null).status, 202);
-    let cancelled = call(&s, "POST", &format!("Threads({id})/tm1.CancelOperation"), &admin, &json!({}));
+    let cancelled = call(&s, "POST", &format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"), &admin, &json!({}));
     assert_eq!(cancelled.status, 204, "{}", cancelled.text);
     // (The gate stays shut: the run ends by the cancellation alone.)
     let a = json_result(&s, &job, &[("Authorization", &bo)]);
@@ -745,7 +751,8 @@ fn callers_without_credentials_take_no_place_among_the_jobs() {
         vec![LATER, ("Cookie", "SalTyDBSessionToken=none")],
     ] {
         for _ in 0..3 {
-            let a = call(&s, "POST", "Cubes('C')/tm1.Update", &headers, &update("a", "v", 1));
+            let a =
+                call(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &headers, &update("a", "v", 1));
             assert_eq!(a.status, 401, "{}", a.text);
             assert_eq!(a.header("Location"), None);
             let a = call(&s, "GET", "_async('0123456789abcdef0123456789abcdef')", &headers[1..], &Value::Null);
@@ -940,10 +947,10 @@ fn clients_that_go_away_before_the_answer() {
     let s = server(|c| c.server.max_async_jobs = 2);
     small(&s);
     process(&s, "Count", "CellIncrementN(1, 'C', 'a', 'w');");
-    send_and_leave(&s, "Processes('Count')/tm1.ExecuteWithReturn", "{}", 2);
+    send_and_leave(&s, concat!("Processes('Count')/", schema_alias!(), ".ExecuteWithReturn"), "{}", 2);
     let whole = update("b", "w", 7).to_string();
     for _ in 0..5 {
-        send_and_leave(&s, "Cubes('C')/tm1.Update", &whole, whole.len() / 2);
+        send_and_leave(&s, concat!("Cubes('C')/", schema_alias!(), ".Update"), &whole, whole.len() / 2);
     }
     // The whole request is run (or was dropped with its connection: then
     // it takes no place either, see below), the halves never.
@@ -953,7 +960,7 @@ fn clients_that_go_away_before_the_answer() {
     }
     let ran = usize::from(num(&s, "a", "w") == 1.0);
     until(10, "nothing of the requests left runs", || {
-        running(&s, &[], "Count").is_empty() && running(&s, &[], "tm1.Update").is_empty()
+        running(&s, &[], "Count").is_empty() && running(&s, &[], concat!(schema_alias!(), ".Update")).is_empty()
     });
     assert_eq!(cell(&s, "b", "w"), Value::Null, "half a request was run");
     // Places: the one of the request that ran, none of the others.
@@ -986,9 +993,9 @@ fn a_job_waiting_for_a_lock_ends_when_the_lock_is_given_up() {
     let s = small_server();
     let gate = Gate::new();
     lock_processes(&s, &gate);
-    let hold = later(&s, "POST", "Processes('Hold')/tm1.ExecuteWithReturn", &[], &json!({}));
+    let hold = later(&s, "POST", concat!("Processes('Hold')/", schema_alias!(), ".ExecuteWithReturn"), &[], &json!({}));
     gate.entered();
-    let want = later(&s, "POST", "Processes('Want')/tm1.ExecuteWithReturn", &[], &json!({}));
+    let want = later(&s, "POST", concat!("Processes('Want')/", schema_alias!(), ".ExecuteWithReturn"), &[], &json!({}));
     until(20, "the waiting job is a thread", || !running(&s, &[], "Want").is_empty());
     for _ in 0..20 {
         assert_eq!(call(&s, "GET", &want, &[JSON], &Value::Null).status, 202);
@@ -1012,9 +1019,9 @@ fn a_job_waiting_for_a_lock_is_cancelled_without_the_holder() {
     let s = small_server();
     let gate = Gate::new();
     lock_processes(&s, &gate);
-    let hold = later(&s, "POST", "Processes('Hold')/tm1.ExecuteWithReturn", &[], &json!({}));
+    let hold = later(&s, "POST", concat!("Processes('Hold')/", schema_alias!(), ".ExecuteWithReturn"), &[], &json!({}));
     gate.entered();
-    let want = later(&s, "POST", "Processes('Want')/tm1.ExecuteWithReturn", &[], &json!({}));
+    let want = later(&s, "POST", concat!("Processes('Want')/", schema_alias!(), ".ExecuteWithReturn"), &[], &json!({}));
     assert!(cancel_thread(&s, "Want", 20));
     // (Still held: the gate is shut.)
     let a = json_result(&s, &want, &[]);
@@ -1048,7 +1055,7 @@ fn a_user_at_their_share_of_requests_still_reads_and_deletes_their_jobs() {
     });
     assert_eq!(got, (202, 204));
     for t in running(&s, &[("Authorization", &admin)], "Gate") {
-        let path = format!("Threads({})/tm1.CancelOperation", t["ID"]);
+        let path = format!("Threads({})/{SCHEMA_ALIAS}.CancelOperation", t["ID"]);
         let a = call(&s, "POST", &path, &[("Authorization", &admin)], &json!({}));
         assert_eq!(a.status, 204, "{}", a.text);
     }
@@ -1076,8 +1083,14 @@ fn a_user_at_their_share_of_requests_can_cancel_their_own_jobs() {
     for id in ids {
         let bo2 = bo.clone();
         let cancelled = timed(&s, 10, "a user cancelling their own job at their limit", move |s| {
-            call(s, "POST", &format!("Threads({id})/tm1.CancelOperation"), &[("Authorization", &bo2)], &json!({}))
-                .status
+            call(
+                s,
+                "POST",
+                &format!("Threads({id})/{SCHEMA_ALIAS}.CancelOperation"),
+                &[("Authorization", &bo2)],
+                &json!({}),
+            )
+            .status
         });
         assert_eq!(cancelled, 204);
     }
@@ -1414,11 +1427,15 @@ fn failed_jobs_keep_their_errors_and_give_their_places_back() {
         ("GET", "Dimensions('Nope')", None),
         ("POST", "Dimensions", Some("{ \"Name\": ")),
         ("POST", "ExecuteMDX", Some("{ \"MDX\": \"SELECT FROM WHERE\" }")),
-        ("POST", "Cubes('C')/tm1.Update", Some("{ \"Cells\": [{ \"Tuple\": [\"Tot\", \"v\"] }], \"Value\": 1 }")),
-        ("POST", "Processes('Nope')/tm1.ExecuteWithReturn", Some("{}")),
+        (
+            "POST",
+            concat!("Cubes('C')/", schema_alias!(), ".Update"),
+            Some("{ \"Cells\": [{ \"Tuple\": [\"Tot\", \"v\"] }], \"Value\": 1 }"),
+        ),
+        ("POST", concat!("Processes('Nope')/", schema_alias!(), ".ExecuteWithReturn"), Some("{}")),
         ("PATCH", "Cubes('Nope')", Some("{}")),
         ("DELETE", "Dimensions('A')", None),
-        ("POST", "Cubes('C')/tm1.NoSuchAction", Some("{}")),
+        ("POST", concat!("Cubes('C')/", schema_alias!(), ".NoSuchAction"), Some("{}")),
     ];
     let mut jobs = Vec::new();
     for (method, path, body) in requests {
@@ -1628,8 +1645,11 @@ fn the_results_of_jobs_started_at_once_are_each_their_own() {
 fn jobs_that_change_the_same_cell_are_each_counted() {
     let s = small_server();
     process(&s, "Count", "Synchronized('Kiln');\nCellPutN(CellGetN('C', 'a', 'v') + 1, 'C', 'a', 'v');");
-    let jobs: Vec<String> =
-        (0..30).map(|_| later(&s, "POST", "Processes('Count')/tm1.ExecuteWithReturn", &[], &json!({}))).collect();
+    let jobs: Vec<String> = (0..30)
+        .map(|_| {
+            later(&s, "POST", concat!("Processes('Count')/", schema_alias!(), ".ExecuteWithReturn"), &[], &json!({}))
+        })
+        .collect();
     for job in &jobs {
         let a = json_result(&s, job, &[]);
         assert_eq!(a.status, 200, "{}", a.text);
@@ -1637,8 +1657,9 @@ fn jobs_that_change_the_same_cell_are_each_counted() {
     }
     assert_eq!(cell(&s, "a", "v"), json!(30));
     // Plain writes of one cell from thirty jobs: the cell is one of them.
-    let jobs: Vec<String> =
-        (0..30).map(|i| later(&s, "POST", "Cubes('C')/tm1.Update", &[], &update("b", "v", 100 + i))).collect();
+    let jobs: Vec<String> = (0..30)
+        .map(|i| later(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[], &update("b", "v", 100 + i)))
+        .collect();
     for job in &jobs {
         assert_eq!(json_result(&s, job, &[]).status, 204);
     }
@@ -1656,15 +1677,15 @@ fn a_job_whose_sandbox_is_deleted_before_it_writes() {
     let made = s.post("Sandboxes", json!({ "Name": "Draft", "IncludeInSandboxDimension": false }));
     assert_eq!(made.status, 201, "{}", made.text);
     let h = json!({ "Content-Type": "application/json" });
-    let into = json!({ "id": "2", "method": "POST", "url": "Cubes('C')/tm1.Update?!sandbox=Draft", "headers": h, "body": update("a", "w", 9) });
+    let into = json!({ "id": "2", "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update?!sandbox=Draft"), "headers": h, "body": update("a", "w", 9) });
     // (What the test stands on: such a request writes the sandbox alone.)
     let direct = s.post("$batch", json!({ "requests": [into] }));
     assert_eq!(statuses(&direct.body), [204], "{}", direct.text);
-    let seen = values_in(&s, &[("TM1-Sandbox", "Draft")], "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[w])");
+    let seen = values_in(&s, &[(sandbox_header!(), "Draft")], "SELECT {[A].[A].[a]} ON 0 FROM [C] WHERE ([M].[M].[w])");
     assert_eq!((seen[0].clone(), cell(&s, "a", "w")), (json!(9), Value::Null));
     let batch = json!({ "requests": [
         { "id": "1", "method": "POST", "url": RUN_GATE, "headers": h, "body": {} },
-        { "id": "2", "method": "POST", "url": "Cubes('C')/tm1.Update?!sandbox=Draft", "headers": h, "body": update("b", "w", 9) } ] });
+        { "id": "2", "method": "POST", "url": concat!("Cubes('C')/", schema_alias!(), ".Update?!sandbox=Draft"), "headers": h, "body": update("b", "w", 9) } ] });
     let job = later(&s, "POST", "$batch", &[], &batch);
     gate.entered();
     assert_eq!(s.delete("Sandboxes('Draft')").status, 204);
@@ -1736,7 +1757,7 @@ fn jobs_are_each_databases_own() {
 #[test]
 fn a_finished_job_over_a_restart() {
     let s = small_server();
-    let job = later(&s, "POST", "Cubes('C')/tm1.Update", &[], &update("a", "v", 5));
+    let job = later(&s, "POST", concat!("Cubes('C')/", schema_alias!(), ".Update"), &[], &update("a", "v", 5));
     assert_eq!(json_result(&s, &job, &[]).status, 204);
     let id = job.rsplit('/').next().unwrap().to_string();
     let s = within(60, "the restart", move || s.restart());
@@ -1897,7 +1918,7 @@ fn a_documents_content_sent_async_is_stored_whole() {
     let s = serve();
     let made = s.post(
         "Contents('Blobs')/Contents",
-        json!({ "@odata.type": "#ibm.tm1.api.v1.Document", "ID": "tariffs.csv", "Name": "tariffs.csv" }),
+        json!({ "@odata.type": concat!("#", type_namespace!(), ".Document"), "ID": "tariffs.csv", "Name": "tariffs.csv" }),
     );
     assert_eq!(made.status, 201, "{}", made.text);
     let content: String = (0..20_000).map(|i| format!("row {i},{}\n", i * 7)).collect();
