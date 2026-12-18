@@ -186,6 +186,36 @@ impl Cells {
         out
     }
 
+    /// Constructs `Cells` from pre-filled indexed columns (for parallel
+    /// `calc_grid` assembly across element and calculated cells).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_indexed(
+        mut values: Vec<f64>,
+        flags: Vec<u8>,
+        coords: Vec<ElementId>,
+        at: Vec<u32>,
+        len: Vec<u8>,
+        format: Vec<u16>,
+        formats: Vec<Arc<str>>,
+        strings: impl IntoIterator<Item = (usize, String)>,
+        picklists: impl IntoIterator<Item = (usize, Vec<String>)>,
+    ) -> Cells {
+        let mut out = Cells {
+            formats,
+            format,
+            places: Places::Indexed { at, len },
+            coords,
+            ..Cells::default()
+        };
+        for (i, s) in strings {
+            values[i] = f64::from_bits(out.keep_string(&s));
+        }
+        out.picklists = picklists.into_iter().map(|(i, p)| (i as u32, p)).collect();
+        out.values = values;
+        out.flags = flags;
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.values.len()
     }

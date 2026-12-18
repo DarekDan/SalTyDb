@@ -234,8 +234,6 @@ impl<'a> Evaluator<'a> {
         axes: &mut [Vec<Tuple>],
         non_empty: &[bool],
     ) -> Result<Option<Cells>> {
-        /// Grids of this many cells or more have their cells made on several threads.
-        const GRID_CELLS_PARALLEL: usize = 1 << 16;
         let Some(cube) = self.cube else { return Ok(None) };
         let n = self.dims.len();
         let total = axes
@@ -560,6 +558,7 @@ impl<'a> Evaluator<'a> {
         // (Not where cells have picklists: a list of a dimension or a subset
         // is worked out with the request's element security, which keeps
         // what it learns unshared and is asked on the request's thread.)
+        const GRID_CELLS_PARALLEL: usize = 1 << 16;
         let busy = (out_total >= GRID_CELLS_PARALLEL && picklists.is_none()).then(crate::cube::take_threads);
         let threads = busy.as_ref().map_or(1, |b| b.0.min(out_total / 16_384).max(1));
         let per = out_total.div_ceil(threads).max(1);
@@ -805,23 +804,46 @@ impl<'a> Evaluator<'a> {
         // The rows read along the calculated axis: its element tuples, then
         // per calculated tuple the cells its program reads (the tuple's own
         // elements, then what the leaf sets: a leaf has the last word, also
-        // over the other axes).
+        // over the other axes). Deduplicated so leaves shared with element
+        // tuples or other calculated members on the axis are read once!
+        #[derive(PartialEq, Eq, Hash)]
+        struct RowKey {
+            base: Vec<(u32, ElementId)>,
+            late: Vec<(usize, ElementId)>,
+        }
         struct Row {
             /// The tuple of the calculated axis whose elements it sets.
             tuple: usize,
             late: Vec<(usize, ElementId)>,
         }
-        // Per tuple of the calculated axis: its row, or its first leaf's.
         let mut rows: Vec<Row> = Vec::new();
-        let mut row_of: Vec<usize> = Vec::with_capacity(calc_of.len());
+        let mut row_dedup: rustc_hash::FxHashMap<RowKey, usize> = Default::default();
+        let mut row_of_leaf: Vec<Vec<usize>> = Vec::with_capacity(calc_of.len());
+        let mut intern_row = |tuple: usize, late: Vec<(usize, ElementId)>| -> usize {
+            let mut base_elems: Vec<(u32, ElementId)> = sets[calc_axis].tuple(tuple).to_vec();
+            for &(p, e) in &late {
+                if let Some(slot) = base_elems.iter_mut().find(|(bp, _)| *bp as usize == p) {
+                    slot.1 = e;
+                }
+            }
+            let late_only: Vec<(usize, ElementId)> =
+                late.iter().copied().filter(|(p, _)| !base_elems.iter().any(|(bp, _)| *bp as usize == *p)).collect();
+            let key = RowKey { base: base_elems, late: late_only };
+            if let Some(&existing) = row_dedup.get(&key) {
+                return existing;
+            }
+            let idx = rows.len();
+            rows.push(Row { tuple, late });
+            row_dedup.insert(key, idx);
+            idx
+        };
         for (tuple, calc) in calc_of.iter().enumerate() {
-            row_of.push(rows.len());
             match calc {
-                None => rows.push(Row { tuple, late: Vec::new() }),
+                None => row_of_leaf.push(vec![intern_row(tuple, Vec::new())]),
                 Some(c) => {
-                    for leaf in &programs[c].1 {
-                        rows.push(Row { tuple, late: leaf.clone() });
-                    }
+                    let leaf_rows: Vec<usize> =
+                        programs[c].1.iter().map(|leaf| intern_row(tuple, leaf.clone())).collect();
+                    row_of_leaf.push(leaf_rows);
                 }
             }
         }
@@ -889,49 +911,72 @@ impl<'a> Evaluator<'a> {
             };
             read.extend(values);
         }
-        let flat: Arc<[ElementId]> = flat.into();
         // Every cell of the grid: an element cell is one of the cells read,
         // a calculated cell its program over the cells read for its leaves.
         enum Cell {
             Read(usize),
             Calculated(V, u32),
         }
+        let max_calc = programs.keys().copied().max().map_or(0, |m| m as usize + 1);
+        let mut prog_table: Vec<Option<BlockExpr>> = (0..max_calc).map(|_| None).collect();
+        for (c, (prog, _)) in programs {
+            prog_table[c as usize] = Some(prog);
+        }
         let as_value = |v: &CellValue| match v {
             CellValue::Number(x) if *x == 0.0 => V::Empty,
             CellValue::Number(x) => V::Num(*x),
             CellValue::String(s) => V::Str(s.clone()),
         };
-        // The cell of the grid at these tuples of its axes. (Worked out
-        // where it is wanted, not held: with NON EMPTY once to find what is
-        // kept and again where it is kept. Every cell of the grid was held,
-        // about 40 bytes each, before NON EMPTY.)
+        // Cache calculated cells evaluated during the NON EMPTY pass so the
+        // output assembly pass never evaluates a kept calculated cell twice.
+        let mut keep: Vec<Option<Vec<bool>>> =
+            axes.iter().zip(non_empty).map(|(a, ne)| ne.then(|| vec![false; a.len()])).collect();
+        const CALC_CACHE_MAX: usize = 2_000_000;
+        let use_calc_cache = keep.iter().any(Option::is_some) && total <= CALC_CACHE_MAX;
+        let mut calc_cache: Vec<Option<V>> = if use_calc_cache { vec![None; total] } else { Vec::new() };
+        let axis_strides: Vec<usize> = {
+            let mut s = Vec::with_capacity(axes.len());
+            let mut acc = 1usize;
+            for a in axes.iter() {
+                s.push(acc);
+                acc *= a.len();
+            }
+            s
+        };
         let make = |idx: &[usize], read: &[CellValue]| -> Cell {
-            // The cell's place among those read, with the calculated axis at 0.
-            let others: usize =
-                idx.iter().enumerate().filter(|(k, _)| *k != calc_axis).map(|(k, i)| i * read_strides[k]).sum();
-            let first = row_of[idx[calc_axis]];
+            let mut others = 0usize;
+            for (k, &i) in idx.iter().enumerate() {
+                if k != calc_axis {
+                    others += i * read_strides[k];
+                }
+            }
+            let leaf_rows = &row_of_leaf[idx[calc_axis]];
             match calc_of[idx[calc_axis]] {
-                None => Cell::Read(others + first * read_strides[calc_axis]),
+                None => Cell::Read(others + leaf_rows[0] * read_strides[calc_axis]),
                 Some(c) => {
-                    let v = run_block(&programs[&c].0, &|leaf| {
-                        as_value(&read[others + (first + leaf) * read_strides[calc_axis]])
+                    let prog = prog_table[c as usize].as_ref().expect("compiled");
+                    let v = run_block(prog, &|leaf| {
+                        as_value(&read[others + leaf_rows[leaf] * read_strides[calc_axis]])
                     });
-                    // Like stored cells, a calculated zero is an empty cell.
                     Cell::Calculated(if matches!(v, V::Num(x) if x == 0.0) { V::Empty } else { v }, c)
                 }
             }
         };
         // NON EMPTY, as in `element_grid`; a calculated cell counts when it
         // has a value.
-        let mut keep: Vec<Option<Vec<bool>>> =
-            axes.iter().zip(non_empty).map(|(a, ne)| ne.then(|| vec![false; a.len()])).collect();
         if keep.iter().any(Option::is_some) {
             let mut idx = vec![0usize; axes.len()];
             for i in 0..total {
                 crate::cancel::check_every(i, 65536)?;
                 if keep.iter().enumerate().any(|(k, m)| m.as_ref().is_some_and(|m| !m[idx[k]])) {
                     let counts = match make(&idx, &read) {
-                        Cell::Calculated(v, _) => !Self::is_empty(&v),
+                        Cell::Calculated(v, _) => {
+                            let non_empty = !Self::is_empty(&v);
+                            if use_calc_cache {
+                                calc_cache[i] = Some(v);
+                            }
+                            non_empty
+                        }
                         Cell::Read(at) => match &read[at] {
                             CellValue::Number(x) => *x != 0.0,
                             CellValue::String(s) => !s.is_empty(),
@@ -962,9 +1007,6 @@ impl<'a> Evaluator<'a> {
                 None => (0..a.len()).collect(),
             })
             .collect();
-        // (The tuples kept stay where they are and the others go: a copy
-        // of each kept one was made beside the whole axis, which is all of
-        // them where nothing is suppressed.)
         for (k, m) in keep.iter().enumerate() {
             if let Some(m) = m {
                 let mut at = 0;
@@ -974,97 +1016,244 @@ impl<'a> Evaluator<'a> {
                 });
             }
         }
-        // The dimensions, for the types of the cells' elements (a table of
-        // every element's type was made per query: 2.2 ms for a grid of 20
-        // cells in a cube over a dimension of a million elements).
         let kinds: Vec<Arc<Dimension>> = self.dims.clone();
         let plain_format: Arc<str> = Arc::from("0.00");
-        let formats: HashMap<u32, Arc<str>> = programs
-            .keys()
-            .map(|c| (*c, self.calcs[*c as usize].format.as_deref().map_or_else(|| plain_format.clone(), Arc::from)))
-            .collect();
         let out_total = kept.iter().fold(1usize, |acc, k| acc * k.len());
-        let mut cells = Cells::with_capacity(out_total);
-        let mut pos = vec![0usize; axes.len()];
-        let mut idx = vec![0usize; axes.len()];
-        for i in 0..out_total {
-            crate::cancel::check_every(i, 65536)?;
-            for ((at, p), k) in idx.iter_mut().zip(&pos).zip(&kept) {
-                *at = k[*p];
-            }
-            match make(&idx, &read) {
-                Cell::Calculated(v, c) => {
-                    let (value, is_null) = match v {
-                        V::Str(s) => (CellValue::String(s), false),
-                        V::Empty => (CellValue::Number(0.0), true),
-                        V::Bool(b) => (CellValue::Number(f64::from(u8::from(b))), false),
-                        other => (CellValue::Number(Self::num(&other)), false),
-                    };
-                    cells.push(CellResult {
-                        value,
-                        is_null,
-                        coords: None,
-                        consolidated: false,
-                        calculated: true,
-                        rule_derived: false,
-                        picklist: None,
-                        format_string: formats[&c].clone(),
-                        hidden: false,
-                        restricted: false,
-                        annotated: false,
-                    });
-                }
-                Cell::Read(r) => {
-                    let ids = &flat[r * n..r * n + n];
-                    let v = std::mem::replace(&mut read[r], CellValue::Number(0.0));
-                    let (mut string_cell, mut consolidated) = (false, false);
-                    for (k, &e) in kinds.iter().zip(ids) {
-                        string_cell = false;
-                        match if (e as usize) < k.id_capacity() { k.element_type(e) } else { ElementType::Numeric } {
-                            ElementType::String => string_cell = true,
-                            ElementType::Consolidated => consolidated = true,
-                            ElementType::Numeric => {}
-                        }
+        let mut formats_vec: Vec<Arc<str>> = vec![plain_format.clone()];
+        let mut calc_fmt_id: Vec<u16> = vec![0; max_calc];
+        let mut any_custom_fmt = false;
+        for (c, prog) in prog_table.iter().enumerate() {
+            if prog.is_some() {
+                let f: Arc<str> =
+                    self.calcs[c].format.as_deref().map_or_else(|| plain_format.clone(), Arc::from);
+                let id = match formats_vec.iter().position(|k| Arc::ptr_eq(k, &f) || **k == *f) {
+                    Some(at) => at as u16,
+                    None if formats_vec.len() < u16::MAX as usize => {
+                        formats_vec.push(f);
+                        (formats_vec.len() - 1) as u16
                     }
-                    let (value, is_null) = match v {
-                        CellValue::String(s) => (CellValue::String(s), false),
-                        CellValue::Number(x) if x == 0.0 && string_cell => (CellValue::String(String::new()), false),
-                        CellValue::Number(0.0) => (CellValue::Number(0.0), true),
-                        CellValue::Number(x) => (CellValue::Number(x), false),
-                    };
-                    let rule_derived = match compiled.as_ref().and_then(|c| c.as_ref().as_ref().ok()) {
-                        Some(c) if self.opts.cell_flags || c.undefvals => {
-                            crate::rules::applies(self.model, cube, c, &self.dims, ids)?
-                        }
-                        _ => false,
-                    };
-                    let is_null = is_null
-                        && !(rule_derived
-                            && compiled.as_ref().and_then(|c| c.as_ref().as_ref().ok()).is_some_and(|c| c.undefvals));
-                    let picklist = picklists.as_ref().and_then(|p| p.at(ids));
-                    cells.push(CellResult {
-                        value,
-                        is_null,
-                        coords: Some(Coords::shared(&flat, r * n, n)),
-                        consolidated: consolidated && !string_cell,
-                        calculated: false,
-                        rule_derived,
-                        picklist: picklist.map(Box::new),
-                        format_string: plain_format.clone(),
-                        hidden: false,
-                        restricted: false,
-                        annotated: false,
-                    });
+                    None => (formats_vec.len() - 1) as u16,
+                };
+                if id != 0 {
+                    any_custom_fmt = true;
                 }
-            }
-            for (k, kk) in kept.iter().enumerate() {
-                pos[k] += 1;
-                if pos[k] < kk.len() {
-                    break;
-                }
-                pos[k] = 0;
+                calc_fmt_id[c] = id;
             }
         }
+        let compiled_ok = compiled.as_ref().and_then(|c| c.as_ref().as_ref().ok());
+        let check_rules = compiled_ok.filter(|c| self.opts.cell_flags || c.undefvals);
+        let undefvals = compiled_ok.is_some_and(|c| c.undefvals);
+
+        let mut values = vec![0f64; out_total];
+        let mut flags = vec![0u8; out_total];
+        let mut at_col = vec![u32::MAX; out_total];
+        let mut len_col = vec![0u8; out_total];
+        let mut fmt_col = if any_custom_fmt { vec![0u16; out_total] } else { Vec::new() };
+
+        type PartOut = (Vec<ElementId>, Vec<(usize, String)>, Vec<(usize, Vec<String>)>);
+        let model = self.model;
+        let dims = &self.dims;
+        let fill_part = |from: usize,
+                         values: &mut [f64],
+                         flags: &mut [u8],
+                         at_col: &mut [u32],
+                         len_col: &mut [u8],
+                         mut fmt_col: Option<&mut [u16]>|
+         -> Result<PartOut> {
+            let count = values.len();
+            let mut part_coords: Vec<ElementId> = Vec::with_capacity(count * n / 2);
+            let mut part_strings: Vec<(usize, String)> = Vec::new();
+            let mut part_picklists: Vec<(usize, Vec<String>)> = Vec::new();
+            let mut pos = vec![0usize; kept.len()];
+            if count > 0 {
+                let mut rem = from;
+                for (k, kk) in kept.iter().enumerate() {
+                    let kl = kk.len().max(1);
+                    pos[k] = rem % kl;
+                    rem /= kl;
+                }
+            }
+            let mut idx = vec![0usize; kept.len()];
+            for i in 0..count {
+                if (i & 65535) == 0 {
+                    crate::cancel::check()?;
+                }
+                let mut flat_grid_idx = 0usize;
+                for (((at, p), k), &s) in idx.iter_mut().zip(&pos).zip(&kept).zip(&axis_strides) {
+                    let orig = k[*p];
+                    *at = orig;
+                    flat_grid_idx += orig * s;
+                }
+                let cell = match (use_calc_cache, calc_of[idx[calc_axis]]) {
+                    (true, Some(c)) => match &calc_cache[flat_grid_idx] {
+                        Some(v) => Cell::Calculated(v.clone(), c),
+                        None => make(&idx, &read),
+                    },
+                    _ => make(&idx, &read),
+                };
+                match cell {
+                    Cell::Calculated(v, c) => {
+                        let mut fl = crate::mdx::cells::CALCULATED;
+                        if let Some(fc) = fmt_col.as_deref_mut() {
+                            fc[i] = calc_fmt_id[c as usize];
+                        }
+                        match v {
+                            V::Str(s) => {
+                                fl |= crate::mdx::cells::STRING;
+                                if !s.is_empty() {
+                                    part_strings.push((from + i, s));
+                                }
+                                values[i] = 0.0;
+                            }
+                            V::Empty => {
+                                fl |= crate::mdx::cells::NULL;
+                                values[i] = 0.0;
+                            }
+                            V::Bool(b) => values[i] = f64::from(u8::from(b)),
+                            other => values[i] = Self::num(&other),
+                        }
+                        flags[i] = fl;
+                    }
+                    Cell::Read(r) => {
+                        let ids = &flat[r * n..r * n + n];
+                        let v = &read[r];
+                        let (mut string_cell, mut consolidated) = (false, false);
+                        for (k, &e) in kinds.iter().zip(ids) {
+                            string_cell = false;
+                            match if (e as usize) < k.id_capacity() { k.element_type(e) } else { ElementType::Numeric }
+                            {
+                                ElementType::String => string_cell = true,
+                                ElementType::Consolidated => consolidated = true,
+                                ElementType::Numeric => {}
+                            }
+                        }
+                        let rule_derived = match check_rules {
+                            Some(c) => crate::rules::applies(model, cube, c, dims, ids)?,
+                            None => false,
+                        };
+                        let mut fl = 0u8;
+                        if consolidated && !string_cell {
+                            fl |= crate::mdx::cells::CONSOLIDATED;
+                        }
+                        if rule_derived {
+                            fl |= crate::mdx::cells::RULE_DERIVED;
+                        }
+                        if n <= u8::MAX as usize {
+                            at_col[i] = part_coords.len() as u32;
+                            len_col[i] = n as u8;
+                            part_coords.extend_from_slice(ids);
+                        }
+                        if let Some(p) = picklists.as_ref().and_then(|p| p.at(ids)) {
+                            part_picklists.push((from + i, p));
+                        }
+                        match v {
+                            CellValue::String(s) => {
+                                fl |= crate::mdx::cells::STRING;
+                                if !s.is_empty() {
+                                    part_strings.push((from + i, s.clone()));
+                                }
+                                values[i] = 0.0;
+                            }
+                            CellValue::Number(x) if *x == 0.0 && string_cell => {
+                                fl |= crate::mdx::cells::STRING;
+                                values[i] = 0.0;
+                            }
+                            CellValue::Number(0.0) => {
+                                if !(rule_derived && undefvals) {
+                                    fl |= crate::mdx::cells::NULL;
+                                }
+                                values[i] = 0.0;
+                            }
+                            CellValue::Number(x) => values[i] = *x,
+                        }
+                        flags[i] = fl;
+                    }
+                }
+                for (k, kk) in kept.iter().enumerate() {
+                    pos[k] += 1;
+                    if pos[k] < kk.len() {
+                        break;
+                    }
+                    pos[k] = 0;
+                }
+            }
+            Ok((part_coords, part_strings, part_picklists))
+        };
+
+        const GRID_CELLS_PARALLEL: usize = 1 << 16;
+        let busy = (out_total >= GRID_CELLS_PARALLEL && picklists.is_none()).then(crate::cube::take_threads);
+        let threads = busy.as_ref().map_or(1, |b| b.0.min(out_total / 16_384).max(1));
+        let per = out_total.div_ceil(threads).max(1);
+        let parts: Vec<Result<PartOut>> = if threads > 1 {
+            let mut of_at = at_col.chunks_mut(per);
+            let mut of_len = len_col.chunks_mut(per);
+            let mut of_fmt: Option<std::slice::ChunksMut<'_, u16>> =
+                any_custom_fmt.then(|| fmt_col.chunks_mut(per));
+            crate::par::scope(|s| {
+                let running: Vec<_> = values
+                    .chunks_mut(per)
+                    .zip(flags.chunks_mut(per))
+                    .enumerate()
+                    .map(|(part, (v_chunk, f_chunk))| {
+                        let a_chunk = of_at.next().unwrap();
+                        let l_chunk = of_len.next().unwrap();
+                        let fmt_chunk = of_fmt.as_mut().and_then(Iterator::next);
+                        let fill_part = &fill_part;
+                        crate::par::spawn(s, move || {
+                            fill_part(part * per, v_chunk, f_chunk, a_chunk, l_chunk, fmt_chunk)
+                        })
+                    })
+                    .collect();
+                running.into_iter().map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+            })
+        } else {
+            vec![fill_part(
+                0,
+                &mut values,
+                &mut flags,
+                &mut at_col,
+                &mut len_col,
+                any_custom_fmt.then_some(fmt_col.as_mut_slice()),
+            )]
+        };
+        drop(busy);
+
+        let mut resolved_parts = Vec::with_capacity(parts.len());
+        let mut total_coords_len = 0usize;
+        for p in parts {
+            let p = p?;
+            total_coords_len += p.0.len();
+            resolved_parts.push(p);
+        }
+        let mut all_coords = Vec::with_capacity(total_coords_len);
+        let mut all_strings = Vec::new();
+        let mut all_picklists = Vec::new();
+        for (part_idx, (p_coords, p_strings, p_picklists)) in resolved_parts.into_iter().enumerate() {
+            let coord_offset = all_coords.len();
+            if coord_offset > 0 && !p_coords.is_empty() {
+                let c_start = part_idx * per;
+                let c_end = ((part_idx + 1) * per).min(out_total);
+                for slot in &mut at_col[c_start..c_end] {
+                    if *slot != u32::MAX {
+                        *slot = u32::try_from(*slot as usize + coord_offset).unwrap_or(u32::MAX);
+                    }
+                }
+            }
+            all_coords.extend(p_coords);
+            all_strings.extend(p_strings);
+            all_picklists.extend(p_picklists);
+        }
+        let mut cells = Cells::from_indexed(
+            values,
+            flags,
+            all_coords,
+            at_col,
+            len_col,
+            fmt_col,
+            formats_vec,
+            all_strings,
+            all_picklists,
+        );
         cells.shrink();
         Ok(Some(cells))
     }

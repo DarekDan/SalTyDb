@@ -42,11 +42,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
 
 ## Tier 2: Hot-Loop Allocations & Redundant Work
 
-- [ ] **5. Avoid double evaluation under `NON EMPTY` and parallelize / columnar-build `calc_grid` in MDX**
-  - **Files:** `crates/saltydb-core/src/mdx/eval/grid.rs`
-  - **Problem:** Queries with calculated members use `calc_grid`, which evaluates `make(&idx, &read)` twice for every kept calculated cell under `NON EMPTY` and builds `Cells` single-threaded via `CellResult` pushes.
-  - **Fix:** Retain or reuse computed cell results from the `NON EMPTY` pass (or cache calculated cell evaluations across the pass) and stream directly into columnar `Cells` storage without redundant `Coords` cloning and format re-interning.
-  - **Metrics:** _Pending_
+- [x] **5. Avoid double evaluation under `NON EMPTY` and parallelize / columnar-build `calc_grid` in MDX**
+  - **Files:** `crates/saltydb-core/src/mdx/eval/grid.rs`, `crates/saltydb-core/src/mdx/cells.rs`
+  - **Problem:** Queries with calculated members use `calc_grid`, which duplicates underlying leaf reads shared across element/calculated tuples on the calculated axis, evaluates `make(&idx, &read)` twice for every kept calculated cell under `NON EMPTY`, and builds `Cells` single-threaded via `CellResult` pushes (`Coords` `Arc` clones + per-cell format interning).
+  - **Fix:** Deduplicated underlying leaf rows across the calculated axis (`RowKey`), cached calculated cell results evaluated during the `NON EMPTY` sweep, replaced per-cell program/format `HashMap` lookups with dense array indexing, and parallelized output assembly into pre-allocated columnar `Cells::from_indexed` chunks across worker threads.
+  - **Metrics:**
+    - MDX `calc_grid` query (`NON EMPTY CROSSJOIN` with 2 calculated members, ~266k output cells): **60.21 ms → 38.71 ms** (**1.56× faster** sparse `NON EMPTY`; **34.17 ms**, **1.76× faster** dense `NON EMPTY`)
 
 - [x] **6. Precompute format decimals, eliminate `Updateable` heap allocation, and walk columns directly in REST `Cells` streaming**
   - **Files:** `crates/saltydb-server/src/rest/cells.rs`, `crates/saltydb-core/src/mdx/cells.rs`
