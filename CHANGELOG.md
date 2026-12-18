@@ -6,6 +6,8 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+## 0.9.0-beta.25
+
 ### Changed
 
 - Sandboxes (memory audit 15): a sandbox keeps each changed cell once, packed as an overlay's cells are, and the reads through it share them; it kept the writes as they were made and, once read, an overlay built from them beside them (a million changed cells of a cube of three dimensions: 62 bytes a cell written and 97 once read through, now 36 and 36). **Behaviour change:** a changed cell that no longer fits its cube when a model change is made (its element is deleted or becomes a consolidation, a rule now calculates it whatever the data) is dropped from the sandbox for good, on every node and after a restart alike: it no longer comes back when the rule or the consolidation is taken away again. A cell that a rule calculates only while a condition holds (a statement that may leave it to what is stored, `STET`, or pass it on with `CONTINUE` to none that calculates it whatever the data) stays, as does a locked cell; the rule's value, or the base's, is shown while the condition or the lock lasts. Such a model change checks the cells of the cubes whose rules or dimensions it changed while it commits, the sandboxes side by side (a million cells: 18 ms for an element added, 219 ms for a rule set; ten sandboxes of a million cells each: 48 ms and 510 ms, one after another 870 ms for five at a rule set). A copy of a sandbox shares its cells with the original until either is written; a process that writes into a sandbox inside its transaction copies the cells of that cube once.
