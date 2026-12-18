@@ -6,6 +6,10 @@ the releases were numbered is in [docs/changelog.md](docs/changelog.md).
 
 ## Unreleased
 
+### Fixed
+
+- Tests: the chaos run in containers (`tools/docker/cluster-chaos.mjs`) judges a request by every fault in force while it ran, not by the one in force when its answer came: a write sent to a node as that node began to drop every packet, answered 15 s later just after the fault and the six seconds after it were over, was reported as a hang through a healthy node in a calm cluster and failed the run. `--logs` keeps the nodes' logs whole: they were cut off at a megabyte, before the chaos run began. Tests in `phases.test.mjs` and `daemon.test.mjs`, run in CI.
+
 ## 0.9.0-beta.25
 
 ### Changed

@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v4
       # What the scripts do without an engine, and what the Dockerfile says
       # of the image (no Docker needed).
-      - run: node --test tools/docker/daemon.test.mjs tools/docker/image.test.mjs
+      - run: node --test tools/docker/daemon.test.mjs tools/docker/image.test.mjs tools/docker/phases.test.mjs
       - uses: docker/setup-buildx-action@v3
       # (A plain build: the profile-guided one is the release's. The layers
       # are kept between runs: a push that changes nothing the image is

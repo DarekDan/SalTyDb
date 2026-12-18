@@ -31,6 +31,7 @@
 // in its choice of faults.
 import { execFileSync } from 'node:child_process';
 import { ensureCluster, options, removeCluster, saveLogs } from './daemon.mjs';
+import { Phases } from './phases.mjs';
 
 const { build, down, plain, required, logs } = options();
 ensureCluster({ build, plain, required });
@@ -135,9 +136,12 @@ const registers = [...Array(workers).keys()].map(w => ({ cube: cubes[w % 3], slo
 const counters = Object.fromEntries(cubes.map(c => [c, { base: 0, acked: 0, unknown: 0 }]));
 const stats = { ok: 0, failed: 0, slowest: 0, hangs: 0, errors: new Map(), byFault: new Map() };
 let fault = 'none';
-// The nodes the current fault is applied to: a request sent to one of them
-// is counted apart (a frozen node cannot answer its own clients).
-let faulted = new Set();
+// The faults as spans of time, each with the nodes it is applied to: a
+// request sent to one of them while it was at fault is counted apart (a
+// frozen node cannot answer its own clients).
+const phases = new Phases();
+let span = null;
+const atFault = nodes => { span.nodes = new Set(nodes); };
 let stop = false;
 
 // The node leading the most groups, as the nodes report it.
@@ -153,7 +157,7 @@ async function busiest() {
 
 function account(r, what, node) {
   stats.slowest = Math.max(stats.slowest, r.ms);
-  const label = fault === 'none' ? 'none' : `${fault}, through ${faulted.has(node) ? 'the node at fault' : 'another node'}`;
+  const { label, atFault: excused, phase } = phases.judge(node, r.started, r.started + r.ms);
   const f = stats.byFault.get(label) ?? { ok: 0, failed: 0, slowest: 0 };
   f.slowest = Math.max(f.slowest, Math.round(r.ms));
   if (r.status >= 200 && r.status < 300) { stats.ok++; f.ok++; } else {
@@ -163,9 +167,9 @@ function account(r, what, node) {
   }
   stats.byFault.set(label, f);
   // (A node at fault may keep its own clients waiting: it cannot know.)
-  if (r.ms > HANG && !faulted.has(node)) {
+  if (r.ms > HANG && !excused) {
     stats.hangs++;
-    violation(`a ${what} took ${Math.round(r.ms)} ms during '${fault}' (${r.status} ${r.text.slice(0, 60)})`);
+    violation(`a ${what} through ${node} took ${Math.round(r.ms)} ms during '${phase}' (${r.status} ${r.text.slice(0, 60)})`);
   }
 }
 
@@ -197,7 +201,8 @@ async function worker(w) {
       account(r, 'read', reader);
       if (r.status === 201) {
         const got = r.json.Cells[0].Value ?? 0;
-        if (got < floor) violation(`stale read on ${reader} during '${fault}'${faulted.has(reader) ? ' (the node at fault)' : ''}: ${reg.cube}/${reg.slot} read ${got}, but ${floor} was acknowledged over ${STALE_MS} ms before the read began (answered in ${Math.round(r.ms)} ms)`);
+        const { atFault: excused, phase } = phases.judge(reader, r.started, r.started + r.ms);
+        if (got < floor) violation(`stale read on ${reader} during '${phase}'${excused ? ' (the node at fault)' : ''}: ${reg.cube}/${reg.slot} read ${got}, but ${floor} was acknowledged over ${STALE_MS} ms before the read began (answered in ${Math.round(r.ms)} ms)`);
         if (got > reg.attempted || !Number.isInteger(got)) violation(`read on ${reader} of a value never written: ${reg.cube}/${reg.slot} = ${got} (highest attempted ${reg.attempted})`);
       }
       // (Only the node the writes go through is changed when it fails.)
@@ -221,7 +226,7 @@ async function worker(w) {
 const faults = {
   async 'node killed'() {
     const n = ids[random(3)];
-    faulted = new Set([n]);
+    atFault([n]);
     docker('kill', container(n));
     await sleep(4000 + random(4000));
     docker('start', container(n));
@@ -229,7 +234,7 @@ const faults = {
   },
   async 'node frozen'() {
     const n = ids[random(3)];
-    faulted = new Set([n]);
+    atFault([n]);
     docker('pause', container(n));
     await sleep(5000 + random(4000));
     docker('unpause', container(n));
@@ -237,7 +242,7 @@ const faults = {
   },
   async 'node drops every packet'() {
     const n = ids[random(3)];
-    faulted = new Set([n]);
+    atFault([n]);
     docker('exec', container(n), 'tc', 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'loss', '100%');
     await sleep(5000 + random(4000));
     quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
@@ -245,7 +250,7 @@ const faults = {
   },
   async 'node off the network'() {
     const n = ids[random(3)];
-    faulted = new Set([n]);
+    atFault([n]);
     docker('network', 'disconnect', network, container(n));
     await sleep(5000 + random(4000));
     docker('network', 'connect', '--alias', `node-${n}`, network, container(n));
@@ -255,7 +260,7 @@ const faults = {
   async 'two nodes killed'() {
     const keep = ids[random(3)];
     const down = ids.filter(n => n !== keep);
-    faulted = new Set(down);
+    atFault(down);
     for (const n of down) docker('kill', container(n));
     await sleep(4000 + random(3000));
     for (const n of down) docker('start', container(n));
@@ -263,7 +268,7 @@ const faults = {
   },
   async 'delay with jitter'() {
     const n = ids[random(3)];
-    faulted = new Set([n]);
+    atFault([n]);
     docker('exec', container(n), 'tc', 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'delay', '120ms', '80ms');
     await sleep(6000);
     quiet('exec', container(n), 'tc', 'qdisc', 'del', 'dev', 'eth0', 'root');
@@ -271,7 +276,7 @@ const faults = {
   },
   async 'leader cut off from its peers, its clients still reach it'() {
     const n = await busiest();
-    faulted = new Set([n]);
+    atFault([n]);
     // Everything to and from the peer port is dropped on its way out.
     docker('exec', container(n), 'sh', '-c',
       'tc qdisc add dev eth0 root handle 1: prio && tc qdisc add dev eth0 parent 1:3 handle 30: netem loss 100% && ' +
@@ -282,7 +287,7 @@ const faults = {
     return n;
   },
   async 'every node restarted in turn'() {
-    faulted = new Set(ids);
+    atFault(ids);
     for (const n of ids) {
       docker('restart', '-t', '20', container(n));
       await sleep(1500);
@@ -311,6 +316,7 @@ async function nemesis(until) {
     round++;
     fault = name;
     const t = now();
+    span = phases.begin(name, t);
     let who = '?';
     try {
       who = await faults[name]();
@@ -322,7 +328,7 @@ async function nemesis(until) {
     // What follows a fault (elections, catching up) still counts as it.
     await sleep(6000);
     fault = 'none';
-    faulted = new Set();
+    phases.end(span, now());
   }
 }
 
