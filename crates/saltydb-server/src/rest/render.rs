@@ -234,12 +234,11 @@ pub(super) fn member_attributes(mem: &saltydb_core::mdx::AxisMember) -> Value {
     match (mem.element, &mem.attributes_only) {
         (Some(e), None) => element_attributes(&mem.dimension, e),
         (Some(e), Some(only)) => {
-            let all = element_attributes(&mem.dimension, e);
-            let mut out = Map::new();
+            let mut out = Map::with_capacity(only.len());
             // (A listed attribute the element has no value for is there
             // as null.)
             for a in only.iter() {
-                out.insert(a.clone(), all.get(a).cloned().unwrap_or(Value::Null));
+                out.insert(a.clone(), element_attribute_value(&mem.dimension, e, a));
             }
             Value::Object(out)
         }
@@ -280,64 +279,91 @@ fn tuple_members(tuple: saltydb_core::mdx::TupleRef<'_>, opts: &QueryOptions) ->
     Some(Value::Array(members))
 }
 
-/// The members of a tuple written as `tuple_members` gives them, without
-/// the values in between.
-fn write_tuple_members(
-    w: &mut dyn std::io::Write,
-    tuple: saltydb_core::mdx::TupleRef<'_>,
+/// Writes the non-display JSON fields of a single `AxisMember` (without outer braces).
+fn write_member_prefix(
+    w: &mut Vec<u8>,
+    mem: &saltydb_core::mdx::AxisMember,
     wanted: &[bool; 9],
+) -> std::io::Result<bool> {
+    let mut first = true;
+    let mut name = |w: &mut Vec<u8>, name: &str| -> std::io::Result<()> {
+        w.extend_from_slice(if std::mem::take(&mut first) { b"\"" } else { b",\"" });
+        w.extend_from_slice(name.as_bytes());
+        w.extend_from_slice(b"\":");
+        Ok(())
+    };
+    if wanted[0] {
+        name(w, "Name")?;
+        serde_json::to_writer(&mut *w, &*mem.name)?;
+    }
+    if wanted[1] {
+        name(w, "UniqueName")?;
+        serde_json::to_writer(&mut *w, &*mem.unique_name)?;
+    }
+    if wanted[2] {
+        name(w, "Type")?;
+        w.extend_from_slice(if mem.element.is_some() { b"\"Regular\"" } else { b"\"Formula\"" });
+    }
+    if wanted[3] {
+        name(w, "Ordinal")?;
+        w.extend_from_slice(itoa::Buffer::new().format(mem.ordinal).as_bytes());
+    }
+    if wanted[4] {
+        name(w, "IsPlaceholder")?;
+        w.extend_from_slice(b"false");
+    }
+    if wanted[5] {
+        name(w, "Weight")?;
+        serde_json::to_writer(&mut *w, &num(mem.weight))?;
+    }
+    if wanted[6] {
+        name(w, "Attributes")?;
+        match (mem.element, &mem.attributes_only) {
+            (Some(e), None) => write_element_attributes(&mut *w, &mem.dimension, e)?,
+            _ => serde_json::to_writer(&mut *w, &member_attributes(mem))?,
+        }
+    }
+    Ok(!first)
+}
+
+/// The members of a tuple written as `tuple_members` gives them, caching
+/// the serialized JSON prefix of each unique `AxisMember` on the axis.
+fn write_tuple_members_cached(
+    w: &mut dyn std::io::Write,
+    axis: &saltydb_core::mdx::AxisResult,
+    at: usize,
+    wanted: &[bool; 9],
+    cache: &mut Vec<Option<(bool, Box<[u8]>)>>,
 ) -> std::io::Result<()> {
+    let tuple = axis.tuples.at(at);
+    if cache.len() != axis.tuples.members().len() {
+        cache.clear();
+        cache.resize(axis.tuples.members().len(), None);
+    }
     w.write_all(b"[")?;
-    for (n, mem) in tuple.iter().enumerate() {
+    for (n, (m_idx, mem)) in tuple.iter_indexed().enumerate() {
         if n > 0 {
             w.write_all(b",")?;
         }
-        let mut first = true;
-        let mut name = |w: &mut dyn std::io::Write, name: &str| -> std::io::Result<()> {
-            w.write_all(if std::mem::take(&mut first) { b"{\"" } else { b",\"" })?;
-            w.write_all(name.as_bytes())?;
-            w.write_all(b"\":")
-        };
-        if wanted[0] {
-            name(w, "Name")?;
-            serde_json::to_writer(&mut *w, &*mem.name)?;
+        if cache[m_idx].is_none() {
+            let mut prefix = Vec::with_capacity(128);
+            let non_empty = write_member_prefix(&mut prefix, mem.member, wanted)?;
+            cache[m_idx] = Some((non_empty, prefix.into_boxed_slice()));
         }
-        if wanted[1] {
-            name(w, "UniqueName")?;
-            serde_json::to_writer(&mut *w, &*mem.unique_name)?;
-        }
-        if wanted[2] {
-            name(w, "Type")?;
-            w.write_all(if mem.element.is_some() { b"\"Regular\"" } else { b"\"Formula\"" })?;
-        }
-        if wanted[3] {
-            name(w, "Ordinal")?;
-            write!(w, "{}", mem.ordinal)?;
-        }
-        if wanted[4] {
-            name(w, "IsPlaceholder")?;
-            w.write_all(b"false")?;
-        }
-        if wanted[5] {
-            name(w, "Weight")?;
-            serde_json::to_writer(&mut *w, &num(mem.weight))?;
-        }
-        if wanted[6] {
-            name(w, "Attributes")?;
-            match (mem.element, &mem.attributes_only) {
-                (Some(e), None) => write_element_attributes(&mut *w, &mem.dimension, e)?,
-                _ => serde_json::to_writer(&mut *w, &member_attributes(&mem))?,
-            }
-        }
+        let (has_prefix, prefix) = cache[m_idx].as_ref().expect("populated above");
+        w.write_all(b"{")?;
+        w.write_all(prefix)?;
+        let mut has_fields = *has_prefix;
         if wanted[7] {
-            name(w, "DisplayInfo")?;
-            write!(w, "{}", mem.display_info)?;
+            w.write_all(if has_fields { b",\"DisplayInfo\":" } else { b"\"DisplayInfo\":" })?;
+            w.write_all(itoa::Buffer::new().format(mem.display_info).as_bytes())?;
+            has_fields = true;
         }
         if wanted[8] {
-            name(w, "DisplayInfoAbove")?;
-            write!(w, "{}", mem.display_info_above)?;
+            w.write_all(if has_fields { b",\"DisplayInfoAbove\":" } else { b"\"DisplayInfoAbove\":" })?;
+            w.write_all(itoa::Buffer::new().format(mem.display_info_above).as_bytes())?;
         }
-        w.write_all(if first { b"{}" } else { b"}" })?;
+        w.write_all(b"}")?;
     }
     w.write_all(b"]")
 }
@@ -500,7 +526,46 @@ pub(super) fn write_items(
         Some(Node::Edge(..)) => edge_props(opts),
         _ => None,
     };
+    let mut member_cache: Vec<Option<(bool, Box<[u8]>)>> = Vec::new();
+    let mut cached_axis: usize = 0;
+    let mut tuple_buf: Vec<u8> = if tuples.is_some() { Vec::with_capacity(1 << 15) } else { Vec::new() };
     for (i, n) in shown.enumerate() {
+        if let (Some((ordinal, wanted)), Node::Tuple(axis, at, _)) = (&tuples, n) {
+            if i > 0 {
+                tuple_buf.push(b',');
+            }
+            let axis_ptr = Arc::as_ptr(axis) as usize;
+            if cached_axis != axis_ptr {
+                cached_axis = axis_ptr;
+                member_cache.clear();
+            }
+            match (ordinal, wanted) {
+                (true, Some(_)) => {
+                    tuple_buf.extend_from_slice(b"{\"Ordinal\":");
+                    tuple_buf.extend_from_slice(itoa::Buffer::new().format(*at).as_bytes());
+                    tuple_buf.extend_from_slice(b",\"Members\":");
+                }
+                (false, Some(_)) => tuple_buf.extend_from_slice(b"{\"Members\":"),
+                (true, None) => {
+                    tuple_buf.extend_from_slice(b"{\"Ordinal\":");
+                    tuple_buf.extend_from_slice(itoa::Buffer::new().format(*at).as_bytes());
+                }
+                (false, None) => tuple_buf.push(b'{'),
+            }
+            if let Some(wanted) = wanted {
+                write_tuple_members_cached(&mut tuple_buf, axis, *at, wanted, &mut member_cache)?;
+            }
+            tuple_buf.push(b'}');
+            if tuple_buf.len() >= 1 << 14 {
+                w.write_all(&tuple_buf)?;
+                tuple_buf.clear();
+            }
+            continue;
+        }
+        if !tuple_buf.is_empty() {
+            w.write_all(&tuple_buf)?;
+            tuple_buf.clear();
+        }
         if i > 0 {
             w.write_all(b",")?;
         }
@@ -536,25 +601,15 @@ pub(super) fn write_items(
             w.write_all(if first { b"{}" } else { b"}" })?;
             continue;
         }
-        if let (Some((ordinal, wanted)), Node::Tuple(axis, at, _)) = (&tuples, n) {
-            match (ordinal, wanted) {
-                (true, Some(_)) => write!(w, "{{\"Ordinal\":{at},\"Members\":")?,
-                (false, Some(_)) => w.write_all(b"{\"Members\":")?,
-                (true, None) => write!(w, "{{\"Ordinal\":{at}")?,
-                (false, None) => w.write_all(b"{")?,
-            }
-            if let Some(wanted) = wanted {
-                write_tuple_members(w, axis.tuples.at(*at), wanted)?;
-            }
-            w.write_all(b"}")?;
-            continue;
-        }
         if let Some(e) = elements.as_mut() {
             if e.write(w, model, n)? {
                 continue;
             }
         }
         write_entity(w, model, n, opts, None)?;
+    }
+    if !tuple_buf.is_empty() {
+        w.write_all(&tuple_buf)?;
     }
     Ok(())
 }

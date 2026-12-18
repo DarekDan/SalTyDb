@@ -96,6 +96,21 @@ impl<'a> TupleRef<'a> {
         let this = *self;
         (0..this.places.len()).map(move |i| this.get(i).expect("within the tuple"))
     }
+
+    pub fn iter_indexed(&self) -> impl ExactSizeIterator<Item = (usize, TupleMember<'a>)> + use<'a> {
+        let this = *self;
+        (0..this.places.len()).map(move |i| {
+            let p = this.places[i];
+            (
+                p.member as usize,
+                TupleMember {
+                    member: &this.members[p.member as usize],
+                    display_info: p.info.into(),
+                    display_info_above: p.above.into(),
+                },
+            )
+        })
+    }
 }
 
 impl std::ops::Index<usize> for TupleRef<'_> {

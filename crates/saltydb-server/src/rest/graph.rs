@@ -1235,6 +1235,34 @@ pub(super) fn write_element_attributes(
     w.write_all(b"}")
 }
 
+pub(super) fn element_attribute_value(d: &Dimension, id: ElementId, attr: &str) -> Value {
+    let name = d.element_name(id);
+    let given = ATTRIBUTES.with(|a| a.borrow().clone()).filter(|a| a.model.has_rules_of_attributes(d));
+    let of = |attribute: &str, stored: Option<&AttrValue>| match &given {
+        Some(a) => a.value(d, attribute, id),
+        None => stored.cloned(),
+    };
+    if attr == "Caption" {
+        return match of("Caption", d.attribute_value("Caption", id)) {
+            Some(AttrValue::Text(t)) => t.into(),
+            _ => name.into(),
+        };
+    }
+    let Some(def) = d.attribute(attr) else { return Value::Null };
+    if def.name != attr {
+        return Value::Null;
+    }
+    let stored = d.attribute_value(attr, id);
+    match (def.kind, of(attr, stored).as_ref()) {
+        (AttributeKind::Numeric, Some(AttrValue::Number(n))) => num(*n),
+        (AttributeKind::Numeric, _) => Value::Null,
+        (AttributeKind::Alias, Some(AttrValue::Text(t))) => t.clone().into(),
+        (AttributeKind::Alias, _) => name.into(),
+        (AttributeKind::String, Some(AttrValue::Text(t))) => t.clone().into(),
+        (AttributeKind::String, _) => Value::Null,
+    }
+}
+
 pub(super) fn element_attributes(d: &Dimension, id: ElementId) -> Value {
     let name = d.element_name(id);
     let mut attrs = Map::new();

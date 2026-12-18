@@ -60,11 +60,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Fix:** Skip `String` allocation for ignored columns and borrow/Arc separators across rows; stream `AsciiOutput` fields directly into the writer buffer; pre-fold lowercase variable keys on `Symbol` at compile time.
   - **Metrics:** _Pending_
 
-- [ ] **8. Cache rendered member `Attributes` per unique `AxisMember` and avoid full-attribute map allocation under `DIMENSION PROPERTIES`**
-  - **Files:** `crates/saltydb-server/src/rest/render.rs`
+- [x] **8. Cache rendered member `Attributes` per unique `AxisMember` and avoid full-attribute map allocation under `DIMENSION PROPERTIES`**
+  - **Files:** `crates/saltydb-server/src/rest/render.rs`, `crates/saltydb-server/src/rest/graph.rs`, `crates/saltydb-core/src/mdx/eval/result.rs`
   - **Problem:** `member_attributes` with `attributes_only: Some(only)` builds a `serde_json::Map` of *all* element attributes before copying `only` into a second map, and `write_tuple_members` re-builds and re-serializes `Attributes` for every tuple occurrence in a crossjoin rather than once per unique `AxisMember` (`t.members`).
-  - **Fix:** Populate only requested attributes when `attributes_only` is set, and pre-render/cache attribute JSON bytes per unique `AxisMember` index on each axis when streaming tuples.
-  - **Metrics:** _Pending_
+  - **Fix:** Added `element_attribute_value` so `DIMENSION PROPERTIES` queries resolve only the requested attributes without building a full-attribute map, cached pre-rendered JSON member prefixes per unique `AxisMember` index across tuples on an axis (`write_tuple_members_cached`), and buffered streamed tuple writes into 16 KB chunks.
+  - **Metrics:**
+    - `GET Cellsets('id')/Axes(0)/Tuples?$expand=Members($select=Name,Attributes)` (50,000 crossjoined tuples with `DIMENSION PROPERTIES`): **81.32 ms → 8.07 ms** (**10.1× faster**)
 
 - [ ] **9. Eliminate double JWT HMAC-SHA256 verification and linear credential scan per HTTP request**
   - **Files:** `crates/saltydb-server/src/auth.rs`
