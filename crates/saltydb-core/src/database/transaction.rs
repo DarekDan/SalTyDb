@@ -342,7 +342,7 @@ impl Transaction<'_> {
         let cache_limit = self.db.config.engine.consolidation_cache_entries.max(1);
         let ops = self.db.place_new_cubes(&self.model, ops);
         let plain_clears = !self.keep_effects
-            && !self.staged_model
+            && (!self.staged_model || self.ops.iter().all(|o| o.leaves_cells() || o.cell_writes().is_some()))
             && !ops.is_empty()
             && ops
                 .iter()

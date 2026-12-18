@@ -716,6 +716,132 @@ impl IntoIterator for ViewCells {
 /// Cells of a view read in one block.
 const EXTRACT_BLOCK: usize = 1 << 16;
 
+/// Whether a native view covers every stored cell of `cube` (all default
+/// hierarchy members on every dimension, and no rule on the cube calculates
+/// any cell that `ViewZeroOut` must leave untouched).
+pub(crate) fn native_view_covers_entire_unruled_cube(model: &Model, cube: &Cube, view: &str) -> bool {
+    use saltydb_core::view::ViewKind;
+    if cube.attribute_dimension().is_some() || cube.name().starts_with('}') || model.calculates(cube) {
+        return false;
+    }
+    let Ok(v) = model.view(cube, view) else { return false };
+    let ViewKind::Native(nv) = &v.kind else { return false };
+    let Ok(dims) = model.cube_dimensions(cube) else { return false };
+    let entries: Vec<&saltydb_core::view::ViewAxis> =
+        nv.columns.iter().chain(&nv.rows).chain(nv.titles.iter().map(|t| &t.axis)).collect();
+    for d in &dims {
+        let Some(h) = d.default_hierarchy() else { return false };
+        let Some(e) = entries.iter().find(|e| e.dimension.eq_ignore_ascii_case(d.name())) else {
+            // Unmentioned dimensions include all members of the default hierarchy.
+            continue;
+        };
+        if !e.hierarchy.is_empty() && !e.hierarchy.eq_ignore_ascii_case(h.name()) {
+            return false;
+        }
+        if matches!(&e.subset, saltydb_core::view::SubsetRef::Named(s) if s.is_empty() || s.eq_ignore_ascii_case("All"))
+            && h.subset("All").is_none()
+        {
+            continue;
+        }
+        let listed: rustc_hash::FxHashSet<ElementId> =
+            axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect();
+        if !h.members().all(|m| listed.contains(&m)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Streams stored non-empty leaf cells (plus non-empty consolidated strings)
+/// of a native view that are not calculated by any rule, in bounded blocks
+/// without sorting or holding the full view in memory (`ViewZeroOut`).
+pub(crate) fn for_each_native_zero_out_block(
+    model: &Model,
+    cube: &Arc<Cube>,
+    view: &str,
+    mut on_block: impl FnMut(Vec<saltydb_core::ops::CellWrite>) -> Result<(), String>,
+) -> Result<(), String> {
+    use saltydb_core::ops::CellWrite;
+    use saltydb_core::view::ViewKind;
+    let v = model.view(cube, view).map_err(|_| format!("View \"{view}\" not found"))?;
+    let ViewKind::Native(nv) = &v.kind else {
+        return Err("MDX views are not native views".into());
+    };
+    let dims = model.cube_dimensions(cube).map_err(|e| e.to_string())?;
+    let entries: Vec<&saltydb_core::view::ViewAxis> =
+        nv.columns.iter().chain(&nv.rows).chain(nv.titles.iter().map(|t| &t.axis)).collect();
+    let mut members: Vec<rustc_hash::FxHashSet<ElementId>> = Vec::with_capacity(dims.len());
+    let mut region: Vec<Option<Vec<ElementId>>> = Vec::with_capacity(dims.len());
+    for d in &dims {
+        let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
+        let mut ids: Vec<ElementId> = match entries.iter().find(|e| e.dimension.eq_ignore_ascii_case(d.name())) {
+            Some(e) => axis_members(model, e).iter().filter_map(|n| d.lookup_in(h, n).ok()).collect(),
+            None => h.members().collect(),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let set: rustc_hash::FxHashSet<ElementId> = ids.iter().copied().collect();
+        region.push((ids.len() * 2 < d.id_capacity()).then_some(ids));
+        members.push(set);
+    }
+    let has_rules = model.calculates(cube);
+    let in_view = |k: &[ElementId]| k.len() == members.len() && k.iter().zip(&members).all(|(e, m)| m.contains(e));
+
+    let mut batch: Vec<CellWrite> = Vec::with_capacity(EXTRACT_BLOCK.min(4096));
+    let mut flush = |batch: &mut Vec<CellWrite>| -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        saltydb_core::cancel::check().map_err(|e| e.to_string())?;
+        if has_rules {
+            let refs: Vec<&[ElementId]> = batch.iter().map(|w| w.coords.as_slice()).collect();
+            let ruled = model.rules_apply(cube, &refs).map_err(|e| e.to_string())?;
+            let mut keep = ruled.into_iter();
+            batch.retain(|_| !keep.next().unwrap_or(false));
+        }
+        if !batch.is_empty() {
+            on_block(std::mem::take(batch))?;
+        }
+        Ok(())
+    };
+
+    let mut scan_err: Option<String> = None;
+    cube.with_store(|s| {
+        s.for_each_number_in(&region, |k, v| {
+            if scan_err.is_some() || v == 0.0 || !in_view(k) || consolidated(&dims, k) {
+                return;
+            }
+            batch.push(CellWrite { coords: k.to_vec(), value: CellValue::Number(0.0) });
+            if batch.len() >= EXTRACT_BLOCK {
+                if let Err(e) = flush(&mut batch) {
+                    scan_err = Some(e);
+                }
+            }
+        });
+        if scan_err.is_some() {
+            return;
+        }
+        s.for_each_text(|k, v| {
+            if scan_err.is_some() || v.is_empty() || !in_view(k) {
+                return;
+            }
+            batch.push(CellWrite { coords: k.to_vec(), value: CellValue::String(String::new()) });
+            if batch.len() >= EXTRACT_BLOCK {
+                if let Err(e) = flush(&mut batch) {
+                    scan_err = Some(e);
+                }
+            }
+        });
+    });
+    if let Some(e) = scan_err {
+        return Err(e);
+    }
+    flush(&mut batch)
+}
+
 /// The cells a view extracts: every combination of its subsets' members
 /// (all members for dimensions it does not mention), in cube dimension
 /// order with the last dimension varying fastest. `ex`: what to leave out

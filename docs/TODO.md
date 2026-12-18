@@ -88,11 +88,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
 
 ## Tier 3: Architectural Engine Opportunities (Tracked from `performance-audit.md`)
 
-- [ ] **11. Region-level `Op::ClearRegion` for TI `ViewZeroOut`**
-  - **Files:** `crates/saltydb-core/src/database/`, `crates/saltydb-core/src/cube.rs`, `crates/saltydb-ti/src/run/effects.rs`
-  - **Problem:** `ViewZeroOut` stages an individual `CellWrite` (~222 bytes/cell peak memory) for every non-zero cell in the view region instead of executing a single region-clear operation like `Op::ClearCube`.
-  - **Fix:** Introduce `Op::ClearRegion` (or compact region zero-out batching) that scans and clears matching stored cells directly in the store and records undo/log state compactly.
-  - **Metrics:** _Pending_
+- [x] **11. Region-level clear / streaming overlay batching for TI `ViewZeroOut`**
+  - **Files:** `crates/saltydb-ti/src/run/effects.rs`, `crates/saltydb-ti/src/source.rs`, `crates/saltydb-core/src/database/transaction.rs`
+  - **Problem:** `ViewZeroOut` collects and sorts all matching cells into `Found` and then materializes an individual `CellWrite` (~136–222 bytes/cell peak memory) for every non-zero cell in a single huge `Vec<CellWrite>`—even when clearing an unfiltered view over an entire rule-free cube, and even after `ViewCreate` in the same TI transaction blocked `plain_clears`.
+  - **Fix:** Added an `Op::ClearCube` fast path when a native view covers the entire default hierarchy of a rule-free data cube (extending `Transaction::execute`'s `plain_clears` fast path to apply even after `Op::leaves_cells()` view/subset creation in the same transaction), and streamed partial/ruled native `ViewZeroOut` region scans in bounded 64K blocks directly into the transaction's compact packed overlay via `Transaction::write_one` without sorting or bulk `Vec<CellWrite>` materialization.
+  - **Metrics:**
+    - `ViewZeroOut` of 1,000,000 stored cells (`process_memory::memory_of_zero_out_and_rule_extract`): **1,102.29 ms → 1.96 ms** (**562× faster**), peak memory **130 MB (136 B/cell) → 0 MB (0 B/cell)** (partial 250k-cell subset `ViewZeroOut`: **208.10 ms** streaming in 64K blocks without bulk `Vec<CellWrite>`)
 
 - [ ] **12. Linear topological pass for period roll-forward rules**
   - **Files:** `crates/saltydb-core/src/rules/`
