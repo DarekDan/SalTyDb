@@ -181,8 +181,11 @@ pub(super) fn holds_snapshot(model: &Model) -> Vec<(String, String, crate::sprea
 
 pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards) -> Result<Model> {
     let mut model = Model::default();
-    for u in data.users {
-        model.users.insert(NameKey::new(&u.name), u);
+    if !data.users.is_empty() {
+        let users = Arc::make_mut(&mut model.users);
+        for u in data.users {
+            users.insert(NameKey::new(&u.name), u);
+        }
     }
     if !data.annotations.is_empty() {
         let all = Arc::make_mut(&mut model.annotations);
@@ -190,36 +193,56 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
             all.set(Arc::unwrap_or_clone(a));
         }
     }
-    for (user, cube, views) in data.private_views {
-        let map = model.private_views.entry((NameKey::new(&user), NameKey::new(&cube))).or_default();
-        for v in views {
-            map.insert(NameKey::new(&v.name), Arc::new(v));
+    if !data.private_views.is_empty() {
+        let pv = Arc::make_mut(&mut model.private_views);
+        for (user, cube, views) in data.private_views {
+            let map = pv.entry((NameKey::new(&user), NameKey::new(&cube))).or_default();
+            for v in views {
+                map.insert(NameKey::new(&v.name), Arc::new(v));
+            }
         }
     }
-    for (user, dim, hier, subsets) in data.private_subsets {
-        let map =
-            model.private_subsets.entry((NameKey::new(&user), NameKey::new(&dim), NameKey::new(&hier))).or_default();
-        for s in subsets {
-            map.insert(NameKey::new(&s.name), s);
+    if !data.private_subsets.is_empty() {
+        let ps = Arc::make_mut(&mut model.private_subsets);
+        for (user, dim, hier, subsets) in data.private_subsets {
+            let map = ps.entry((NameKey::new(&user), NameKey::new(&dim), NameKey::new(&hier))).or_default();
+            for s in subsets {
+                map.insert(NameKey::new(&s.name), s);
+            }
         }
     }
-    for p in data.processes {
-        model.processes.insert(NameKey::new(&p.name), p);
+    if !data.processes.is_empty() {
+        let procs = Arc::make_mut(&mut model.processes);
+        for p in data.processes {
+            procs.insert(NameKey::new(&p.name), p);
+        }
     }
-    for c in data.chores {
-        model.chores.insert(NameKey::new(&c.name), c);
+    if !data.chores.is_empty() {
+        let chores = Arc::make_mut(&mut model.chores);
+        for c in data.chores {
+            chores.insert(NameKey::new(&c.name), c);
+        }
     }
-    for s in data.sandboxes {
-        let key = (NameKey::new(&s.owner), NameKey::new(&s.name));
-        model.sandboxes.insert(key, s);
+    if !data.sandboxes.is_empty() {
+        let sandboxes = Arc::make_mut(&mut model.sandboxes);
+        for s in data.sandboxes {
+            let key = (NameKey::new(&s.owner), NameKey::new(&s.name));
+            sandboxes.insert(key, s);
+        }
     }
-    for (user, cube, h) in data.holds {
-        model.holds.insert((NameKey::new(&user), NameKey::new(&cube)), Arc::new(h));
+    if !data.holds.is_empty() {
+        let holds = Arc::make_mut(&mut model.holds);
+        for (user, cube, h) in data.holds {
+            holds.insert((NameKey::new(&user), NameKey::new(&cube)), Arc::new(h));
+        }
     }
-    for (target, owner) in data.locks {
-        model.locks.insert(target.key(), (target, owner));
+    if !data.locks.is_empty() {
+        let locks = Arc::make_mut(&mut model.locks);
+        for (target, owner) in data.locks {
+            locks.insert(target.key(), (target, owner));
+        }
     }
-    model.reservations = data.reservations;
+    model.reservations = Arc::new(data.reservations);
     model.prepared = Arc::new(data.prepared.into_iter().map(|(t, p)| ((t, p.shard), p)).collect());
     model.decisions = Arc::new(data.decisions.into_iter().collect());
     model.awaiting = Arc::new(data.awaiting.into_iter().collect());
@@ -264,8 +287,11 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
         if let Some(r) = rules {
             model.rules.insert(NameKey::new(cube.name()), crate::rules::CubeRules::new(r));
         }
-        for v in views {
-            model.views.entry(NameKey::new(cube.name())).or_default().insert(NameKey::new(&v.name), Arc::new(v));
+        if !views.is_empty() {
+            let map = Arc::make_mut(&mut model.views).entry(NameKey::new(cube.name())).or_default();
+            for v in views {
+                map.insert(NameKey::new(&v.name), Arc::new(v));
+            }
         }
         model.cubes.insert(NameKey::new(cube.name()), Arc::new(cube));
     }
@@ -277,8 +303,11 @@ pub(super) fn restore(data: CheckpointData, cache_limit: usize, shards: &Shards)
         if let Some(r) = cs.rules {
             model.rules.insert(key.clone(), crate::rules::CubeRules::new(r));
         }
-        for v in cs.views {
-            model.views.entry(key.clone()).or_default().insert(NameKey::new(&v.name), Arc::new(v));
+        if !cs.views.is_empty() {
+            let map = Arc::make_mut(&mut model.views).entry(key.clone()).or_default();
+            for v in cs.views {
+                map.insert(NameKey::new(&v.name), Arc::new(v));
+            }
         }
     }
     model.note_attribute_rules();

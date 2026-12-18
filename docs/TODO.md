@@ -77,11 +77,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Metrics:**
     - `Sessions::current` per-request cookie validation (500 active sessions): **5.028 µs → 2.312 µs** (**2.17× faster**, mutex acquisitions per request reduced **3 → 1**)
 
-- [ ] **10. Wrap remaining inline `Model` catalog collections in `Arc` CoW for `O(1)` untouched clones**
-  - **Files:** `crates/saltydb-core/src/model.rs`, `crates/saltydb-core/src/database/stage.rs`
+- [x] **10. Wrap remaining inline `Model` catalog collections in `Arc` CoW for `O(1)` untouched clones**
+  - **Files:** `crates/saltydb-core/src/model.rs`, `crates/saltydb-core/src/database/stage.rs`, `crates/saltydb-core/src/database/recover.rs`, `crates/saltydb-core/src/database/transaction.rs`, `crates/saltydb-core/src/database/mod.rs`, `crates/saltydb-core/src/database/snapshots.rs`
   - **Problem:** `Model` holds `views`, `processes`, `chores`, `users`, `private_views`, `private_subsets`, `sandboxes`, `holds`, `locks`, and `reservations` inline rather than behind `Arc`, causing every dimension/subset/cube/model staging clone to deep-clone all untouched catalog maps.
-  - **Fix:** Wrap those catalog collections in `Arc<...>` and mutate via `Arc::make_mut` during staging so `Model::clone()` is `O(1)` reference-count increments for untouched collections.
-  - **Metrics:** _Pending_
+  - **Fix:** Wrapped those 10 catalog collections in `Arc<...>` and guarded staging mutations with `Arc::make_mut` (plus non-empty/presence checks before retaining) so `Model::clone()` performs `O(1)` atomic reference-count increments for untouched catalog collections.
+  - **Metrics:**
+    - 200 catalog transactions (`CreateSubset` / `DeleteSubset`) on a database with 500 users, 500 sandboxes, 500 views, 500 processes, 500 private subsets, and 200 reservations: **76.21 ms → 3.18 ms** (**24.0× faster**)
 
 ---
 

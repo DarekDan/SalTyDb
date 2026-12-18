@@ -2214,7 +2214,7 @@ fn image_header(
         users: model.users().cloned().collect(),
         holds: holds_snapshot(model),
         locks: model.locks.values().cloned().collect(),
-        reservations: model.reservations.clone(),
+        reservations: (*model.reservations).clone(),
         prepared: model.prepared.iter().map(|((t, _), v)| (t.clone(), v.clone())).collect(),
         decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),

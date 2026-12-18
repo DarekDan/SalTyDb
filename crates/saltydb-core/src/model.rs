@@ -27,15 +27,17 @@ pub struct Model {
     /// Rules per cube.
     pub(crate) rules: IndexMap<NameKey, Arc<crate::rules::CubeRules>, FxBuildHasher>,
     /// User accounts (see `security`).
-    pub(crate) users: IndexMap<NameKey, crate::security::UserInfo, FxBuildHasher>,
+    pub(crate) users: Arc<IndexMap<NameKey, crate::security::UserInfo, FxBuildHasher>>,
     /// Private views per (user, cube), in creation order.
     pub(crate) private_views:
-        IndexMap<(NameKey, NameKey), IndexMap<NameKey, Arc<crate::view::View>, FxBuildHasher>, FxBuildHasher>,
+        Arc<IndexMap<(NameKey, NameKey), IndexMap<NameKey, Arc<crate::view::View>, FxBuildHasher>, FxBuildHasher>>,
     /// Private subsets per (user, dimension, hierarchy), in creation order.
-    pub(crate) private_subsets: IndexMap<
-        (NameKey, NameKey, NameKey),
-        IndexMap<NameKey, crate::dimension::Subset, FxBuildHasher>,
-        FxBuildHasher,
+    pub(crate) private_subsets: Arc<
+        IndexMap<
+            (NameKey, NameKey, NameKey),
+            IndexMap<NameKey, crate::dimension::Subset, FxBuildHasher>,
+            FxBuildHasher,
+        >,
     >,
     /// The subsets of the session this model is shown to (dimension,
     /// hierarchy, subset); empty in the database's own model.
@@ -43,19 +45,19 @@ pub struct Model {
     /// Cell annotations.
     pub(crate) annotations: Arc<crate::annotation::Annotations>,
     /// Sandboxes per (owner, name).
-    pub(crate) sandboxes: IndexMap<(NameKey, NameKey), Arc<crate::sandbox::Sandbox>, FxBuildHasher>,
+    pub(crate) sandboxes: Arc<IndexMap<(NameKey, NameKey), Arc<crate::sandbox::Sandbox>, FxBuildHasher>>,
     /// Data spreading holds per (user, cube).
-    pub(crate) holds: IndexMap<(NameKey, NameKey), Arc<crate::spread::Holds>, FxBuildHasher>,
+    pub(crate) holds: Arc<IndexMap<(NameKey, NameKey), Arc<crate::spread::Holds>, FxBuildHasher>>,
     /// Public views per cube, in creation order.
-    pub(crate) views: IndexMap<NameKey, IndexMap<NameKey, Arc<crate::view::View>, FxBuildHasher>, FxBuildHasher>,
+    pub(crate) views: Arc<IndexMap<NameKey, IndexMap<NameKey, Arc<crate::view::View>, FxBuildHasher>, FxBuildHasher>>,
     /// Processes, in creation order.
-    pub(crate) processes: IndexMap<NameKey, Arc<crate::ti::Process>, FxBuildHasher>,
+    pub(crate) processes: Arc<IndexMap<NameKey, Arc<crate::ti::Process>, FxBuildHasher>>,
     /// Chores, in creation order.
-    pub(crate) chores: IndexMap<NameKey, Arc<crate::ti::Chore>, FxBuildHasher>,
+    pub(crate) chores: Arc<IndexMap<NameKey, Arc<crate::ti::Chore>, FxBuildHasher>>,
     /// Object locks: the target and the user holding the lock.
-    pub(crate) locks: IndexMap<(u8, NameKey, NameKey), (crate::ops::LockTarget, String), FxBuildHasher>,
+    pub(crate) locks: Arc<IndexMap<(u8, NameKey, NameKey), (crate::ops::LockTarget, String), FxBuildHasher>>,
     /// Data reservations, newest first.
-    pub(crate) reservations: Vec<crate::reservation::Reservation>,
+    pub(crate) reservations: Arc<Vec<crate::reservation::Reservation>>,
     /// Two-phase transactions prepared on this node's shards, by (id, shard).
     pub(crate) prepared: Arc<std::collections::BTreeMap<(String, u32), crate::checkpoint::PreparedTx>>,
     /// The catalog's two-phase decisions (most recent last; bounded, those

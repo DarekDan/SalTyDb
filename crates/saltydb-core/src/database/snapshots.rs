@@ -16,7 +16,7 @@ impl Database {
             users: model.users().cloned().collect(),
             holds: holds_snapshot(&model),
             locks: model.locks.values().cloned().collect(),
-            reservations: model.reservations.clone(),
+            reservations: (*model.reservations).clone(),
             prepared: Vec::new(),
             decisions: model.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             awaiting: model.awaiting.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),

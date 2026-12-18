@@ -406,19 +406,28 @@ impl Transaction<'_> {
                 *cached = None;
             }
             let mut held_sb = Vec::new();
+            let mut cached_shared_sandboxes = false;
             if let Some(m) = cached.as_mut() {
                 if let Some(inner) = Arc::get_mut(m) {
+                    cached_shared_sandboxes = Arc::ptr_eq(&inner.sandboxes, &self.model.sandboxes);
                     for op in &ops {
                         if let Op::SandboxWrite { owner, name, .. } = op {
                             let k = (NameKey::new(owner), NameKey::new(name));
                             if let Some(sb) = inner.sandboxes.get(&k) {
                                 sb.clear_seen();
                             }
-                            if let Some(sb) = inner.sandboxes.shift_remove(&k) {
-                                held_sb.push(k);
-                                drop(sb);
+                            if !cached_shared_sandboxes {
+                                if let Some(sb) = Arc::make_mut(&mut inner.sandboxes).shift_remove(&k) {
+                                    held_sb.push(k);
+                                    drop(sb);
+                                }
                             }
                         }
+                    }
+                    if cached_shared_sandboxes {
+                        // Drop cached's Arc reference to `sandboxes` so `self.model.sandboxes`
+                        // has strong_count == 1 and mutates in-place without cloning the map!
+                        inner.sandboxes = Arc::default();
                     }
                 }
             }
@@ -437,9 +446,13 @@ impl Transaction<'_> {
             self.staged_model = true;
             if let Some(m) = cached.as_mut() {
                 if let Some(inner) = Arc::get_mut(m) {
-                    for k in held_sb {
-                        if let Some(sb) = self.model.sandboxes.get(&k) {
-                            inner.sandboxes.insert(k, sb.clone());
+                    if cached_shared_sandboxes {
+                        inner.sandboxes = self.model.sandboxes.clone();
+                    } else {
+                        for k in held_sb {
+                            if let Some(sb) = self.model.sandboxes.get(&k) {
+                                Arc::make_mut(&mut inner.sandboxes).insert(k, sb.clone());
+                            }
                         }
                     }
                 }
