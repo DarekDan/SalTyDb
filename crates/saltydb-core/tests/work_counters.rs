@@ -43,10 +43,15 @@ const COUNTERS: &[&str] = &[
 
 /// Every rule leaf a consolidation works out is kept, whatever it took (by
 /// default leaves cheaper than `tuning::KEPT_LEAF_NANOS` are not: how many
-/// are kept would follow the machine). Each test sets it; they all set it
+/// are kept would follow the machine), and every non-zero set is kept for
+/// the regions inside its own, whatever it took to list (by default sets
+/// listed in less than `tuning::WIDE_SET_MICROS` are not: a store group's
+/// set was found inside the product groups' one on a slow machine or build
+/// and listed again on a fast one). Each test sets them; they all set them
 /// alike.
 fn keep_every_leaf() {
     saltydb_core::rules::tuning::KEPT_LEAF_NANOS.store(0, std::sync::atomic::Ordering::Relaxed);
+    saltydb_core::rules::tuning::WIDE_SET_MICROS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn kept_path() -> std::path::PathBuf {
