@@ -257,8 +257,7 @@ impl<'db> Run<'db, '_> {
             }
             Builtin::CellPutN | Builtin::CellPutS | Builtin::CellIncrementN => {
                 let model = self.model();
-                let (cube, coords) = self.cell(&model, &a, 1)?;
-                let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
+                let (cube, dims, coords) = self.cell_with_dims(&model, &a, 1)?;
                 // An attribute cube's cell is the attribute's kind: a
                 // consolidated element holds its attributes like any other.
                 let kind = match cube.attribute_dimension() {
@@ -298,6 +297,7 @@ impl<'db> Run<'db, '_> {
                     return minor("Rule applies to cell");
                 }
                 let increment = spec.op == Builtin::CellIncrementN;
+                drop(model);
                 if self.working().is_none() {
                     self.tx
                         .write_one(cube.name(), coords, value, increment)
@@ -313,8 +313,7 @@ impl<'db> Run<'db, '_> {
             // to what they hold (a leaf takes it as it is).
             Builtin::CellPutProportionalSpread => {
                 let model = self.model();
-                let (cube, coords) = self.cell(&model, &a, 1)?;
-                let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
+                let (cube, dims, coords) = self.cell_with_dims(&model, &a, 1)?;
                 let x = n(0);
                 if !x.is_finite() {
                     return minor("Invalid real number \"nullptr\" ");

@@ -31,11 +31,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Metrics:**
     - Bulk HTTP `PATCH` of 4,800 cells as non-admin user on cube with 25 active Data Reservations (including consolidated subtrees): **39.76 ms → 4.54 ms** (**8.8× faster**; and **917.95 ms → 4.54 ms**, **202× faster** combined with Finding #1)
 
-- [ ] **4. Eliminate per-cell `Model` cloning & cube-cache bypass in TI Process `CellGet*` / `CellPut*`**
-  - **Files:** `crates/saltydb-ti/src/run/effects.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`
-  - **Problem:** In sandboxes (`self.working().is_some()`), `Run::cell` disables the `cell_cube` cache and `Run::read_value` calls `s.view(&model)` (cloning `Model` and applying overlays) on every cell read. Even outside sandboxes, `CellPutN`/`CellPutS`/`CellIncrementN` re-allocates `model.cube_dims(&cube)` on every write instead of borrowing cached `dims`.
-  - **Fix:** Cache the resolved cube + dimensions in `cell_cube` for sandbox runs (invalidating when sandbox overlays or metadata change), cache the sandbox `data_model` view across consecutive reads between writes, and reuse cached `dims` in `CellPut*`.
-  - **Metrics:** _Pending_
+- [x] **4. Eliminate per-cell `Model` cloning & cube-cache bypass in TI Process `CellGet*` / `CellPut*`**
+  - **Files:** `crates/saltydb-ti/src/run/effects.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`, `crates/saltydb-core/src/sandbox.rs`, `crates/saltydb-core/src/database/transaction.rs`, `crates/saltydb-core/src/database/stage.rs`
+  - **Problem:** In sandboxes (`self.working().is_some()`), `Run::cell` disables the `cell_cube` cache and `Run::read_value` calls `s.view(&model)` (cloning `Model` and applying overlays) on every cell read, while `CellPut*` holds an `Arc<Model>` across `Op::SandboxWrite` staging—forcing a full `Model` catalog clone, `Sandbox` clone, and 64-stripe overlay `Cube` rebuild per cell write. Even outside sandboxes, `CellPut*` re-allocates `model.cube_dims(&cube)` instead of reusing cached `dims`.
+  - **Fix:** Enabled `cell_cube` caching (`cell_with_dims` returning cached `Rc<[Arc<Dimension>]>` and borrowing `Val::Str` arguments without cloning) for both normal and sandbox runs, added direct `Sandbox::read_cell` overlay reads without `Model` cloning for rule-free cubes, staged `Op::SandboxWrite` in place on `Transaction` with coalesced ops and `Arc::strong_count == 1` in-place overlay updates (`write_staged`), and dropped `model` before `write_cells`.
+  - **Metrics:**
+    - TI Process executing 20,000 `CellGetN` + 5,000 `CellPutN` in a sandbox: **3,670.20 ms → 107.31 ms** (**34.2× faster**)
 
 ---
 

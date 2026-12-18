@@ -261,6 +261,57 @@ impl Sandbox {
         self.writer().write(cube, cells);
     }
 
+    /// Writes cells in a transaction-local sandbox copy, appending onto the
+    /// last batch when uniquely owned instead of allocating and folding batches
+    /// every 64 single-cell writes.
+    pub(crate) fn write_staged(&mut self, cube: &str, cells: Vec<CellWrite>) {
+        let state = self.state.get_mut();
+        state.revision += 1;
+        if cells.is_empty() {
+            return;
+        }
+        let entry = state
+            .cubes
+            .entry(NameKey::new(cube))
+            .or_insert_with(|| SandboxCube { cube: cube.to_string(), ..Default::default() });
+        let batch_count = entry.batches.len();
+        if let Some(last) = entry.batches.last_mut() {
+            if let Some(vec) = Arc::get_mut(last) {
+                let slot = entry.overlay.lock();
+                if let Some(o) = slot.as_ref() {
+                    if o.applied == batch_count && Arc::strong_count(&o.cube) == 1 {
+                        // Overlay is live and uniquely owned: leave this new batch separate
+                        // so `overlay_over` applies only `cells` instead of re-applying `vec`.
+                    } else {
+                        vec.extend(cells);
+                        entry.distinct = 0;
+                        return;
+                    }
+                } else {
+                    vec.extend(cells);
+                    entry.distinct = 0;
+                    return;
+                }
+            }
+        }
+        entry.batches.push(Arc::new(cells));
+        if entry.batches.len() > MAX_BATCHES {
+            // Only fold when no live uniquely-owned overlay has already applied
+            // the batches (otherwise folding resets `overlay` to `None`, forcing
+            // `frozen_private_copy` to allocate a fresh 64-stripe `Cube` every
+            // 64 single-cell writes).
+            let has_live_overlay = entry.overlay.lock().is_some();
+            if !has_live_overlay {
+                *entry = SandboxCube {
+                    cube: entry.cube.clone(),
+                    batches: vec![Arc::new(entry.latest())],
+                    distinct: 1,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
     /// Writes cells none of which the sandbox holds for the cube yet (the
     /// pieces of a checkpoint image: each cell once).
     pub(crate) fn write_distinct(&self, cube: &str, cells: Vec<CellWrite>) {
@@ -276,6 +327,11 @@ impl Sandbox {
     /// Whether the sandbox holds changes to a cube.
     pub(crate) fn has_cube(&self, cube: &str) -> bool {
         self.state.lock().cubes.contains_key(&NameKey::new(cube))
+    }
+
+    /// Clears the cached `Seen` model view (if any).
+    pub(crate) fn clear_seen(&self) {
+        *self.seen.lock() = None;
     }
 
     /// Forgets every change.
@@ -294,6 +350,51 @@ impl Sandbox {
     /// The names of the cubes the sandbox has changed.
     pub fn cubes(&self) -> Vec<String> {
         self.state.lock().cubes.values().map(|c| c.cube.clone()).collect()
+    }
+
+    /// Reads a single cell through the sandbox: when the cube has no rules
+    /// (and thus cannot depend on other cubes' sandbox overlays), reads
+    /// straight from the cube's sandbox overlay without cloning the catalog
+    /// `Model`.
+    pub fn read_cell(&self, model: &Arc<Model>, cube_name: &str, coords: &[crate::dimension::ElementId]) -> crate::Result<crate::CellValue> {
+        let key = NameKey::new(cube_name);
+        let base = model.cubes.get(&key).ok_or_else(|| crate::Error::not_found("Cube", cube_name))?;
+        if model.cube_rules(base).is_none() && base.attribute_dimension().is_none() {
+            let overlay_cube = {
+                let state = self.state.lock();
+                match state.cubes.get(&key) {
+                    Some(sc) => {
+                        let (batches_len, overlay_arc) = (sc.batches.len(), sc.overlay.clone());
+                        let fast = {
+                            let slot = overlay_arc.lock();
+                            slot.as_ref()
+                                .filter(|o| {
+                                    o.rules.is_none()
+                                        && Arc::ptr_eq(&o.base, base)
+                                        && o.base_version == base.data_version()
+                                        && o.applied == batches_len
+                                })
+                                .map(|o| o.cube.clone())
+                        };
+                        match fast {
+                            Some(cube) => Some(cube),
+                            None => {
+                                let sc = sc.clone();
+                                drop(state);
+                                Some(sc.overlay_over(base, model).0)
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            };
+            return match overlay_cube {
+                Some(overlay_cube) => model.read_cell(&overlay_cube, coords),
+                None => model.read_cell(base, coords),
+            };
+        }
+        let view = self.view(model);
+        view.read_cell(view.cube(cube_name)?, coords)
     }
 
     /// The model as seen through the sandbox: the cubes it has changed are
@@ -414,9 +515,11 @@ impl SandboxCube {
         if overlay.applied < self.batches.len() {
             // Readers of the overlay as it is may be in the middle of a
             // query: the new writes go into a fork of it, which the next
-            // readers get (a fresh overlay no one has read yet is written
-            // as it is).
-            if current {
+            // readers get. When `overlay.cube` is uniquely held here (a
+            // process writing cell by cell with no concurrent reader holding
+            // an Arc to it), apply the new batches in place without copying
+            // the overlay store on every single cell write.
+            if current && Arc::strong_count(&overlay.cube) > 1 {
                 overlay.cube = Arc::new(overlay.cube.private_fork());
             }
             for batch in &self.batches[overlay.applied..] {

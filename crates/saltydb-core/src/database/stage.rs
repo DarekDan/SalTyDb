@@ -822,7 +822,7 @@ fn stage_user_objects(model: &mut Model, op: &Op) -> Result<()> {
         Op::SandboxWrite { owner, name, cube, cells } => {
             let cube = check_sandbox_write(model, owner, name, cube, cells)?;
             let s = model.sandboxes.get_mut(&(NameKey::new(owner), NameKey::new(name))).expect("checked above");
-            Arc::make_mut(s).write(&cube, cells.clone());
+            Arc::make_mut(s).write_staged(&cube, cells.clone());
         }
         Op::DiscardSandbox { owner, name, at_revision } => {
             let s = model

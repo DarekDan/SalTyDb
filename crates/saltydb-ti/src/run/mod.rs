@@ -539,7 +539,7 @@ struct CellCube {
     /// The model it was found in (its address and generation).
     model: (usize, u64),
     cube: Arc<Cube>,
-    dims: Vec<Arc<Dimension>>,
+    dims: std::rc::Rc<[Arc<Dimension>]>,
 }
 
 struct Run<'db, 'e> {
@@ -756,9 +756,9 @@ impl<'db> Run<'db, '_> {
 
     /// Reads a cell: as the run's sandbox shows it, if it works in one.
     fn read_value(&self, cube: &Cube, coords: &[ElementId]) -> Result<CellValue> {
-        if self.working().is_none() {
+        let Some((owner, name)) = self.working() else {
             return self.tx.read_cell(cube, coords);
-        }
+        };
         // The sandbox lies over the cube's cells: they have to be here.
         if !self.tx.database().serves_reads(cube) {
             return Err(Error::invalid(format!(
@@ -766,8 +766,11 @@ impl<'db> Run<'db, '_> {
                 cube.name()
             )));
         }
-        let model = self.data_model();
-        model.read_cell(model.cube(cube.name())?, coords)
+        let model = self.tx.model();
+        match model.sandbox(owner, name) {
+            Some(s) => s.read_cell(&model, cube.name(), coords),
+            None => model.read_cell(model.cube(cube.name())?, coords),
+        }
     }
 
     /// Writes cells: into the run's sandbox, if it works in one (an

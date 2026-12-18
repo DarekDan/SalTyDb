@@ -746,37 +746,50 @@ impl<'db> Run<'db, '_> {
 
     /// Resolves `cube, e1, ..., en` starting at argument `at`.
     pub(super) fn cell(&self, model: &Model, a: &[Val], at: usize) -> Flow<(Arc<Cube>, Vec<ElementId>)> {
-        let name = a.get(at).map(Val::text).unwrap_or_default();
+        let (cube, _, coords) = self.cell_with_dims(model, a, at)?;
+        Ok((cube, coords))
+    }
+
+    pub(super) fn cell_with_dims(
+        &self,
+        model: &Model,
+        a: &[Val],
+        at: usize,
+    ) -> Flow<(Arc<Cube>, std::rc::Rc<[Arc<Dimension>]>, Vec<ElementId>)> {
+        let name: std::borrow::Cow<'_, str> = match a.get(at) {
+            Some(Val::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+            Some(v) => std::borrow::Cow::Owned(v.text()),
+            None => std::borrow::Cow::Borrowed(""),
+        };
         let elems = &a[at + 1..];
         let of = (std::ptr::from_ref(model) as usize, model.generation);
         let mut held = self.cell_cube.borrow_mut();
-        // (A sandbox's view of the model is made anew for every call.)
-        if self.working().is_some() || !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
+        if !held.as_ref().is_some_and(|c| c.model == of && c.name == *name) {
             *held = None;
             let cube = model.cube(&name).map_err(|_| Signal::Fatal(format!("Cube \"{name}\" Not Found")))?.clone();
             if elems.len() != cube.dimensions().len() {
                 return Err(Signal::Fatal("Wrong Number of Dimension Elements.".into()));
             }
-            let dims = cube
-                .dimensions()
-                .iter()
-                .map(|d| model.dimension(d).cloned())
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| Signal::Minor(e.to_string()))?;
-            *held = Some(CellCube { name: name.to_string(), model: of, cube, dims });
+            let dims = model.cube_dims(&cube).map_err(|e| Signal::Minor(e.to_string()))?;
+            *held = Some(CellCube { name: name.into_owned(), model: of, cube, dims });
         }
         let CellCube { cube, dims, .. } = held.as_ref().expect("set above");
         if elems.len() != dims.len() {
             return Err(Signal::Fatal("Wrong Number of Dimension Elements.".into()));
         }
         let cube = cube.clone();
+        let dims_rc = dims.clone();
         let mut coords = Vec::with_capacity(elems.len());
         for (d, e) in dims.iter().zip(elems) {
-            let name = e.text();
-            let id = d.default_hierarchy().and_then(|h| element_named(d, h, &name)).or_else(|| d.other_leaf(&name));
-            coords.push(id.ok_or_else(|| self.bad_key(d, &name))?);
+            let ename: std::borrow::Cow<'_, str> = match e {
+                Val::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                v => std::borrow::Cow::Owned(v.text()),
+            };
+            let id =
+                d.default_hierarchy().and_then(|h| element_named(d, h, &ename)).or_else(|| d.other_leaf(&ename));
+            coords.push(id.ok_or_else(|| self.bad_key(d, &ename))?);
         }
-        Ok((cube, coords))
+        Ok((cube, dims_rc, coords))
     }
 
     pub(super) fn path(&self, file: &str) -> Flow<PathBuf> {

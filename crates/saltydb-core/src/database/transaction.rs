@@ -116,6 +116,15 @@ impl Transaction<'_> {
         self.db
     }
 
+    /// Snapshot of the transaction's catalog structure without allocating a
+    /// fresh `Model` when no private base-cube overlays exist (for example,
+    /// during sandbox-only runs, where `Transaction::model()` stays cached
+    /// even across `SandboxWrite`s when `read_model` is only invalidated on
+    /// structural changes or when `self.private` changes).
+    pub fn catalog_model(&self) -> &Model {
+        &self.model
+    }
+
     /// Snapshot of the model including this transaction's changes so far,
     /// staged cell writes included.
     pub fn model(&self) -> Arc<Model> {
@@ -380,6 +389,73 @@ impl Transaction<'_> {
             self.model = scratch;
             *self.read_model.lock() = None;
             self.ops.extend(ops);
+            return Ok(());
+        }
+        // Sandbox writes leave base cells untouched and mutate only the
+        // transaction's copy of the target sandbox: stage them in place on
+        // `self.model` without deep-cloning the catalog per cell write, and
+        // coalesce consecutive writes to the same (owner, sandbox, cube).
+        if !self.keep_effects && !ops.is_empty() && ops.iter().all(|o| matches!(o, Op::SandboxWrite { .. })) {
+            for op in &ops {
+                let Op::SandboxWrite { owner, name, cube, cells } = op else { unreachable!() };
+                check_sandbox_write(&self.model, owner, name, cube, cells)?;
+            }
+            let mut none = Vec::new();
+            let mut cached = self.read_model.lock();
+            if cached.as_ref().is_some_and(|m| Arc::strong_count(m) > 1) {
+                *cached = None;
+            }
+            let mut held_sb = Vec::new();
+            if let Some(m) = cached.as_mut() {
+                if let Some(inner) = Arc::get_mut(m) {
+                    for op in &ops {
+                        if let Op::SandboxWrite { owner, name, .. } = op {
+                            let k = (NameKey::new(owner), NameKey::new(name));
+                            if let Some(sb) = inner.sandboxes.get(&k) {
+                                sb.clear_seen();
+                            }
+                            if let Some(sb) = inner.sandboxes.shift_remove(&k) {
+                                held_sb.push(k);
+                                drop(sb);
+                            }
+                        }
+                    }
+                }
+            }
+            for op in &ops {
+                if let Op::SandboxWrite { owner, name, .. } = op {
+                    let k = (NameKey::new(owner), NameKey::new(name));
+                    if let Some(sb) = self.model.sandboxes.get(&k) {
+                        sb.clear_seen();
+                    }
+                }
+            }
+            for op in &ops {
+                stage(&mut self.model, op, &mut none, cache_limit, self.now)?;
+            }
+            debug_assert!(none.is_empty(), "sandbox writes produce no base cell effects");
+            self.staged_model = true;
+            if let Some(m) = cached.as_mut() {
+                if let Some(inner) = Arc::get_mut(m) {
+                    for k in held_sb {
+                        if let Some(sb) = self.model.sandboxes.get(&k) {
+                            inner.sandboxes.insert(k, sb.clone());
+                        }
+                    }
+                }
+            }
+            drop(cached);
+            for op in ops {
+                match (self.ops.last_mut(), op) {
+                    (
+                        Some(Op::SandboxWrite { owner: lo, name: ln, cube: lc, cells: into }),
+                        Op::SandboxWrite { owner, name, cube, cells },
+                    ) if *lo == owner && *ln == name && *lc == cube => {
+                        into.extend(cells);
+                    }
+                    (_, op) => self.ops.push(op),
+                }
+            }
             return Ok(());
         }
         // Own the cubes written before staging, so their private copies
