@@ -448,10 +448,17 @@ pub(super) fn rules_structure(model: &Model, cube: &Cube, compiled: &Compiled) -
 /// compute cube names.
 pub(super) fn dependency_versions(model: &Model, cube: &Cube, compiled: &Compiled) -> Vec<u64> {
     match reach(model, cube, compiled) {
-        Some(reach) => reach.cubes.iter().map(|d| model.cube(d).map_or(u64::MAX, |c| c.read_version())).collect(),
+        Some(reach) => reach.cubes.iter().map(|d| model.cube(d).map_or(MISSING_CUBE, |c| c.read_version())).collect(),
         None => model.cubes().map(|c| c.read_version()).collect(),
     }
 }
+
+/// The version of a cube the rules read that is not there: never one a cube
+/// has, and below those of private versions (a transaction's, a sandbox's),
+/// which what is kept to be brought up to date is never kept by. (It was
+/// `u64::MAX`, among those: rules naming a missing cube kept no total of
+/// their cube, and every one was worked out again after a write.)
+const MISSING_CUBE: u64 = crate::cube::PRIVATE_VERSIONS_FROM - 1;
 
 /// Whether rules that may read any cube (a cube name worked out) may read
 /// the clock: whether any rules of the model may, by their text: a
@@ -526,7 +533,7 @@ pub(super) fn dependency_stamp(model: &Model, cube: &Cube, compiled: &Compiled) 
         Some(reach) => {
             let found = |d: &String| model.cube(d).ok();
             let versions =
-                reach.cubes.iter().map(|d| found(d).map_or((u64::MAX, 0), |c| (c.read_version(), c.instance())));
+                reach.cubes.iter().map(|d| found(d).map_or((MISSING_CUBE, 0), |c| (c.read_version(), c.instance())));
             let mut read: smallvec::SmallVec<[(u64, u64); 16]> = versions.collect();
             let mixed = read.iter().fold(start, |m, (v, _)| mix_version(m, *v));
             read.drain(..).fold(mixed, |m, (_, i)| mix_version(m, i))

@@ -230,6 +230,50 @@ fn rules_compiled_while_the_cube_they_read_is_gone_follow_it_when_made() {
     assert_eq!(row(&db, "w"), [1.0, 3.0, 1.0, 3.0]);
 }
 
+/// A total over rule cells of `C` that read a cube `P` beside them, read;
+/// then a cell beneath it written three times, the total read after each:
+/// brought up to date from the cell written (and right), never worked out
+/// again from every leaf. `p` is the rules of `P`.
+fn total_brought_up_to_date(db: &Db, p: &str) {
+    cube(db, "P", &["A", "M"]);
+    rules(db, "P", p);
+    // (A product of two leaves, which no closed form over stored totals gives.)
+    rules(db, "C", "['w'] = N: ['v'] * ['v'] + DB('P', !A, 'w');");
+    // a = 2, b = 3, c = 5 counted -1.
+    assert_eq!(num(db, "C", &["Tot", "w"]), 4.0 + 9.0 - 25.0);
+    saltydb_core::rules::stats::take();
+    for (n, v) in [1.0, 4.0, 9.0].into_iter().enumerate() {
+        put(db, "C", &["b", "v"], v);
+        assert_eq!(num(db, "C", &["Tot", "w"]), 4.0 + v * v - 25.0, "after write {n}");
+    }
+    let s = saltydb_core::rules::stats::take();
+    assert_eq!((s.consolidations, s.values_updated), (0, 3), "totals worked out again, brought up to date: {s:?}");
+}
+
+/// A consolidated function with no cube name (the rules' own cube) in the
+/// rules of a cube read leaves totals over rule cells brought up to date
+/// after writes. (The empty name is among the cubes the rules read, as one
+/// not there, whose version stood among those of private versions: no total
+/// over those rules was kept to be brought up to date, and each was worked
+/// out again from its leaves after a write, 0.3 s where 10 ms. A rule of
+/// the clock in another cube changes nothing of that.)
+#[test]
+fn a_consolidated_function_of_the_own_cube_leaves_totals_brought_up_to_date() {
+    let db = filled();
+    cube(&db, "Clock", &["A", "M"]);
+    rules(&db, "Clock", "['v'] = N: NOW();");
+    total_brought_up_to_date(&db, "['w'] = N: 0;\n['w'] = C: CONSOLIDATEDMAX(0, '', !A, 'v');");
+}
+
+/// Rules that read a cube not there (read as 0) leave totals over them
+/// brought up to date after writes all the same. (The missing cube's
+/// version was taken for a private one: nothing was kept.)
+#[test]
+fn rules_reading_a_missing_cube_leave_totals_brought_up_to_date() {
+    let db = filled();
+    total_brought_up_to_date(&db, "['w'] = N: DB('Gone', !A, 'v');");
+}
+
 /// Rules replaced by others take effect at once, also in totals read before.
 #[test]
 fn replaced_rules_take_effect_at_once() {

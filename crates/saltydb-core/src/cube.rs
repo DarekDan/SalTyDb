@@ -2151,7 +2151,7 @@ impl Cube {
 
 /// Where the versions of private copies of cubes start (see
 /// [`Cube::next_version`]): above any number of writes a cube sees.
-const PRIVATE_VERSIONS_FROM: u64 = 1 << 62;
+pub(crate) const PRIVATE_VERSIONS_FROM: u64 = 1 << 62;
 /// Versions a private copy is given at a time (a process writes its copy
 /// cell by cell: one counter for all would be fought over).
 const PRIVATE_VERSIONS_AT_ONCE: u64 = 1 << 16;
