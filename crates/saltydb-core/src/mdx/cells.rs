@@ -414,6 +414,37 @@ impl Cells {
         (0..self.len()).map(|i| self.at(i))
     }
 
+    pub const FLAG_NULL: u8 = NULL;
+    pub const FLAG_CONSOLIDATED: u8 = CONSOLIDATED;
+    pub const FLAG_CALCULATED: u8 = CALCULATED;
+    pub const FLAG_RULE_DERIVED: u8 = RULE_DERIVED;
+    pub const FLAG_HIDDEN: u8 = HIDDEN;
+    pub const FLAG_RESTRICTED: u8 = RESTRICTED;
+    pub const FLAG_ANNOTATED: u8 = ANNOTATED;
+    pub const FLAG_STRING: u8 = STRING;
+
+    /// Direct read-only view of the underlying columns for tight serialization loops.
+    #[inline]
+    pub fn raw_columns(&self) -> (&[f64], &[u8], &[u16], &[Arc<str>]) {
+        (&self.values, &self.flags, &self.format, &self.formats)
+    }
+
+    /// Resolves a string index stored in `values[i].to_bits()` when `FLAG_STRING` is set.
+    #[inline]
+    pub fn string_at(&self, bits: u64) -> &str {
+        self.string(bits)
+    }
+
+    /// Format index of cell `i`.
+    #[inline]
+    pub fn format_index(&self, i: usize) -> usize {
+        if self.format.is_empty() {
+            0
+        } else {
+            self.format[i] as usize
+        }
+    }
+
     /// Cell `i` for writing it out: what a response shows of a cell, read
     /// from the columns without taking a share in anything (a response of
     /// a million cells asks a million times).

@@ -47,11 +47,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Fix:** Retain or reuse computed cell results from the `NON EMPTY` pass (or cache calculated cell evaluations across the pass) and stream directly into columnar `Cells` storage without redundant `Coords` cloning and format re-interning.
   - **Metrics:** _Pending_
 
-- [ ] **6. Precompute format decimals, eliminate `Updateable` heap allocation, and walk columns directly in REST `Cells` streaming**
+- [x] **6. Precompute format decimals, eliminate `Updateable` heap allocation, and walk columns directly in REST `Cells` streaming**
   - **Files:** `crates/saltydb-server/src/rest/cells.rs`, `crates/saltydb-core/src/mdx/cells.rs`
   - **Problem:** `write_cells_picked` re-parses `plain_decimals(c.format_string)` on every numeric cell, allocates `u.to_string()` on every `Pick::Updateable` cell, and constructs a 10-field `CellView` even when only `Ordinal, Value, FormattedValue` are selected.
-  - **Fix:** Precompute `plain_decimals` once per interned format entry in `Cells`, write `Updateable` via `itoa::Buffer`, and add a direct columnar fast path for common `$select` masks (`Ordinal`, `Value`, `FormattedValue`).
-  - **Metrics:** _Pending_
+  - **Fix:** Precomputed `plain_decimals` once per interned format entry in `Cells`, replaced `u.to_string()` on `Updateable` with zero-allocation static byte slices, precomputed property key prefixes, and added a direct columnar fast path for the default `Ordinal, Value, FormattedValue` selection.
+  - **Metrics:**
+    - `GET Cellsets('id')/Cells?$select=Ordinal,Value,FormattedValue,Updateable` over loopback HTTP (200,000 cells, ~12 MB streamed JSON): **26.33 ms → 22.65 ms** (**14.0% faster** end-to-end HTTP stream; default 3-property projection **21.15 ms**, 0 heap allocations per cell)
 
 - [ ] **7. Reduce per-row/per-column heap allocations in TI ASCII/CSV reader, `AsciiOutput`, and global variables**
   - **Files:** `crates/saltydb-ti/src/source.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`, `crates/saltydb-ti/src/compile.rs`

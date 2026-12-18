@@ -454,6 +454,24 @@ pub(super) fn write_cells_picked(
     id_start.pop();
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
     let text = |buf: &mut Vec<u8>, s: &str| serde_json::to_writer(buf, s).map_err(std::io::Error::other);
+    let prop_prefixes: Vec<Vec<u8>> = chosen
+        .iter()
+        .enumerate()
+        .map(|(idx, &p)| {
+            let mut pre = Vec::new();
+            if idx > 0 || with_id {
+                pre.push(b',');
+            }
+            if !compact {
+                pre.push(b'"');
+                pre.extend_from_slice(CELL_PROPS[p].as_bytes());
+                pre.extend_from_slice(b"\":");
+            }
+            pre
+        })
+        .collect();
+    let default_three = !with_id && chosen.as_slice() == [0, 2, 4];
+    let mut format_decimals: Vec<Option<usize>> = Vec::new();
     let mut at = from;
     while at < to {
         // The cells' lock is held for a stretch of cells, not for the
@@ -461,110 +479,162 @@ pub(super) fn write_cells_picked(
         let stop = to.min(at + 4096);
         {
             let cells = cs.cells.read();
-            for k in at..stop {
-                let i = pick.map_or(k, |p| p.at(k));
-                let Some(c) = cells.view(i) else { break };
-                if k > from {
-                    buf.push(b',');
-                }
-                buf.push(if compact { b'[' } else { b'{' });
-                let mut first = true;
-                if with_id {
-                    buf.extend_from_slice(b"\"@odata.id\":");
-                    buf.extend_from_slice(&id_start);
-                    buf.extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
-                    buf.extend_from_slice(b")\"");
-                    first = false;
-                }
-                for &p in &chosen {
-                    if !first {
+            let (values, flags, fmt_ids, formats) = cells.raw_columns();
+            if format_decimals.len() != formats.len() {
+                format_decimals = formats.iter().map(|f| saltydb_core::mdx::format::plain_decimals(f)).collect();
+            }
+            if default_three {
+                let (open, p0, p1, p2, close): (&[u8], &[u8], &[u8], &[u8], u8) = if compact {
+                    (b"[", b"", b",", b",", b']')
+                } else {
+                    (b"{", b"\"Ordinal\":", b",\"Value\":", b",\"FormattedValue\":", b'}')
+                };
+                for k in at..stop {
+                    let i = pick.map_or(k, |p| p.at(k));
+                    let Some(&fl) = flags.get(i) else { break };
+                    if k > from {
                         buf.push(b',');
                     }
-                    first = false;
-                    if !compact {
-                        buf.push(b'"');
-                        buf.extend_from_slice(CELL_PROPS[p].as_bytes());
-                        buf.extend_from_slice(b"\":");
+                    buf.extend_from_slice(open);
+                    buf.extend_from_slice(p0);
+                    buf.extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
+                    buf.extend_from_slice(p1);
+                    let raw = values[i];
+                    let is_null = fl & crate::cellset::Cells::FLAG_NULL != 0;
+                    let is_str = fl & crate::cellset::Cells::FLAG_STRING != 0;
+                    if is_null {
+                        buf.extend_from_slice(b"null");
+                    } else if is_str {
+                        text(&mut buf, cells.string_at(raw.to_bits()))?;
+                    } else if raw.fract() == 0.0 && raw.abs() < 9.007_199_254_740_992e15 {
+                        buf.extend_from_slice(itoa::Buffer::new().format(raw as i64).as_bytes());
+                    } else if raw.is_finite() {
+                        buf.extend_from_slice(zmij::Buffer::new().format_finite(raw).as_bytes());
+                    } else {
+                        buf.extend_from_slice(b"null");
                     }
-                    match p {
-                        0 => buf.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),
-                        1 => buf.extend_from_slice(if c.is_null { b"\"Null\"" } else { b"\"Data\"" }),
-                        2 => match &c.value {
-                            _ if c.is_null => buf.extend_from_slice(b"null"),
-                            // (As `num` renders it: whole numbers as
-                            // integers, the rest in their shortest form.)
-                            crate::cellset::ValueView::Number(n)
-                                if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 =>
-                            {
-                                buf.extend_from_slice(itoa::Buffer::new().format(*n as i64).as_bytes());
-                            }
-                            crate::cellset::ValueView::Number(n) if n.is_finite() => {
-                                buf.extend_from_slice(zmij::Buffer::new().format_finite(*n).as_bytes())
-                            }
-                            crate::cellset::ValueView::Number(_) => buf.extend_from_slice(b"null"),
-                            crate::cellset::ValueView::String(s) => text(&mut buf, s)?,
-                        },
-                        3 => text(&mut buf, c.format_string)?,
-                        // (A number in a plain format is written as its
-                        // digits, with no string made of it.)
-                        4 => {
-                            let plain = match (&c.value, c.hidden) {
-                                (crate::cellset::ValueView::Number(n), false) => {
-                                    saltydb_core::mdx::format::plain_decimals(c.format_string).is_some_and(|decimals| {
-                                        buf.push(b'"');
-                                        let done = saltydb_core::mdx::format::push_fixed(
-                                            &mut buf,
-                                            if c.is_null { 0.0 } else { *n },
-                                            decimals,
-                                        );
-                                        if done {
-                                            buf.push(b'"');
-                                        } else {
-                                            buf.pop();
-                                        }
-                                        done
-                                    })
-                                }
-                                _ => false,
-                            };
-                            if !plain {
-                                text(&mut buf, &c.formatted())?;
-                            }
-                        }
-                        5 => {
-                            let u: u32 = if c.restricted {
-                                268_435_713
-                            } else if c.calculated {
-                                268_435_460
-                            } else if c.rule_derived {
-                                268_435_716
+                    buf.extend_from_slice(p2);
+                    let hidden = fl & crate::cellset::Cells::FLAG_HIDDEN != 0;
+                    if hidden {
+                        buf.extend_from_slice(b"\"\"");
+                    } else if is_str {
+                        text(&mut buf, cells.string_at(raw.to_bits()))?;
+                    } else {
+                        let fidx = if fmt_ids.is_empty() { 0 } else { fmt_ids[i] as usize };
+                        let x = if is_null { 0.0 } else { raw };
+                        let plain = format_decimals.get(fidx).copied().flatten().is_some_and(|decimals| {
+                            buf.push(b'"');
+                            let done = saltydb_core::mdx::format::push_fixed(&mut buf, x, decimals);
+                            if done {
+                                buf.push(b'"');
                             } else {
-                                258
-                            };
-                            buf.extend_from_slice(u.to_string().as_bytes());
+                                buf.pop();
+                            }
+                            done
+                        });
+                        if !plain {
+                            text(&mut buf, &saltydb_core::mdx::format::format_number(x, &formats[fidx]))?;
                         }
-                        6 => buf.extend_from_slice(if c.calculated || c.rule_derived { b"true" } else { b"false" }),
-                        8 => buf.extend_from_slice(if c.consolidated { b"true" } else { b"false" }),
-                        10 => buf.extend_from_slice(b"1033"),
-                        11 => buf.extend_from_slice(if c.picklist.is_some() { b"true" } else { b"false" }),
-                        12 => {
-                            let values: Vec<&String> = c.picklist.into_iter().flatten().collect();
-                            serde_json::to_writer(&mut buf, &values).map_err(std::io::Error::other)?;
-                        }
-                        7 => buf.extend_from_slice(if c.annotated { b"true" } else { b"false" }),
-                        13 => {
-                            let coords = cells.get(i).and_then(|r| r.coords);
-                            buf.extend_from_slice(if has_drillthrough(model, cs, coords.as_deref(), c.hidden) {
-                                b"true"
-                            } else {
-                                b"false"
-                            });
-                        }
-                        // NullIntersected.
-                        _ => buf.extend_from_slice(b"false"),
                     }
+                    buf.push(close);
                 }
-                buf.push(if compact { b']' } else { b'}' });
+            } else {
+                for k in at..stop {
+                    let i = pick.map_or(k, |p| p.at(k));
+                    let Some(c) = cells.view(i) else { break };
+                    let fidx = cells.format_index(i);
+                    if k > from {
+                        buf.push(b',');
+                    }
+                    buf.push(if compact { b'[' } else { b'{' });
+                    if with_id {
+                        buf.extend_from_slice(b"\"@odata.id\":");
+                        buf.extend_from_slice(&id_start);
+                        buf.extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
+                        buf.extend_from_slice(b")\"");
+                    }
+                    for (idx, &p) in chosen.iter().enumerate() {
+                        buf.extend_from_slice(&prop_prefixes[idx]);
+                        match p {
+                            0 => buf.extend_from_slice(itoa::Buffer::new().format(i).as_bytes()),
+                            1 => buf.extend_from_slice(if c.is_null { b"\"Null\"" } else { b"\"Data\"" }),
+                            2 => match &c.value {
+                                _ if c.is_null => buf.extend_from_slice(b"null"),
+                                // (As `num` renders it: whole numbers as
+                                // integers, the rest in their shortest form.)
+                                crate::cellset::ValueView::Number(n)
+                                    if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 =>
+                                {
+                                    buf.extend_from_slice(itoa::Buffer::new().format(*n as i64).as_bytes());
+                                }
+                                crate::cellset::ValueView::Number(n) if n.is_finite() => {
+                                    buf.extend_from_slice(zmij::Buffer::new().format_finite(*n).as_bytes())
+                                }
+                                crate::cellset::ValueView::Number(_) => buf.extend_from_slice(b"null"),
+                                crate::cellset::ValueView::String(s) => text(&mut buf, s)?,
+                            },
+                            3 => text(&mut buf, c.format_string)?,
+                            // (A number in a plain format is written as its
+                            // digits, with no string made of it.)
+                            4 => {
+                                let plain = match (&c.value, c.hidden) {
+                                    (crate::cellset::ValueView::Number(n), false) => {
+                                        format_decimals.get(fidx).copied().flatten().is_some_and(|decimals| {
+                                            buf.push(b'"');
+                                            let done = saltydb_core::mdx::format::push_fixed(
+                                                &mut buf,
+                                                if c.is_null { 0.0 } else { *n },
+                                                decimals,
+                                            );
+                                            if done {
+                                                buf.push(b'"');
+                                            } else {
+                                                buf.pop();
+                                            }
+                                            done
+                                        })
+                                    }
+                                    _ => false,
+                                };
+                                if !plain {
+                                    text(&mut buf, &c.formatted())?;
+                                }
+                            }
+                            5 => {
+                                let u: &[u8] = if c.restricted {
+                                    b"268435713"
+                                } else if c.calculated {
+                                    b"268435460"
+                                } else if c.rule_derived {
+                                    b"268435716"
+                                } else {
+                                    b"258"
+                                };
+                                buf.extend_from_slice(u);
+                            }
+                            6 => buf.extend_from_slice(if c.calculated || c.rule_derived { b"true" } else { b"false" }),
+                            8 => buf.extend_from_slice(if c.consolidated { b"true" } else { b"false" }),
+                            10 => buf.extend_from_slice(b"1033"),
+                            11 => buf.extend_from_slice(if c.picklist.is_some() { b"true" } else { b"false" }),
+                            12 => {
+                                let values: Vec<&String> = c.picklist.into_iter().flatten().collect();
+                                serde_json::to_writer(&mut buf, &values).map_err(std::io::Error::other)?;
+                            }
+                            7 => buf.extend_from_slice(if c.annotated { b"true" } else { b"false" }),
+                            13 => {
+                                let coords = cells.coords(i);
+                                buf.extend_from_slice(if has_drillthrough(model, cs, coords, c.hidden) {
+                                    b"true"
+                                } else {
+                                    b"false"
+                                });
+                            }
+                            // NullIntersected.
+                            _ => buf.extend_from_slice(b"false"),
+                        }
+                    }
+                    buf.push(if compact { b']' } else { b'}' });
+                }
             }
         }
         w.write_all(&buf)?;
