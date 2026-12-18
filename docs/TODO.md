@@ -56,11 +56,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Metrics:**
     - `GET Cellsets('id')/Cells?$select=Ordinal,Value,FormattedValue,Updateable` over loopback HTTP (200,000 cells, ~12 MB streamed JSON): **26.33 ms → 22.65 ms** (**14.0% faster** end-to-end HTTP stream; default 3-property projection **21.15 ms**, 0 heap allocations per cell)
 
-- [ ] **7. Reduce per-row/per-column heap allocations in TI ASCII/CSV reader, `AsciiOutput`, and global variables**
-  - **Files:** `crates/saltydb-ti/src/source.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/builtins.rs`, `crates/saltydb-ti/src/compile.rs`
-  - **Problem:** `AsciiRecords` allocates a `String` for every column (even `Ignore` columns) and clones `decimal`/`thousand` `String`s on every row; `AsciiOutput` allocates `Vec<String>` + `format!` + `join` per row; global variable reads/writes allocate `sym.name.to_lowercase()` on every access.
-  - **Fix:** Skip `String` allocation for ignored columns and borrow/Arc separators across rows; stream `AsciiOutput` fields directly into the writer buffer; pre-fold lowercase variable keys on `Symbol` at compile time.
-  - **Metrics:** _Pending_
+- [x] **7. Reduce per-row/per-column heap allocations in TI ASCII/CSV reader, `AsciiOutput`, and global variables**
+  - **Files:** `crates/saltydb-ti/src/source.rs`, `crates/saltydb-ti/src/run/mod.rs`, `crates/saltydb-ti/src/run/effects.rs`, `crates/saltydb-ti/src/run/builtins.rs`, `crates/saltydb-ti/src/parse.rs`
+  - **Problem:** `AsciiRecords` allocates a `String` for every column (even `Ignore` columns) and clones `decimal`/`thousand` `String`s on every row; `AsciiOutput` resolves and `canonicalize`s the output file path via `Env::resolve` on every row while allocating `Vec<String>` + `format!` + `join`; global variable reads/writes allocate `sym.name.to_lowercase()` on every access.
+  - **Fix:** Stored unquoted delimited and fixed-width ASCII records as single-buffer `RecordData::Sliced` spans (reusing bound `Val::Str` buffers in place and skipping allocations for ignored columns) and borrowed separators across rows; cached resolved `PathBuf` writers per procedure (`file_paths` with 64 KB `BufWriter`) and streamed `AsciiOutput` fields directly into the writer buffer; pre-folded lowercase `Symbol::lower` keys at compile time.
+  - **Metrics:**
+    - TI Process reading 50,000-row × 16-column CSV (4 bound, 12 ignored), updating a global variable, and writing 10,000 `AsciiOutput` rows: **1,964.53 ms → 57.70 ms** (**34.0× faster**)
 
 - [x] **8. Cache rendered member `Attributes` per unique `AxisMember` and avoid full-attribute map allocation under `DIMENSION PROPERTIES`**
   - **Files:** `crates/saltydb-server/src/rest/render.rs`, `crates/saltydb-server/src/rest/graph.rs`, `crates/saltydb-core/src/mdx/eval/result.rs`

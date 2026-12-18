@@ -796,21 +796,35 @@ impl<'db> Run<'db, '_> {
         self.env.resolve(file).map_err(Signal::Minor)
     }
 
-    /// Appends a line to an output file; the first write of a procedure
-    /// starts the file afresh.
-    pub(super) fn write_line(&mut self, f: &mut Frame<'_>, file: &str, line: &str) -> Flow<()> {
-        let p = self.path(file)?;
+    /// Returns the buffered writer for `file`, opening and caching its
+    /// resolved path on the first write of the procedure.
+    pub(super) fn file_writer<'a>(&self, f: &'a mut Frame<'_>, file: &str) -> Flow<&'a mut BufWriter<File>> {
+        let p = match f.file_paths.get(file) {
+            Some(p) => p.clone(),
+            None => {
+                let p = self.path(file)?;
+                f.file_paths.insert(file.to_string(), p.clone());
+                p
+            }
+        };
         if !f.files.contains_key(&p) {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let file = self
+            let opened = self
                 .env
                 .open_write(&p)
                 .map_err(|e| Signal::Minor(format!("Unable to open file \"{}\": {e}", p.display())))?;
-            f.files.insert(p.clone(), BufWriter::new(file));
+            f.files.insert(p.clone(), BufWriter::with_capacity(1 << 16, opened));
         }
-        let w = f.files.get_mut(&p).expect("opened above");
+        Ok(f.files.get_mut(&p).expect("opened above"))
+    }
+
+    /// Appends a line to an output file; the first write of a procedure
+    /// starts the file afresh.
+    #[allow(dead_code)]
+    pub(super) fn write_line(&mut self, f: &mut Frame<'_>, file: &str, line: &str) -> Flow<()> {
+        let w = self.file_writer(f, file)?;
         w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\r\n")).map_err(|e| Signal::Minor(e.to_string()))
     }
 

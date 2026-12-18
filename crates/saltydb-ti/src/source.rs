@@ -18,8 +18,47 @@ use saltydb_core::view::ViewExtract;
 pub(crate) struct Record {
     /// Line (files) or record number.
     pub line: usize,
-    /// Field values by position (the error log shows them as text).
-    pub values: Vec<Field>,
+    pub data: RecordData,
+}
+
+pub(crate) enum RecordData {
+    /// Field values by position.
+    Fields(Vec<Field>),
+    /// Unquoted delimited or fixed-width ASCII line stored in a single `String`
+    /// with `(start, end)` byte slices per column, avoiding per-column heap
+    /// allocations (especially for ignored/unreferenced columns).
+    Sliced { raw: String, spans: Vec<(u32, u32)> },
+}
+
+impl RecordData {
+    pub(crate) fn format_log_fields(&self) -> String {
+        match self {
+            RecordData::Fields(fields) => {
+                fields.iter().map(|x| format!("\"{}\"", x.text())).collect::<Vec<_>>().join(",")
+            }
+            RecordData::Sliced { raw, spans } => spans
+                .iter()
+                .map(|&(s, e)| format!("\"{}\"", &raw[s as usize..e as usize]))
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    pub(crate) fn into_cell_values(self) -> Vec<CellValue> {
+        match self {
+            RecordData::Fields(fields) => fields
+                .into_iter()
+                .map(|v| match v {
+                    Field::Text(t) => CellValue::String(t),
+                    Field::Number(n) => CellValue::Number(n),
+                })
+                .collect(),
+            RecordData::Sliced { raw, spans } => spans
+                .into_iter()
+                .map(|(s, e)| CellValue::String(raw[s as usize..e as usize].to_string()))
+                .collect(),
+        }
+    }
 }
 
 impl Field {
@@ -121,6 +160,8 @@ pub(crate) fn open(
                     .map(|v| (v.start_byte.max(0) as usize, v.end_byte.max(0) as usize))
                     .collect::<Vec<_>>(),
             );
+            let delim_char = delimiter.chars().next().unwrap_or(',');
+            let quote_char = quote.chars().next();
             let (mut buf, mut line, mut done) = (Vec::new(), 0usize, false);
             Ok(Box::new(std::iter::from_fn(move || {
                 use std::io::BufRead;
@@ -146,10 +187,49 @@ pub(crate) fn open(
                     if line <= headers || buf.is_empty() {
                         continue;
                     }
-                    let text = String::from_utf8_lossy(&buf);
-                    let l = if line == 1 { text.strip_prefix('\u{feff}').unwrap_or(&text) } else { &text };
-                    let fields = if fixed { split_fixed(l, &widths) } else { split_delimited(l, &delimiter, &quote) };
-                    return Some(Ok(Record { line, values: fields.into_iter().map(Field::Text).collect() }));
+                    let mut owned = match std::str::from_utf8(&buf) {
+                        Ok(s) => s.to_string(),
+                        Err(_) => String::from_utf8_lossy(&buf).into_owned(),
+                    };
+                    if line == 1 && owned.starts_with('\u{feff}') {
+                        owned.drain(..'\u{feff}'.len_utf8());
+                    }
+                    if fixed && owned.len() < u32::MAX as usize {
+                        let b = owned.as_bytes();
+                        if widths.iter().all(|&(start, end)| {
+                            let from = start.saturating_sub(1).min(b.len());
+                            let to = end.min(b.len()).max(from);
+                            owned.is_char_boundary(from) && owned.is_char_boundary(to)
+                        }) {
+                            let spans = widths
+                                .iter()
+                                .map(|&(start, end)| {
+                                    let from = start.saturating_sub(1).min(b.len());
+                                    let to = end.min(b.len()).max(from);
+                                    (from as u32, to as u32)
+                                })
+                                .collect();
+                            return Some(Ok(Record { line, data: RecordData::Sliced { raw: owned, spans } }));
+                        }
+                    }
+                    if !fixed && owned.len() < u32::MAX as usize && quote_char.is_none_or(|q| !owned.contains(q)) {
+                        let mut spans = Vec::with_capacity(16);
+                        let mut start = 0usize;
+                        for (idx, ch) in owned.char_indices() {
+                            if ch == delim_char {
+                                spans.push((start as u32, idx as u32));
+                                start = idx + ch.len_utf8();
+                            }
+                        }
+                        spans.push((start as u32, owned.len() as u32));
+                        return Some(Ok(Record { line, data: RecordData::Sliced { raw: owned, spans } }));
+                    }
+                    let fields =
+                        if fixed { split_fixed(&owned, &widths) } else { split_delimited(&owned, &delimiter, &quote) };
+                    return Some(Ok(Record {
+                        line,
+                        data: RecordData::Fields(fields.into_iter().map(Field::Text).collect()),
+                    }));
                 }
                 done = true;
                 None
@@ -175,14 +255,15 @@ pub(crate) fn open(
                     CellValue::Number(n) => Field::Number(n),
                     CellValue::String(s) => Field::Text(s),
                 });
-                Ok(Record { line: i + 1, values })
+                Ok(Record { line: i + 1, data: RecordData::Fields(values) })
             })))
         }
         "TM1DIMENSIONSUBSET" | "SUBSET" => {
             let subset = var_text(vars, program, "DatasourceDimensionSubset");
             let d = model.dimension(&name).map_err(|_| format!("Dimension \"{name}\" Not Found"))?;
             let h = d.default_hierarchy().ok_or("dimension has no hierarchy")?;
-            let record = |i: usize, name: String| Ok(Record { line: i + 1, values: vec![Field::Text(name)] });
+            let record =
+                |i: usize, name: String| Ok(Record { line: i + 1, data: RecordData::Fields(vec![Field::Text(name)]) });
             // Every member, or a subset's own list: a record's name is
             // made when it is its turn, from the dimension as it was when
             // the source was opened (every name was copied into a list
@@ -234,7 +315,7 @@ pub(crate) fn open(
                         super::odbc::Value::Text(t) => Field::Text(t),
                     })
                     .collect();
-                Ok(Record { line: i + 1, values })
+                Ok(Record { line: i + 1, data: RecordData::Fields(values) })
             })))
         }
         "NULL" | "NONE" | "" => Ok(Box::new(std::iter::empty())),
@@ -341,58 +422,118 @@ pub(crate) fn slots(program: &Program, process: &Process) -> Slots {
     }
 }
 
-pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, values: &[Field]) -> Result<(), String> {
-    let separator = |slot: Option<usize>| match slot.map(|i| &vars[i]) {
-        Some(Val::Str(s)) => s.clone(),
-        Some(Val::Num(n)) => super::run::format_number(*n),
-        None => String::new(),
-    };
-    let (decimal, thousand) = (separator(slots.decimal), separator(slots.thousand));
-    // A view's cell value (the last field) in the variables for either kind.
-    if let (Some((n, s, is)), Some(last)) = (slots.value, values.last()) {
-        let string_cell = matches!(last, Field::Text(_));
-        let (num, text) = match last {
-            Field::Number(x) if slots.text_read => (*x, super::run::format_number(*x)),
-            Field::Number(x) => (*x, String::new()),
-            Field::Text(t) => (0.0, t.clone()),
-        };
-        for (slot, val) in [(n, Val::Num(num)), (s, Val::Str(text)), (is, Val::Num(f64::from(u8::from(string_cell))))] {
-            if let Some(i) = slot {
-                vars[i] = val;
+pub(crate) fn bind(vars: &mut [Val], slots: &Slots, process: &Process, data: &RecordData) -> Result<(), String> {
+    // Borrow separators without cloning unless one of the variables being bound
+    // overwrites the separator slot itself (impossible for normal variables,
+    // handled safely by copying up to a tiny stack/Cow buffer only if needed).
+    enum Sep {
+        Empty,
+        Dot,
+        Comma,
+        Owned(String),
+    }
+    impl Sep {
+        fn from_val(v: Option<&Val>) -> Self {
+            match v {
+                None => Sep::Empty,
+                Some(Val::Str(s)) => match s.as_str() {
+                    "" => Sep::Empty,
+                    "." => Sep::Dot,
+                    "," => Sep::Comma,
+                    other => Sep::Owned(other.to_string()),
+                },
+                Some(Val::Num(n)) => Sep::Owned(super::run::format_number(*n)),
+            }
+        }
+        fn as_str(&self) -> &str {
+            match self {
+                Sep::Empty => "",
+                Sep::Dot => ".",
+                Sep::Comma => ",",
+                Sep::Owned(s) => s.as_str(),
             }
         }
     }
-    for (v, slot) in process.variables.iter().zip(&slots.variables) {
-        let Some(slot) = *slot else { continue };
-        let pos = if v.position > 0 { v.position as usize } else { 0 };
-        let field = pos.checked_sub(1).and_then(|i| values.get(i));
-        vars[slot] = match (v.kind, field) {
-            (VarKind::String, Some(Field::Text(t))) => Val::Str(t.clone()),
-            (VarKind::String, Some(Field::Number(n))) => Val::Str(super::run::format_number(*n)),
-            (VarKind::String, None) => Val::Str(String::new()),
-            (VarKind::Numeric, Some(Field::Number(n))) => Val::Num(*n),
-            (VarKind::Numeric, None) => Val::Num(0.0),
-            (VarKind::Numeric, Some(Field::Text(t))) => {
-                // Copied only when a separator has to go or to change.
-                let mut s = std::borrow::Cow::Borrowed(t.trim());
-                if !thousand.is_empty() && thousand != decimal && s.contains(thousand.as_str()) {
-                    s = s.replace(&thousand, "").into();
-                }
-                if !decimal.is_empty() && decimal != "." && s.contains(decimal.as_str()) {
-                    s = s.replace(&decimal, ".").into();
-                }
-                if s.is_empty() {
-                    Val::Num(0.0)
-                } else {
-                    match s.parse::<f64>() {
-                        Ok(n) => Val::Num(n),
-                        Err(_) => {
-                            return Err(format!("Cannot convert field number {pos}, value {t} to a real number."))
-                        }
+    let decimal_sep = Sep::from_val(slots.decimal.map(|i| &vars[i]));
+    let thousand_sep = Sep::from_val(slots.thousand.map(|i| &vars[i]));
+    let decimal = decimal_sep.as_str();
+    let thousand = thousand_sep.as_str();
+
+    let parse_num_text = |t: &str, pos: usize| -> Result<Val, String> {
+        let mut s = std::borrow::Cow::Borrowed(t.trim());
+        if !thousand.is_empty() && thousand != decimal && s.contains(thousand) {
+            s = s.replace(thousand, "").into();
+        }
+        if !decimal.is_empty() && decimal != "." && s.contains(decimal) {
+            s = s.replace(decimal, ".").into();
+        }
+        if s.is_empty() {
+            Ok(Val::Num(0.0))
+        } else {
+            s.parse::<f64>()
+                .map(Val::Num)
+                .map_err(|_| format!("Cannot convert field number {pos}, value {t} to a real number."))
+        }
+    };
+
+    match data {
+        RecordData::Fields(values) => {
+            // A view's cell value (the last field) in the variables for either kind.
+            if let (Some((n, s, is)), Some(last)) = (slots.value, values.last()) {
+                let string_cell = matches!(last, Field::Text(_));
+                let (num, text) = match last {
+                    Field::Number(x) if slots.text_read => (*x, super::run::format_number(*x)),
+                    Field::Number(x) => (*x, String::new()),
+                    Field::Text(t) => (0.0, t.clone()),
+                };
+                for (slot, val) in
+                    [(n, Val::Num(num)), (s, Val::Str(text)), (is, Val::Num(f64::from(u8::from(string_cell))))]
+                {
+                    if let Some(i) = slot {
+                        vars[i] = val;
                     }
                 }
             }
-        };
+            for (v, slot) in process.variables.iter().zip(&slots.variables) {
+                let Some(slot) = *slot else { continue };
+                let pos = if v.position > 0 { v.position as usize } else { 0 };
+                let field = pos.checked_sub(1).and_then(|i| values.get(i));
+                vars[slot] = match (v.kind, field) {
+                    (VarKind::String, Some(Field::Text(t))) => Val::Str(t.clone()),
+                    (VarKind::String, Some(Field::Number(n))) => Val::Str(super::run::format_number(*n)),
+                    (VarKind::String, None) => Val::Str(String::new()),
+                    (VarKind::Numeric, Some(Field::Number(n))) => Val::Num(*n),
+                    (VarKind::Numeric, None) => Val::Num(0.0),
+                    (VarKind::Numeric, Some(Field::Text(t))) => parse_num_text(t, pos)?,
+                };
+            }
+        }
+        RecordData::Sliced { raw, spans } => {
+            for (v, slot) in process.variables.iter().zip(&slots.variables) {
+                let Some(slot) = *slot else { continue };
+                let pos = if v.position > 0 { v.position as usize } else { 0 };
+                let slice = pos.checked_sub(1).and_then(|i| spans.get(i)).map(|&(s, e)| &raw[s as usize..e as usize]);
+                match (v.kind, slice) {
+                    (VarKind::String, Some(t)) => {
+                        if let Val::Str(existing) = &mut vars[slot] {
+                            existing.clear();
+                            existing.push_str(t);
+                        } else {
+                            vars[slot] = Val::Str(t.to_string());
+                        }
+                    }
+                    (VarKind::String, None) => {
+                        if let Val::Str(existing) = &mut vars[slot] {
+                            existing.clear();
+                        } else {
+                            vars[slot] = Val::Str(String::new());
+                        }
+                    }
+                    (VarKind::Numeric, None) => vars[slot] = Val::Num(0.0),
+                    (VarKind::Numeric, Some(t)) => vars[slot] = parse_num_text(t, pos)?,
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -440,7 +581,7 @@ fn mdx_view_records(model: &Model, mdx: &str) -> Result<impl Iterator<Item = Rec
             Some(CellValue::Number(x)) => Field::Number(x),
             None => Field::Number(0.0),
         });
-        Record { line: n + 1, values }
+        Record { line: n + 1, data: RecordData::Fields(values) }
     }))
 }
 

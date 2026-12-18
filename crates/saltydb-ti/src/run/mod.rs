@@ -631,12 +631,16 @@ struct Frame<'p> {
     /// pending changes.
     meta: Option<Arc<Model>>,
     files: HashMap<PathBuf, BufWriter<File>>,
+    /// Open output writers keyed by their raw file argument name in the
+    /// current procedure, avoiding `Env::resolve` filesystem `canonicalize`
+    /// syscalls on every `AsciiOutput` row.
+    file_paths: HashMap<String, PathBuf>,
     minor: usize,
     messages: usize,
     broke: bool,
     lines: Vec<String>,
     /// The current data record: (fields, source line).
-    record: Option<(Vec<source::Field>, usize)>,
+    record: Option<(source::RecordData, usize)>,
     /// Line of the statement being executed.
     line: u32,
     /// An error a function reported without failing the statement (only
@@ -652,8 +656,8 @@ impl Frame<'_> {
     fn log(&mut self, line: u32, msg: &str) {
         let at = format!("Error: {} procedure line ({line}): {msg}", log_label(self.procedure));
         self.lines.push(match &self.record {
-            Some((fields, n)) => {
-                let fields = fields.iter().map(|x| format!("\"{}\"", x.text())).collect::<Vec<_>>().join(",");
+            Some((data, n)) => {
+                let fields = data.format_log_fields();
                 format!("{fields},Data Source line ({n}) {at}")
             }
             None => at,
@@ -686,6 +690,7 @@ impl Frame<'_> {
     }
 
     fn close_files(&mut self) {
+        self.file_paths.clear();
         for (_, mut f) in self.files.drain() {
             let _ = f.flush();
         }
@@ -697,7 +702,7 @@ impl Frame<'_> {
             Binding::Const(n) => Val::Num(*n),
             // (A global of the other kind under the name is not this one:
             // a text declared where a number is kept reads as no text.)
-            Binding::Global => match (globals.get(&sym.name.to_lowercase()), sym.ty) {
+            Binding::Global => match (globals.get(sym.lower.as_str()), sym.ty) {
                 (Some(Val::Num(n)), Ty::Num) => Val::Num(*n),
                 (Some(Val::Str(s)), Ty::Str) => Val::Str(s.clone()),
                 (_, Ty::Num) => Val::Num(0.0),
@@ -850,6 +855,7 @@ impl<'db> Run<'db, '_> {
             refused: None,
             meta: None,
             files: HashMap::new(),
+            file_paths: HashMap::new(),
             minor: 0,
             messages: 0,
             broke: false,
@@ -1021,10 +1027,10 @@ impl<'db> Run<'db, '_> {
                     continue;
                 }
             };
-            let Record { line, values } = rec;
-            let bound = source::bind(&mut f.vars, &slots, f.process, &values);
+            let Record { line, data } = rec;
+            let bound = source::bind(&mut f.vars, &slots, f.process, &data);
             // (The fields are put into words when a line is logged.)
-            f.record = Some((values, line));
+            f.record = Some((data, line));
             if let Err(msg) = bound {
                 f.log(0, &msg);
                 f.minor += 1;
@@ -1172,7 +1178,12 @@ impl<'db> Run<'db, '_> {
                 let v = self.eval(f, expr)?;
                 let sym = &f.program.symbols[*var];
                 if sym.binding == Binding::Global {
-                    self.globals.insert(sym.name.to_lowercase(), v);
+                    match self.globals.get_mut(sym.lower.as_str()) {
+                        Some(slot) => *slot = v,
+                        None => {
+                            self.globals.insert(sym.lower.clone(), v);
+                        }
+                    }
                 } else {
                     f.vars[*var] = v;
                 }

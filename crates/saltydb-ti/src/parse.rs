@@ -129,6 +129,8 @@ pub enum Binding {
 #[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
+    /// Lowercased `name`, precomputed once for `O(1)` global variable lookup.
+    pub lower: String,
     pub ty: Ty,
     pub binding: Binding,
 }
@@ -324,9 +326,9 @@ pub fn compile(p: &Process) -> Result<Program, CompileError> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut define = |symbols: &mut Vec<Symbol>, name: &str, ty: Ty, binding: Binding| {
         let key = name.to_lowercase();
-        if let std::collections::hash_map::Entry::Vacant(e) = index.entry(key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = index.entry(key.clone()) {
             e.insert(symbols.len());
-            symbols.push(Symbol { name: name.to_string(), ty, binding });
+            symbols.push(Symbol { name: name.to_string(), lower: key, ty, binding });
         }
     };
     for (name, value) in EXIT_CODES {
@@ -638,7 +640,8 @@ impl Parser<'_> {
                     i
                 }
                 None => {
-                    self.symbols.push(Symbol { name: name.clone(), ty, binding: Binding::Local });
+                    let lower = name.to_lowercase();
+                    self.symbols.push(Symbol { name: name.clone(), lower, ty, binding: Binding::Local });
                     self.symbols.len() - 1
                 }
             };
@@ -654,7 +657,10 @@ impl Parser<'_> {
         if let (Some(ty), [Expr::Str(var)]) = (functions::declares_global(func), args.as_slice()) {
             match self.lookup(var) {
                 Some(i) => self.symbols[i].binding = Binding::Global,
-                None => self.symbols.push(Symbol { name: var.clone(), ty, binding: Binding::Global }),
+                None => {
+                    let lower = var.to_lowercase();
+                    self.symbols.push(Symbol { name: var.clone(), lower, ty, binding: Binding::Global });
+                }
             }
         }
         Ok(Some(Stmt::Call { func, args, line }))
