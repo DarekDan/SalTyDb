@@ -19,6 +19,39 @@ logic, its reports and its integrations. Underneath is a new engine: rules are e
 feeders, readers never wait for writers, every change is durable before it is acknowledged, and a
 database can span a cluster.
 
+## Download
+
+Prebuilt servers for Windows and Linux (x64) are on the
+[Releases page](https://github.com/SalmTy/SalTyDb/releases/latest): no Rust toolchain and no
+Docker needed. Each archive holds the server, an example configuration and the documentation,
+with its SHA-256 in a `.sha256` file beside it.
+
+```powershell
+# Windows
+Get-FileHash saltydb-<version>-windows-x64.zip -Algorithm SHA256   # compare with the .sha256 file
+Expand-Archive saltydb-<version>-windows-x64.zip -DestinationPath .
+cd saltydb-<version>-windows-x64
+.\bin\saltydb.exe --config config\saltydb.example.json
+```
+
+```bash
+# Linux
+sha256sum -c saltydb-<version>-linux-x64.tar.gz.sha256
+tar -xzf saltydb-<version>-linux-x64.tar.gz
+cd saltydb-<version>-linux-x64
+bin/saltydb --config config/saltydb.example.json
+```
+
+The example configuration serves on `http://127.0.0.1:8080`.
+
+The Windows server is not yet code-signed, so SmartScreen may name an unknown publisher the first
+time it runs; unblock the archive (its Properties, or `Unblock-File`) before unpacking. Setting up
+a server for use, as a service, with TLS and backups, is in
+[installation](docs/installation.md). `tools/release.ps1` builds releases; it is not needed to
+install one.
+
+### Building from source
+
 ```bash
 cargo build --release
 target/release/saltydb --config config/saltydb.example.json
