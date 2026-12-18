@@ -210,6 +210,9 @@ pub(in crate::rules) struct Frame {
     pub(in crate::rules) key: (usize, u64, bool),
     /// The region, per position (see `region_parts`).
     pub(in crate::rules) parts: Vec<u64>,
+    /// Whether the region constrains each position to at most one element
+    /// (e.g. a pinned measure).
+    pub(in crate::rules) single: Vec<bool>,
     pub(in crate::rules) approx: Option<Arc<KeySet>>,
     pub(in crate::rules) reentered: bool,
 }

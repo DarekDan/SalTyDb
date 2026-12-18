@@ -285,6 +285,26 @@ impl Compiled {
         let room = (self.tallest * EVAL_STACK_PER_OPERATOR).max(crate::PART_ROOM);
         (room, room * 2)
     }
+
+    /// When all chained leaf statements step along a single common dimension
+    /// position (e.g. `Period` / `Month`) and keep all other unpinned
+    /// positions unchanged, returns that stepped position.
+    pub(super) fn chain_pos(&self) -> Option<usize> {
+        let mut found = None;
+        for s in &self.statements {
+            if s.chained && matches!(s.qualifier, Qualifier::Any | Qualifier::Leaf) {
+                let p = s.chain_pos?;
+                if let Some(prev) = found {
+                    if prev != p {
+                        return None;
+                    }
+                } else {
+                    found = Some(p);
+                }
+            }
+        }
+        found
+    }
 }
 
 /// The stack an evaluation keeps for each operator of the rules' longest
@@ -483,6 +503,10 @@ pub(super) struct CStmt {
     /// another (see `mark_chains`). The kernels keep such cells apart (see
     /// `Kernel::chain`).
     pub(super) chained: bool,
+    /// When `chained`, the dimension position whose element is stepped
+    /// across the chain (e.g. `Period` / `Month`), if all chained statements
+    /// step the same single dimension and keep all other unpinned positions.
+    pub(super) chain_pos: Option<usize>,
     pub(super) line: usize,
 }
 
@@ -1617,6 +1641,35 @@ fn mark_chains(out: &mut [CStmt], dims: &[Arc<Dimension>], own: &NameKey) {
     for (i, s) in out.iter_mut().enumerate() {
         s.chained |= from[i] && to[i];
     }
+    // Check whether all chained statements step along a single common
+    // dimension position (e.g. `Period` / `Month`) while keeping all other
+    // unpinned positions as `Read::Own`.
+    let mut stepped: Option<usize> = None;
+    let mut single_dim = true;
+    'scan: for (i, s) in out.iter().enumerate().filter(|(_, s)| s.chained && leaf(s)) {
+        for at in &reads[i] {
+            for (p, r) in at.iter().enumerate() {
+                if matches!(r, Read::Any) {
+                    match stepped {
+                        None => stepped = Some(p),
+                        Some(prev) if prev == p => {}
+                        Some(_) => {
+                            single_dim = false;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = s;
+    }
+    if single_dim {
+        if let Some(p) = stepped {
+            for s in out.iter_mut().filter(|s| s.chained && leaf(s)) {
+                s.chain_pos = Some(p);
+            }
+        }
+    }
 }
 
 /// Whether a support holds a condition that reads cells (see `at_zero`):
@@ -2037,6 +2090,7 @@ pub(super) fn compile_statements(
             passes,
             settled: false,
             chained: false,
+            chain_pos: None,
             takes_all: false,
             line: s.line,
         });
@@ -2053,6 +2107,7 @@ pub(super) fn compile_statements(
             passes,
             settled: false,
             chained,
+            chain_pos: None,
             takes_all,
             line: s.line,
         });

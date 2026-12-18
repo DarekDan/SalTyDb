@@ -451,18 +451,44 @@ pub(in crate::rules) fn pred_keys_inner(
         }
         let cells = lists.iter().map(Vec::len).product::<usize>();
         let mut flat: Vec<ElementId> = Vec::with_capacity(cells * arity);
-        let mut at = vec![0usize; arity];
-        for _ in 0..cells {
-            flat.extend(lists.iter().zip(&at).map(|(l, i)| l[*i]));
-            for (i, l) in at.iter_mut().zip(&lists) {
-                *i += 1;
-                if *i < l.len() {
-                    break;
+        if cells > 0 && arity > 0 {
+            let mut at = vec![0usize; arity];
+            let mut cur: Vec<ElementId> = lists.iter().map(|l| l[0]).collect();
+            let n0 = lists[0].len();
+            if arity == 3 {
+                let (l0, l1, l2) = (&lists[0], &lists[1], &lists[2]);
+                for &e2 in l2 {
+                    for &e1 in l1 {
+                        for &e0 in l0 {
+                            flat.extend_from_slice(&[e0, e1, e2]);
+                        }
+                    }
                 }
-                *i = 0;
+            } else {
+                loop {
+                    for &e0 in &lists[0] {
+                        cur[0] = e0;
+                        flat.extend_from_slice(&cur);
+                    }
+                    let mut d = 1;
+                    while d < arity {
+                        at[d] += 1;
+                        if at[d] < lists[d].len() {
+                            cur[d] = lists[d][at[d]];
+                            break;
+                        }
+                        at[d] = 0;
+                        cur[d] = lists[d][0];
+                        d += 1;
+                    }
+                    if d == arity {
+                        break;
+                    }
+                    let _ = n0;
+                }
             }
         }
-        let out = KeySet::from_flat(arity, flat);
+        let out = KeySet::from_sorted_flat(arity, flat);
         stats::bump(|s| s.dense_cells += out.len() as u64);
         return Ok(Some(out));
     }

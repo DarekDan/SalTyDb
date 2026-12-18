@@ -226,6 +226,22 @@ impl KeySet {
         KeySet { arity, keys, boxes: Vec::new() }
     }
 
+    /// A set from addresses already strictly sorted and without duplicates
+    /// in the store's key order.
+    pub(crate) fn from_sorted_flat(arity: usize, flat: Vec<ElementId>) -> KeySet {
+        if arity == 0 {
+            return KeySet::empty(0);
+        }
+        debug_assert_eq!(flat.len() % arity, 0);
+        debug_assert!({
+            let n = flat.len() / arity;
+            (1..n).all(|i| {
+                key_cmp(&flat[(i - 1) * arity..i * arity], &flat[i * arity..(i + 1) * arity]) == Ordering::Less
+            })
+        });
+        KeySet { arity, keys: settle(arity, Keys::Flat(flat)), boxes: Vec::new() }
+    }
+
     /// A set from addresses in any order (sorted and deduplicated here).
     pub(crate) fn from_flat(arity: usize, flat: Vec<ElementId>) -> KeySet {
         if arity == 0 {
@@ -357,6 +373,40 @@ impl KeySet {
         match &self.keys {
             Keys::Flat(flat) => KeyRef::Slice(&flat[i * self.arity..(i + 1) * self.arity]),
             Keys::Packed(packing, keys) => packing.key(keys[i]),
+        }
+    }
+
+    /// A fast hash of all coordinates of key `i` except `skip_pos` and the
+    /// measure (last) position, used to partition independent roll-forward
+    /// chains across worker threads without splitting any series across
+    /// threads.
+    #[inline]
+    pub(crate) fn series_hash(&self, i: usize, skip_pos: usize) -> u64 {
+        let last = self.arity.saturating_sub(1);
+        match &self.keys {
+            Keys::Flat(flat) => {
+                let k = &flat[i * self.arity..(i + 1) * self.arity];
+                let mut h = 0x517c_c1b7_2722_0a95u64;
+                for (p, &e) in k.iter().enumerate() {
+                    if p != skip_pos && p != last {
+                        h = h.wrapping_add(u64::from(e)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    }
+                }
+                h ^ (h >> 32)
+            }
+            Keys::Packed(packing, keys) => {
+                let mut mask = !0u128;
+                for p in [skip_pos, last] {
+                    if p < packing.fields.len() {
+                        let (shift, bits) = packing.fields[p];
+                        mask &= !(((1u128 << bits) - 1) << shift);
+                    }
+                }
+                let masked = keys[i] & mask;
+                let mut h = (masked as u64) ^ ((masked >> 64) as u64).rotate_left(29);
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^ (h >> 32)
+            }
         }
     }
 

@@ -133,10 +133,17 @@ pub(super) fn nonzero_keys(
     let owned = |a: Arc<KeySet>| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
     let mut used_outer = false;
     let mut rounds = 0;
+    let single: Vec<bool> = region.iter().map(|r| r.as_ref().is_some_and(|s| s.len() <= 1)).collect();
     let out = loop {
         rounds += 1;
         IN_PROGRESS.with(|p| {
-            p.borrow_mut().push(Frame { key: busy, parts: parts.clone(), approx: fresh.clone(), reentered: false })
+            p.borrow_mut().push(Frame {
+                key: busy,
+                parts: parts.clone(),
+                single: single.clone(),
+                approx: fresh.clone(),
+                reentered: false,
+            })
         });
         let mark = FRAMES_USED.with(|u| u.borrow().len());
         let r = nonzero_keys_uncached(model, cube, compiled, dims, region, depth, dense);

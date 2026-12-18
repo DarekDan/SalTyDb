@@ -73,7 +73,9 @@ pub(in crate::rules) fn expand_inner(
     let arity = region.len();
     let mut options: Vec<(usize, Arc<Vec<ElementId>>)> = Vec::new();
     for p in positions {
-        options.push((*p, Arc::new(region[*p].as_ref()?.iter().copied().collect())));
+        let mut v: Vec<ElementId> = region[*p].as_ref()?.iter().copied().collect();
+        v.sort_unstable();
+        options.push((*p, Arc::new(v)));
     }
     if options.iter().any(|(_, o)| o.is_empty()) {
         return Some(KeySet::empty(arity));
@@ -168,7 +170,6 @@ pub(in crate::rules) fn expand_inner(
         }
     }
     let each: Vec<usize> = (0..uses.len()).filter(|i| matches!(uses[*i], PredUse::Each)).collect();
-    // Without narrowing the listing is every combination, so it is sized up front.
     // A packed source whose packing holds the options too: the keys are
     // written packed as they are made. (Written flat, a million addresses
     // of six positions were unpacked, scanned for their largest ids and
@@ -187,8 +188,110 @@ pub(in crate::rules) fn expand_inner(
             }
         }
     }
-    let mut packed: Vec<u128> = Vec::new();
     let made = if narrowing { src.len() } else { src.len().saturating_mul(combos) };
+    // A seeded roll-forward expansion where the higher-significance free
+    // positions come last (e.g. `free = [Period, Measure]` with `Period < Measure`,
+    // and every position above `Period` is either in `free` or constant in `src`):
+    // emitting outer loops over `options` in reverse significance order and
+    // inner loops over `src` produces keys ALREADY in strictly sorted store
+    // order, completely eliminating the `O(N log N)` pack + sort + unpack pass!
+    let stateless_narrow = uses.iter().all(|u| match u {
+        PredUse::Whole => true,
+        PredUse::Narrow { fixed, .. } => fixed.is_empty(),
+        PredUse::Each => false,
+    });
+    if packing.is_none()
+        && made >= 2048
+        && !options.is_empty()
+        && options.windows(2).all(|w| w[0].0 < w[1].0)
+        && each.is_empty()
+        && stateless_narrow
+        && !src.is_empty()
+        && src.boxes().is_empty()
+    {
+        let min_free = options[0].0;
+        let first_src = src.key(0);
+        let higher_fixed: Vec<usize> =
+            (min_free + 1..arity).filter(|q| !options.iter().any(|(p, _)| p == q)).collect();
+        let ordered_seeds = src.iter().all(|s| {
+            higher_fixed.iter().all(|&q| s[q] == first_src[q])
+                && options.iter().all(|(p, _)| s[*p] == first_src[*p])
+        });
+        if ordered_seeds {
+            // Pre-filter single-position narrowed options once before iterating seeds!
+            let mut filtered_opts: Vec<(usize, Vec<ElementId>)> =
+                options.iter().map(|(p, o)| (*p, (**o).clone())).collect();
+            if narrowing {
+                if let Some(holds) = filter.as_deref_mut().and_then(|f| f.holds.as_mut()) {
+                    let mut probe = first_src.to_vec();
+                    for (i, u) in uses.iter().enumerate() {
+                        if let PredUse::Narrow { at, .. } = u {
+                            let p = filtered_opts[*at].0;
+                            filtered_opts[*at].1.retain(|&e| {
+                                probe[p] = e;
+                                holds.one(i, &probe)
+                            });
+                        }
+                    }
+                }
+            }
+            if filtered_opts.iter().any(|(_, o)| o.is_empty()) {
+                return Some(KeySet::empty(arity));
+            }
+            let filtered_combos = filtered_opts.iter().fold(1usize, |a, (_, o)| a.saturating_mul(o.len()));
+            let mut valid_seeds: Vec<ElementId> = Vec::with_capacity(src.len() * arity);
+            let mut tmp = vec![0 as ElementId; arity];
+            for s in src.iter() {
+                let s: &[ElementId] = &s;
+                if !checked
+                    .iter()
+                    .all(|(p, bits)| bits.get(s[*p] as usize / 64).is_some_and(|w| w & (1 << (s[*p] % 64)) != 0))
+                {
+                    continue;
+                }
+                if let Some(holds) = filter.as_deref_mut().and_then(|f| f.holds.as_mut()) {
+                    tmp.copy_from_slice(s);
+                    if !(0..uses.len()).all(|i| !matches!(uses[i], PredUse::Whole) || holds.one(i, &tmp)) {
+                        continue;
+                    }
+                }
+                valid_seeds.extend_from_slice(s);
+            }
+            let n_seeds = valid_seeds.len() / arity.max(1);
+            if n_seeds == 0 {
+                return Some(KeySet::empty(arity));
+            }
+            if n_seeds.saturating_mul(filtered_combos) > cap {
+                return None;
+            }
+            let total_keys = n_seeds * filtered_combos;
+            let mut out_flat: Vec<ElementId> = Vec::with_capacity(total_keys * arity);
+            let mut opt_idx = vec![0usize; filtered_opts.len()];
+            loop {
+                for seed in valid_seeds.chunks_exact(arity) {
+                    let base = out_flat.len();
+                    out_flat.extend_from_slice(seed);
+                    for ((p, opts), &oi) in filtered_opts.iter().zip(&opt_idx) {
+                        out_flat[base + *p] = opts[oi];
+                    }
+                }
+                let mut d = 0;
+                while d < filtered_opts.len() {
+                    opt_idx[d] += 1;
+                    if opt_idx[d] < filtered_opts[d].1.len() {
+                        break;
+                    }
+                    opt_idx[d] = 0;
+                    d += 1;
+                }
+                if d == filtered_opts.len() {
+                    break;
+                }
+            }
+            return Some(KeySet::from_sorted_flat(arity, out_flat));
+        }
+    }
+    let mut packed: Vec<u128> = Vec::new();
     let mut flat: Vec<ElementId> = Vec::new();
     match &packing {
         Some(_) => packed.reserve(made),

@@ -95,11 +95,14 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Metrics:**
     - `ViewZeroOut` of 1,000,000 stored cells (`process_memory::memory_of_zero_out_and_rule_extract`): **1,102.29 ms → 1.96 ms** (**562× faster**), peak memory **130 MB (136 B/cell) → 0 MB (0 B/cell)** (partial 250k-cell subset `ViewZeroOut`: **208.10 ms** streaming in 64K blocks without bulk `Vec<CellWrite>`)
 
-- [ ] **12. Linear topological pass for period roll-forward rules**
-  - **Files:** `crates/saltydb-core/src/rules/`
-  - **Problem:** Period roll-forward rules (`['Closing'] = ['Opening'] + ['Change']`, `['Opening'] = DB(..., prev(Period), 'Closing')`) require `O(periods)` fixpoint kernel/sparsity rounds instead of a single forward sweep in period order.
-  - **Fix:** Detect acyclic single-dimension step chains (`prev`/`next` element maps) and evaluate kernels/sparsity in topological period order in a single pass.
-  - **Metrics:** _Pending_
+- [x] **12. Linear topological pass for period roll-forward rules**
+  - **Files:** `crates/saltydb-core/src/rules/compile.rs`, `crates/saltydb-core/src/rules/consolidate.rs`, `crates/saltydb-core/src/rules/kernel.rs`, `crates/saltydb-core/src/rules/keyset.rs`, `crates/saltydb-core/src/rules/sparsity/mod.rs`, `crates/saltydb-core/src/rules/sparsity/kept.rs`, `crates/saltydb-core/src/rules/sparsity/support.rs`, `crates/saltydb-core/src/rules/sparsity/expand.rs`, `crates/saltydb-core/src/rules/sparsity/preds.rs`
+  - **Problem:** Period roll-forward rules (`['Closing'] = ['Opening'] + ['Change']`, `['Opening'] = DB(..., prev(Period), 'Closing')`) unroll self-cube `DB` maps `MAP_DEPTH` times across distinct single-measure regions before recognizing the cycle, re-sort pre-ordered expanded/predicate key sets, skip base-period memoization in `Kernel::chain`, and split period series across threads and `KERNEL_BLOCK` boundaries when `Period` is not dimension 0 (forcing redundant `O(periods)` backward chain walks per thread/block).
+  - **Fix:** Identified single-dimension stepped chains (`CStmt::chain_pos` / `Compiled::chain_pos`), recognized self-cube chained measure cycles in `IN_PROGRESS` on step 1 without redundant `MAP_DEPTH` unrolling, emitted pre-sorted flat `KeySet`s directly in `expand_inner` and `pred_keys_inner` without `O(N log N)` re-sorting, memoized base-period `chained` leaves reached via `depth > 0`, aligned `chain_pos == 0` blocks/chunks to series boundaries, and hash-partitioned `chain_pos > 0` series across threads in topological period order while sharing `run_chain` across blocks.
+  - **Metrics:**
+    - `roll_forward_consolidation` (`[Period, Acc, Bm]`, 1,000 periods × 2,000 accounts = 2M rule leaves): **400.67 ms → 97.41 ms** (**4.11× faster**; `nonzero_keys` **6.39M → 2.20M**, `ns_expand` **87.0 ms → 4.0 ms**, `ns_pred` **49.5 ms → 7.0 ms**; incremental after 1 write: **5.80 ms → 4.83 ms**)
+    - Account-leading sparse roll-forward (`[Acc, Period, Bm]`, 2,000 accounts × 1,000 periods, 20% active): **7,422.16 ms → 183.84 ms** (**40.4× faster**)
+    - `stock_carried_forward_through_a_total_of_another_cube` (`[Material, Plant, Month, StockM]`, opening of all 36 months cold): **2,112.96 ms → 354.25 ms** (**5.96× faster**)
 
 - [ ] **13. Value-carrying columnar scans in rule kernels**
   - **Files:** `crates/saltydb-core/src/rules/kernel.rs`

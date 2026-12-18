@@ -1399,15 +1399,30 @@ pub(super) fn consolidate_slice(
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    if let (Some(t), Some(cp)) = (tables.as_ref(), compiled.chain_pos()) {
+        if cp > 0 && keys.cells() > KERNEL_BLOCK as u128 {
+            t.tables[0].share_run_chain.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let mut values = Vec::new();
-    for start in (0..keys.len()).step_by(KERNEL_BLOCK) {
-        let block = start..keys.len().min(start + KERNEL_BLOCK);
+    let chain_pos = compiled.chain_pos();
+    let mut start = 0;
+    while start < keys.len() {
+        let mut end = keys.len().min(start + KERNEL_BLOCK);
+        if chain_pos == Some(0) && end < keys.len() {
+            let h = keys.series_hash(end - 1, 0);
+            while end < keys.len() && end - start < KERNEL_BLOCK * 2 && keys.series_hash(end, 0) == h {
+                end += 1;
+            }
+        }
+        let block = start..end;
+        start = end;
         let t = std::time::Instant::now();
-        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block, &|k| sums.covers(k), &mut values)?;
+        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block.clone(), &|k| sums.covers(k), &mut values)?;
         t_leaves += t.elapsed();
         for (i, v) in values.iter().enumerate() {
             if *v != 0.0 {
-                let k = keys.key(start + i);
+                let k = keys.key(block.start + i);
                 sums.add(&k, *v);
                 if let Some(l) = leaves.as_mut() {
                     l.set(&k, *v);
@@ -1641,6 +1656,11 @@ pub(super) fn weighted_leaves(
     let sources = detached.as_ref().map(|_| kernel_sources(model, cube, compiled)).unwrap_or_default();
     let tables =
         detached.as_ref().map(|d| KernelSet::new(model, cube, compiled, dims, d, &sources, None).giving(keys.len()));
+    if let (Some(t), Some(cp)) = (tables.as_ref(), compiled.chain_pos()) {
+        if cp > 0 && keys.cells() > KERNEL_BLOCK as u128 {
+            t.tables[0].share_run_chain.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let t_setup = started.elapsed();
     // Weights by element id (a lookup per position per leaf). None where
     // every leaf counts once (`unit`): the leaves found lie in the region,
@@ -1667,22 +1687,32 @@ pub(super) fn weighted_leaves(
     };
     // The keys come in the store's order, so the cells read come in order too.
     let mut values = Vec::new();
-    for start in (0..keys.len()).step_by(KERNEL_BLOCK) {
-        let block = start..keys.len().min(start + KERNEL_BLOCK);
-        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block, &|_| true, &mut values)?;
+    let chain_pos = compiled.chain_pos();
+    let mut start = 0;
+    while start < keys.len() {
+        let mut end = keys.len().min(start + KERNEL_BLOCK);
+        if chain_pos == Some(0) && end < keys.len() {
+            let h = keys.series_hash(end - 1, 0);
+            while end < keys.len() && end - start < KERNEL_BLOCK * 2 && keys.series_hash(end, 0) == h {
+                end += 1;
+            }
+        }
+        let block = start..end;
+        start = end;
+        leaf_values(model, cube, compiled, dims, tables.as_ref(), &keys, block.clone(), &|_| true, &mut values)?;
         if unit {
             // The values as they come, in their order: no leaf's key is
             // taken apart to find a weight of 1. (A total of a million
             // leaves in six dimensions: 120 ms to 104. Summed as four sums
             // side by side they were no faster here, and the last digit
             // of such a sum is not always the one this order gives.)
-            debug_assert!((start..start + values.len()).all(|i| weight(&keys.key(i)) == 1.0));
+            debug_assert!((block.start..block.start + values.len()).all(|i| weight(&keys.key(i)) == 1.0));
             values.iter().for_each(|v| sum.add(*v));
             continue;
         }
         for (i, v) in values.iter().enumerate() {
             if *v != 0.0 {
-                let k = keys.key(start + i);
+                let k = keys.key(block.start + i);
                 sum.add(v * weight(&k));
             }
         }
@@ -2010,9 +2040,21 @@ pub(super) fn for_each_dense_block(
 /// income of every cost center, 55,000 combinations each, took 20 s for
 /// 258 totals of a ledger; a margin over 16,695 item-partner rows read 33
 /// million rule cells, 39 s.
-pub(super) fn kernel_rounds<'a>(
+pub(super) enum KernelSplit<'f> {
+    /// Equal contiguous chunks of `slots`.
+    Contiguous,
+    /// Contiguous chunks whose split points are aligned via `align(end, len)`
+    /// (for `chain_pos == Some(0)`, where each series is already contiguous).
+    Aligned(&'f (dyn Fn(usize, usize) -> usize + Sync)),
+    /// Hash-bucketed by `hash(i)` (for `chain_pos == Some(p > 0)`, keeping
+    /// all periods of each series on the same thread in topological order).
+    Hashed(&'f (dyn Fn(usize) -> usize + Sync)),
+}
+
+pub(super) fn kernel_rounds_split<'a>(
     tables: &'a KernelSet<'a>,
     slots: &mut [f64],
+    split: KernelSplit<'_>,
     cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
 ) {
     let mut last_read = 0;
@@ -2039,13 +2081,77 @@ pub(super) fn kernel_rounds<'a>(
             let busy = (slots.len() >= tuning::kernel_parallel_cells()).then(crate::cube::take_threads);
             let threads = busy.as_ref().map_or(1, |b| b.0.min(slots.len() / 4096).max(1));
             if threads > 1 {
-                let per = slots.len().div_ceil(threads);
-                crate::par::scope(|s| {
-                    for (n, slots) in slots.chunks_mut(per).enumerate() {
-                        let part = &part;
-                        crate::par::spawn(s, move || part(n * per, slots));
+                match split {
+                    KernelSplit::Hashed(partition) => {
+                        let mut buckets: Vec<Vec<usize>> =
+                            (0..threads).map(|_| Vec::with_capacity(slots.len() / threads + 64)).collect();
+                        for (i, slot) in slots.iter().enumerate() {
+                            if slot.to_bits() == VALUE_UNSET {
+                                buckets[partition(i) % threads].push(i);
+                            }
+                        }
+                        let results: Vec<Vec<(usize, f64)>> = crate::par::scope(|s| {
+                            let workers: Vec<_> = buckets
+                                .into_iter()
+                                .map(|indices| {
+                                    crate::par::spawn(s, move || {
+                                        let kernel = Kernels { slice_totals: true, ..Kernels::deferring(tables, defer) };
+                                        let mut out = Vec::with_capacity(indices.len());
+                                        for i in indices {
+                                            kernel.deferred.set(false);
+                                            let v = match cell(&kernel, i) {
+                                                Some(v) => v,
+                                                None if kernel.deferred.get() => f64::from_bits(VALUE_UNSET),
+                                                None => f64::from_bits(VALUE_NONE),
+                                            };
+                                            out.push((i, v));
+                                        }
+                                        out
+                                    })
+                                })
+                                .collect();
+                            workers.into_iter().map(|w| w.join().expect("kernel thread")).collect()
+                        });
+                        for part_out in results {
+                            for (i, v) in part_out {
+                                slots[i] = v;
+                            }
+                        }
                     }
-                });
+                    KernelSplit::Aligned(align) => {
+                        let total = slots.len();
+                        let per = total.div_ceil(threads);
+                        let mut ranges = Vec::with_capacity(threads);
+                        let mut cur = 0;
+                        while cur < total {
+                            let next = if ranges.len() + 1 == threads {
+                                total
+                            } else {
+                                align((cur + per).min(total), total).max(cur + 1).min(total)
+                            };
+                            ranges.push((cur, next - cur));
+                            cur = next;
+                        }
+                        crate::par::scope(|s| {
+                            let mut rem = &mut *slots;
+                            for (from, len) in ranges {
+                                let (chunk, rest) = rem.split_at_mut(len);
+                                rem = rest;
+                                let part = &part;
+                                crate::par::spawn(s, move || part(from, chunk));
+                            }
+                        });
+                    }
+                    KernelSplit::Contiguous => {
+                        let per = slots.len().div_ceil(threads);
+                        crate::par::scope(|s| {
+                            for (n, slots) in slots.chunks_mut(per).enumerate() {
+                                let part = &part;
+                                crate::par::spawn(s, move || part(n * per, slots));
+                            }
+                        });
+                    }
+                }
             } else {
                 part(0, slots);
             }
@@ -2058,6 +2164,14 @@ pub(super) fn kernel_rounds<'a>(
             break;
         }
     }
+}
+
+pub(super) fn kernel_rounds<'a>(
+    tables: &'a KernelSet<'a>,
+    slots: &mut [f64],
+    cell: &(dyn Fn(&Kernels<'a>, usize) -> Option<f64> + Sync),
+) {
+    kernel_rounds_split(tables, slots, KernelSplit::Contiguous, cell);
 }
 
 /// The values of a block of rule leaves (`0` for those not `wanted`). With
@@ -2079,14 +2193,48 @@ pub(super) fn leaf_values(
     // A NaN payload no computation produces: still to be read.
     out.resize(block.len(), f64::from_bits(VALUE_UNSET));
     if let Some(tables) = tables {
-        kernel_rounds(tables, out, &|kernel, i| {
-            let k = keys.key(block.start + i);
-            if wanted(&k) {
-                kernel.leaf(&k, 0)
-            } else {
-                Some(0.0)
+        match compiled.chain_pos() {
+            Some(cp) if cp > 0 => {
+                let part_fn = |i: usize| keys.series_hash(block.start + i, cp) as usize;
+                kernel_rounds_split(tables, out, KernelSplit::Hashed(&part_fn), &|kernel, i| {
+                    let k = keys.key(block.start + i);
+                    if wanted(&k) {
+                        kernel.leaf(&k, 0)
+                    } else {
+                        Some(0.0)
+                    }
+                });
             }
-        });
+            Some(0) => {
+                let align_fn = |mut end: usize, total: usize| {
+                    if end > 0 && end < total {
+                        let h = keys.series_hash(block.start + end - 1, 0);
+                        while end < total && keys.series_hash(block.start + end, 0) == h {
+                            end += 1;
+                        }
+                    }
+                    end
+                };
+                kernel_rounds_split(tables, out, KernelSplit::Aligned(&align_fn), &|kernel, i| {
+                    let k = keys.key(block.start + i);
+                    if wanted(&k) {
+                        kernel.leaf(&k, 0)
+                    } else {
+                        Some(0.0)
+                    }
+                });
+            }
+            _ => {
+                kernel_rounds(tables, out, &|kernel, i| {
+                    let k = keys.key(block.start + i);
+                    if wanted(&k) {
+                        kernel.leaf(&k, 0)
+                    } else {
+                        Some(0.0)
+                    }
+                });
+            }
+        }
         for slot in out.iter_mut() {
             if slot.to_bits() == VALUE_NONE {
                 *slot = f64::from_bits(VALUE_UNSET);

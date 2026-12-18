@@ -612,6 +612,16 @@ pub(in crate::rules) fn gen_keys(
                         // chains of sources are left open too.
                         let computed: Vec<usize> =
                             (0..args.len()).filter(|i| matches!(args[*i], DbArg::Map { .. })).collect();
+                        let self_chained = std::ptr::eq(&**other, cube)
+                            && compiled.overlapping(&src_region).into_iter().any(|idx| {
+                                let st = &compiled.statements[idx as usize];
+                                st.chained
+                                    && matches!(st.qualifier, Qualifier::Any | Qualifier::Leaf)
+                                    && st.area.iter().all(|(p, ids)| match &src_region[*p] {
+                                        Some(r) => ids.iter().any(|id| r.contains(id)),
+                                        None => ids.iter().any(|id| dims[*p].element_type(*id).is_leaf()),
+                                    })
+                            });
                         let exact = !computed.is_empty() && depth < MAP_DEPTH && {
                             let parts = region_parts(&src_region);
                             let address = other.instance() as usize;
@@ -619,7 +629,11 @@ pub(in crate::rules) fn gen_keys(
                                 p.borrow().iter().any(|f| {
                                     f.key.0 == address
                                         && f.parts.len() == parts.len()
-                                        && (0..parts.len()).all(|i| computed.contains(&i) || f.parts[i] == parts[i])
+                                        && (0..parts.len()).all(|i| {
+                                            computed.contains(&i)
+                                                || f.parts[i] == parts[i]
+                                                || (self_chained && matches!(args[i], DbArg::Lit(_)) && f.single[i])
+                                        })
                                 })
                             })
                         };
