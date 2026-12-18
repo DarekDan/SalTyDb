@@ -80,6 +80,8 @@ struct Open {
     /// its own, kept until the idle timeout: a thousand requests a second
     /// were millions of sessions an hour.
     by_credential: HashMap<String, (u64, String)>,
+    /// Session numbers currently tracked in `by_credential`, for `O(1)` lookup.
+    credential_sids: std::collections::HashSet<u64>,
     /// What a session's identity was last read from (see `Stamp`): read
     /// again when the users or their groups have changed since.
     read_at: HashMap<u64, Stamp>,
@@ -160,6 +162,7 @@ impl Open {
         self.proved.retain(|sid, _| map.contains_key(sid));
         unconfirmed.retain(|sid| map.contains_key(sid));
         self.by_credential.retain(|_, (sid, _)| map.contains_key(sid));
+        self.credential_sids.retain(|sid| map.contains_key(sid));
         self.read_at.retain(|sid, _| map.contains_key(sid));
         self.password_at.retain(|sid, _| map.contains_key(sid));
     }
@@ -189,6 +192,7 @@ impl Sessions {
             open: Mutex::new(Open {
                 map: HashMap::new(),
                 by_credential: HashMap::new(),
+                credential_sids: std::collections::HashSet::new(),
                 read_at: HashMap::new(),
                 password_at: HashMap::new(),
                 unconfirmed: std::collections::HashSet::new(),
@@ -254,45 +258,66 @@ impl Sessions {
     /// every request keeps that credential's groups, which are read with
     /// each of its requests.)
     fn current(&self, token: &str, db: &Database) -> Option<Identity> {
-        let identity = self.get(token)?;
-        let (sid, _) = self.decode(token)?;
+        let (sid, user) = self.decode(token)?;
         let model = db.model();
-        // (No users yet: nothing to have changed.)
-        let Ok(clients) = model.dimension(saltydb_core::security::CLIENTS) else { return Some(identity) };
-        let known = clients.default_hierarchy().is_some_and(|h| clients.lookup_in(h, &identity.user).is_ok());
-        if !known || model.user(&identity.user).is_some_and(|u| !u.enabled) {
-            self.open.lock().map.remove(&sid);
-            return None;
+        let clients = model.dimension(saltydb_core::security::CLIENTS).ok();
+        if let Some(clients) = clients {
+            let known = clients.default_hierarchy().is_some_and(|h| clients.lookup_in(h, &user).is_ok());
+            if !known || model.user(&user).is_some_and(|u| !u.enabled) {
+                self.open.lock().map.remove(&sid);
+                return None;
+            }
         }
-        {
-            let password = password_print(&model, &identity.user);
+        let password = clients.is_some().then(|| password_print(&model, &user));
+        let stamp = clients.map(|c| Stamp::of(&model, c));
+        let identity = {
             let mut open = self.open.lock();
-            match open.password_at.get(&sid) {
-                Some(known) if *known != password => {
-                    open.map.remove(&sid);
-                    return None;
-                }
-                Some(_) => {}
-                None => {
-                    open.password_at.insert(sid, password);
+            let now = Instant::now();
+            open.sweep(self.timeout, self.lifetime, now, false);
+            if past(&open.opened, sid, self.lifetime, now) {
+                open.map.remove(&sid);
+                return None;
+            }
+            let (held, last) = open.map.get_mut(&sid)?;
+            if now.duration_since(*last) >= self.timeout {
+                open.map.remove(&sid);
+                return None;
+            }
+            if !held.user.eq_ignore_ascii_case(&user) {
+                return None;
+            }
+            *last = now;
+            let current = held.clone();
+            open.unconfirmed.remove(&sid);
+            if let Some(password) = password {
+                match open.password_at.get(&sid) {
+                    Some(known) if *known != password => {
+                        open.map.remove(&sid);
+                        return None;
+                    }
+                    Some(_) => {}
+                    None => {
+                        open.password_at.insert(sid, password);
+                    }
                 }
             }
-        }
-        let stamp = Stamp::of(&model, clients);
-        {
-            let open = self.open.lock();
-            if open.by_credential.values().any(|(s, _)| *s == sid)
-                || open.read_at.get(&sid).is_some_and(|read| read.same(&stamp))
-            {
-                return Some(identity);
+            match stamp {
+                None => return Some(current),
+                Some(ref s)
+                    if open.credential_sids.contains(&sid)
+                        || open.read_at.get(&sid).is_some_and(|read| read.same(s)) =>
+                {
+                    return Some(current);
+                }
+                Some(s) => (current.user, s),
             }
-        }
-        let fresh = Principal::for_user(&model, &identity.user).map(|p| Identity::from_principal(&p))?;
+        };
+        let fresh = Principal::for_user(&model, &identity.0).map(|p| Identity::from_principal(&p))?;
         let mut open = self.open.lock();
         if let Some((held, _)) = open.map.get_mut(&sid) {
             *held = fresh.clone();
         }
-        open.read_at.insert(sid, stamp);
+        open.read_at.insert(sid, identity.1);
         Some(fresh)
     }
 
@@ -345,7 +370,10 @@ impl Sessions {
         open.map.insert(sid, (identity.clone(), now));
         open.opened.insert(sid, now);
         open.proved.insert(sid, now);
-        open.by_credential.insert(key.to_string(), (sid, token.clone()));
+        if let Some((old_sid, _)) = open.by_credential.insert(key.to_string(), (sid, token.clone())) {
+            open.credential_sids.remove(&old_sid);
+        }
+        open.credential_sids.insert(sid);
         (token, true)
     }
 

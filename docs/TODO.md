@@ -67,11 +67,12 @@ Each resolved item records its **before** and **after** benchmark metrics (`--re
   - **Metrics:**
     - `GET Cellsets('id')/Axes(0)/Tuples?$expand=Members($select=Name,Attributes)` (50,000 crossjoined tuples with `DIMENSION PROPERTIES`): **81.32 ms → 8.07 ms** (**10.1× faster**)
 
-- [ ] **9. Eliminate double JWT HMAC-SHA256 verification and linear credential scan per HTTP request**
+- [x] **9. Eliminate double JWT HMAC-SHA256 verification and linear credential scan per HTTP request**
   - **Files:** `crates/saltydb-server/src/auth.rs`
   - **Problem:** `Sessions::current` decodes and verifies the JWT twice per cookie-authenticated request (`self.get(token)` + `self.decode(token)`), locks `self.open` up to three times, and linearly scans `open.by_credential.values()` to check if a session ID belongs to a credential login.
-  - **Fix:** Decode the JWT once, combine the lookup + touch + generation check under a single `self.open.lock()` critical section, and store a `from_credential: bool` flag directly on `SessionEntry` for `O(1)` lookup.
-  - **Metrics:** _Pending_
+  - **Fix:** Decoded and HMAC-SHA256 verified the JWT once per request, combined lookup + idle touch + password fingerprint + membership stamp check into a single `self.open.lock()` critical section, and tracked `credential_sids: HashSet<u64>` on `Open` for `O(1)` credential-session lookup.
+  - **Metrics:**
+    - `Sessions::current` per-request cookie validation (500 active sessions): **5.028 µs → 2.312 µs** (**2.17× faster**, mutex acquisitions per request reduced **3 → 1**)
 
 - [ ] **10. Wrap remaining inline `Model` catalog collections in `Arc` CoW for `O(1)` untouched clones**
   - **Files:** `crates/saltydb-core/src/model.rs`, `crates/saltydb-core/src/database/stage.rs`
