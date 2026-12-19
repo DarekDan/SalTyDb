@@ -52,3 +52,8 @@ node_modules/
 .gemini/
 .DS_Store
 Thumbs.db
+
+.scannerwork/
+clippy-report.json
+lcov.info
+sonar-project.properties
